@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rusket"
-version = "0.1.101"
+version = "0.2.0"
 description = "Ultra-fast Recommender Engines & Market Basket Analysis for Python, written in Rust."
 readme = "README.md"
 license = "MIT"
@@ -24,9 +24,11 @@ tuning = ["optuna>=4.0", "optuna-integration>=4.0"]
 mlflow = ["mlflow>=2.0", "optuna-integration[mlflow]>=4.0"]
 
 [tool.maturin]
+manifest-path = "crates/rusket-py/Cargo.toml"
 python-source = "."
 module-name = "rusket._rusket"
-features = ["pyo3/extension-module"]
+features = ["extension-module", "fast-allocator"]
+include = ["LICENSE"]
 exclude = [
     "benchmarks/**/*",
     "tests/**/*",

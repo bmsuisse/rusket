@@ -1,63 +1,46 @@
-[package]
-name = "rusket"
-version = "0.1.101"
-edition = "2021"
+[workspace]
+resolver = "2"
+members = ["crates/rusket", "crates/rusket-py"]
+default-members = ["crates/rusket"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
 license = "MIT"
-exclude = [
-    "benchmarks/**/*",
-    "tests/**/*",
-    "docs/**/*",
-    "benchdata/**/*",
-    "data/**/*",
-    "saved/**/*",
-    "site/**/*",
-    "recbole_data/**/*",
-    "log_tensorboard/**/*",
-    ".github/**/*",
-    ".agents/**/*",
-    "benches/**/*",
-    "scripts/**/*",
-    "examples/**/*",
-    "uv.lock",
-    "recbole_test_model_auto.py",
-    "recbole_tests.json",
-    "profile_als.dSYM/**/*",
-    "llm.txt",
-    "zensical.toml",
-]
+repository = "https://github.com/bmsuisse/rusket"
+homepage = "https://bmsuisse.github.io/rusket"
 
-
-[lib]
-name = "_rusket"
-crate-type = ["cdylib"]
-
-[dependencies]
-pyo3 = { version = "0.28.2", features = ["extension-module"] }
+[workspace.dependencies]
 ahash = "0.8.12"
-numpy = "0.28.0"
 rayon = "1.11"
-smallvec = { version = "1.15", features = ["union"] }
-mimalloc = { version = "0.1", default-features = false }
-tempfile = "3.10"
 faer = "0.21.2"
-rand = "0.10.0"
-indicatif = { version = "0.18.4", features = ["rayon"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bytemuck = "1.25"
+safetensors = "0.5"
+arrow-array = "59.1.0"
+arrow-buffer = "59.1.0"
+arrow-schema = "59.1.0"
+ndarray = "0.17"
 cblas = "0.4"
 accelerate-src = "0.3"
-
-[dev-dependencies]
+pyo3 = "0.28.2"
+numpy = "0.28.0"
+mimalloc = { version = "0.1", default-features = false }
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1"
 
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 strip = "symbols"
+# NO panic = "abort": PyO3 requires unwind to convert Rust panics into PanicException.
 
 [profile.release.build-override]
 opt-level = 3
-

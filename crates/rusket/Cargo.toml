@@ -1,0 +1,74 @@
+[package]
+name = "rusket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Ultra-fast association rule mining, recommender systems, and embedding algorithms in pure Rust."
+readme = "README.md"
+keywords = [
+    "recommender",
+    "fpgrowth",
+    "collaborative-filtering",
+    "market-basket",
+    "machine-learning",
+]
+categories = ["algorithms", "science"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["mining", "recommend", "evaluation", "parallel"]
+mining = []
+recommend = ["dep:faer"]
+sequential = ["recommend"]
+evaluation = ["recommend"]
+embed = ["dep:faer"]
+parallel = ["dep:rayon"]
+serde = ["dep:serde"]
+safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:bytemuck"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
+ndarray = ["dep:ndarray"]
+accelerate = ["dep:cblas", "dep:accelerate-src"]
+full = [
+    "mining",
+    "recommend",
+    "sequential",
+    "evaluation",
+    "embed",
+    "parallel",
+    "serde",
+    "safetensors",
+    "arrow",
+]
+
+[dependencies]
+ahash.workspace = true
+thiserror.workspace = true
+faer = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+safetensors = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+cblas = { workspace = true, optional = true }
+accelerate-src = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+redundant_clone = "warn"
+large_enum_variant = "warn"
+needless_collect = "warn"

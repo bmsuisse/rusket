@@ -1,0 +1,36 @@
+[package]
+name = "rusket-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_rusket"
+crate-type = ["cdylib"]
+
+[dependencies]
+rusket = { path = "../rusket", features = ["full"] }
+ahash.workspace = true
+pyo3.workspace = true
+numpy.workspace = true
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-schema.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+fast-allocator = ["dep:mimalloc"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+redundant_clone = "warn"
+large_enum_variant = "warn"
+needless_collect = "warn"
+type_complexity = "allow"
+too_many_arguments = "allow"
+manual_checked_ops = "allow"
