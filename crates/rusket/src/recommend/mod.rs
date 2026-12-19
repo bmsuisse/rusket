@@ -4,20 +4,28 @@ pub mod als;
 pub mod bpr;
 pub mod content_based;
 pub mod ease;
+pub mod elsa;
 pub mod fm;
+pub mod gfcf;
 pub mod knn;
 pub mod lightgcn;
 pub mod nmf;
+pub mod rp3beta;
+pub mod sansa;
 pub mod svd;
 
 pub use als::{Als, AlsConfig, AlsModel, AlsSolver};
 pub use bpr::{Bpr, BprModel};
 pub use content_based::{ContentBased, build_tfidf_csr, tfidf_cosine_dense, tfidf_cosine_top_k};
 pub use ease::{Ease, EaseModel};
+pub use elsa::{Elsa, ElsaModel};
 pub use fm::{Fm, FmModel};
+pub use gfcf::{Gfcf, GfcfModel};
 pub use knn::{Knn, KnnMode, KnnModel, fused_gram_top_k};
 pub use lightgcn::{LightGcn, LightGcnModel};
 pub use nmf::{Nmf, NmfModel};
+pub use rp3beta::{Rp3Beta, Rp3BetaModel};
+pub use sansa::{Sansa, SansaModel};
 pub use svd::{FunkSvd, SvdModel, SvdPp, SvdPpModel};
 
 #[cfg(test)]

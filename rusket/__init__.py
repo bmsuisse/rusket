@@ -65,14 +65,19 @@ if TYPE_CHECKING:
     from .recommenders.bpr import BPR
     from .recommenders.content_based import ContentBased
     from .recommenders.ease import EASE
+    from .recommenders.elsa import ELSA
     from .recommenders.fm import FM
+    from .recommenders.gfcf import GFCF
     from .recommenders.hybrid import HybridRecommender
     from .recommenders.item_knn import ItemKNN
     from .recommenders.lightgcn import LightGCN
     from .recommenders.nmf import NMF
     from .recommenders.popularity import PopularityRecommender
     from .recommenders.recommend import NextBestAction, Recommender, score_potential
+    from .recommenders.rp3beta import RP3Beta
+    from .recommenders.rp3beta import RP3Beta as RP3beta
     from .recommenders.rules import RuleBasedRecommender
+    from .recommenders.sansa import SANSA
     from .recommenders.svd import SVD
     from .recommenders.user_knn import UserKNN
     from .sequential.bert4rec import BERT4Rec
@@ -110,6 +115,11 @@ __all__ = [
     "eALS",
     "BPR",
     "EASE",
+    "RP3Beta",
+    "RP3beta",
+    "ELSA",
+    "SANSA",
+    "GFCF",
     "ItemKNN",
     "UserKNN",
     "FPMC",
@@ -251,7 +261,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "BPR": (".recommenders.bpr", "BPR"),
     "ContentBased": (".recommenders.content_based", "ContentBased"),
     "EASE": (".recommenders.ease", "EASE"),
+    "ELSA": (".recommenders.elsa", "ELSA"),
     "FM": (".recommenders.fm", "FM"),
+    "GFCF": (".recommenders.gfcf", "GFCF"),
     "HybridRecommender": (".recommenders.hybrid", "HybridRecommender"),
     "ItemKNN": (".recommenders.item_knn", "ItemKNN"),
     "LightGCN": (".recommenders.lightgcn", "LightGCN"),
@@ -259,8 +271,11 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "PopularityRecommender": (".recommenders.popularity", "PopularityRecommender"),
     "NextBestAction": (".recommenders.recommend", "NextBestAction"),
     "Recommender": (".recommenders.recommend", "Recommender"),
+    "RP3Beta": (".recommenders.rp3beta", "RP3Beta"),
+    "RP3beta": (".recommenders.rp3beta", "RP3Beta"),
     "score_potential": (".recommenders.recommend", "score_potential"),
     "RuleBasedRecommender": (".recommenders.rules", "RuleBasedRecommender"),
+    "SANSA": (".recommenders.sansa", "SANSA"),
     "SVD": (".recommenders.svd", "SVD"),
     "UserKNN": (".recommenders.user_knn", "UserKNN"),
     # Sequential

@@ -13,6 +13,7 @@ mod evaluation;
 mod mining;
 mod recommend;
 mod sequential;
+mod sota_recommend;
 
 /// Extension module entry point.
 ///
@@ -70,12 +71,34 @@ fn _rusket(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(recommend::nmf_fit, m)?)?;
     m.add_function(wrap_pyfunction!(recommend::tfidf_cosine_similarity, m)?)?;
 
+    // SOTA recommenders (RP3Beta, ELSA, SANSA, GFCF)
+    m.add_function(wrap_pyfunction!(sota_recommend::rp3beta_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::rp3beta_recommend_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::rp3beta_recommend_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::rp3beta_similar_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::elsa_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::elsa_recommend_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::elsa_recommend_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::elsa_similar_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::sansa_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::sansa_recommend_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::sansa_recommend_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::sansa_similar_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::gfcf_fit, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::gfcf_recommend_items, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::gfcf_recommend_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_recommend::gfcf_similar_items, m)?)?;
+
     // Sequential
     m.add_function(wrap_pyfunction!(sequential::fpmc_fit, m)?)?;
     m.add_function(wrap_pyfunction!(sequential::sasrec_fit, m)?)?;
     m.add_function(wrap_pyfunction!(sequential::sasrec_predict, m)?)?;
+    m.add_function(wrap_pyfunction!(sequential::sasrec_fit_model, m)?)?;
     m.add_function(wrap_pyfunction!(sequential::bert4rec_fit, m)?)?;
     m.add_function(wrap_pyfunction!(sequential::bert4rec_predict, m)?)?;
+    m.add_function(wrap_pyfunction!(sequential::bert4rec_fit_model, m)?)?;
+    m.add_class::<sequential::PySasRecModel>()?;
+    m.add_class::<sequential::PyBert4RecModel>()?;
 
     // Evaluation
     m.add_function(wrap_pyfunction!(evaluation::ndcg_at_k, m)?)?;

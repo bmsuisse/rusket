@@ -1567,6 +1567,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "rusket",
+ "serde_json",
 ]
 
 [[package]]

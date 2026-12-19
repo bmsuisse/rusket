@@ -7,7 +7,9 @@
 pub mod bert4rec;
 pub mod fpmc;
 pub mod sasrec;
+pub mod transformer;
 
 pub use bert4rec::{Bert4Rec, Bert4RecModel};
 pub use fpmc::{Fpmc, FpmcModel};
 pub use sasrec::{SasRec, SasRecModel};
+pub use transformer::{Activation, AdamW, AdamWState, LayerNorm, TransformerBlock};

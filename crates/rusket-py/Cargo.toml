@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 rusket = { path = "../rusket", features = ["full"] }
 ahash.workspace = true
+serde_json.workspace = true
 pyo3.workspace = true
 numpy.workspace = true
 arrow-array = { workspace = true, features = ["ffi"] }

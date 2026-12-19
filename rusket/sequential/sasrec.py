@@ -6,8 +6,6 @@ from typing import Any
 
 import numpy as np
 
-from rusket._rusket import sasrec_fit  # type: ignore[attr-defined]
-
 from ..model import SequentialRecommender
 
 
@@ -24,12 +22,22 @@ class SASRec(SequentialRecommender):
         Embedding dimensionality.
     n_layers : int
         Number of Transformer blocks.
+    n_heads : int, default=1
+        Number of attention heads (must divide ``factors``).
     max_seq : int
         Maximum input sequence length (older items are dropped).
+    dropout : float, default=0.0
+        Dropout probability applied inside Transformer blocks.
     learning_rate : float
-        SGD learning rate (decays during training).
+        AdamW learning rate (decays during training).
     lambda\\_ : float
-        L2 regularization.
+        Legacy L2 regularization coefficient.
+    weight_decay : float, default=1e-4
+        Decoupled AdamW weight decay coefficient.
+    n_negatives : int, default=16
+        Number of negative samples per positive position for gBCE loss.
+    gbce_t : float, default=0.75
+        gBCE calibration parameter in ``[0.0, 1.0]``.
     iterations : int
         Number of training epochs.
     seed : int or None
@@ -58,15 +66,25 @@ class SASRec(SequentialRecommender):
         max_time_steps: int = 256,
         verbose: int = 0,
         use_cuda: bool | None = None,
+        n_heads: int = 1,
+        dropout: float = 0.0,
+        n_negatives: int = 16,
+        gbce_t: float = 0.75,
+        weight_decay: float = 1e-4,
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
         super().__init__(**kwargs)
         self.factors = factors
         self.n_layers = n_layers
+        self.n_heads = n_heads
         self.max_seq = max_seq
+        self.dropout = dropout
         self.learning_rate = learning_rate
         self.lambda_ = lambda_
+        self.weight_decay = weight_decay
+        self.n_negatives = n_negatives
+        self.gbce_t = gbce_t
         self.iterations = iterations
         self.seed = seed
         self.time_aware = time_aware
@@ -91,7 +109,9 @@ class SASRec(SequentialRecommender):
     def __repr__(self) -> str:
         return (
             f"SASRec(factors={self.factors}, n_layers={self.n_layers}, "
-            f"max_seq={self.max_seq}, iterations={self.iterations})"
+            f"n_heads={self.n_heads}, max_seq={self.max_seq}, "
+            f"n_negatives={self.n_negatives}, gbce_t={self.gbce_t}, "
+            f"iterations={self.iterations})"
         )
 
     def fit(self, sequences: list[list[int]] | None = None, timestamps: list[list[int]] | None = None) -> SASRec:
@@ -107,22 +127,30 @@ class SASRec(SequentialRecommender):
         n_items = max(max(s) for s in sequences if s) if any(sequences) else 0
         seed = self.seed if self.seed is not None else int(np.random.randint(1 << 31))
 
-        self._item_emb, time_emb_opt = sasrec_fit(
+        from rusket._rusket import sasrec_fit_model  # type: ignore[attr-defined]
+
+        self._rust_model: Any = sasrec_fit_model(
             sequences,
             timestamps if self.time_aware else None,
             n_items,
             self.factors,
             self.n_layers,
+            self.n_heads,
             self.max_seq,
+            float(self.dropout),
             self.max_time_steps if self.time_aware else 0,
             float(self.learning_rate),
-            float(self.lambda_),
+            float(self.weight_decay if self.weight_decay > 0 else self.lambda_),
+            self.n_negatives,
+            float(self.gbce_t),
             self.iterations,
             int(seed),
             bool(self.verbose),
         )
+        self._item_emb = np.asarray(self._rust_model.item_embeddings(), dtype=np.float32)
         self._n_items = n_items
-        self._time_emb = time_emb_opt
+        t_emb = self._rust_model.time_embeddings()
+        self._time_emb = np.asarray(t_emb, dtype=np.float32) if t_emb is not None else None
 
         self._user_sequences = dict(enumerate(sequences))
         if timestamps is not None:
@@ -263,19 +291,28 @@ class SASRec(SequentialRecommender):
         sequences_param = [seq]
         timestamps_param = [ts_seq] if ts_seq else None
 
-        from rusket._rusket import sasrec_predict  # type: ignore[attr-defined]
+        rust_model = getattr(self, "_rust_model", None)
+        if rust_model is not None:
+            out_ids, out_scores = rust_model.recommend_batch(
+                sequences_param,
+                n,
+                exclude_seen,
+                timestamps_param,
+            )
+        else:
+            from rusket._rusket import sasrec_predict  # type: ignore[attr-defined]
 
-        out_ids, out_scores = sasrec_predict(
-            self._item_emb,
-            self._time_emb,
-            sequences_param,
-            timestamps_param,
-            self.max_seq,
-            self.max_time_steps if self.time_aware else 0,
-            exclude_seen,
-            self._n_items,
-            n,
-        )
+            out_ids, out_scores = sasrec_predict(
+                self._item_emb,
+                self._time_emb,
+                sequences_param,
+                timestamps_param,
+                self.max_seq,
+                self.max_time_steps if self.time_aware else 0,
+                exclude_seen,
+                self._n_items,
+                n,
+            )
 
         top_ids = out_ids[0]
         top_scores = out_scores[0]

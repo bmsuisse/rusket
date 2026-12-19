@@ -1,11 +1,12 @@
 //! BERT4Rec — Sequential Recommendation with Bidirectional Encoder Representations.
 //!
-//! Uses bidirectional single-head self-attention, recency-indexed positional
-//! encodings (index `0` is the newest token in the truncated window), a `[MASK]`
-//! token at index `n_items`, and numerically stable BPR loss (`log_sigmoid`).
+//! Uses bidirectional multi-head Pre-LN [`TransformerBlock`]s with tanh-approx
+//! **GELU** activations, recency-indexed positional encodings (index `0` is the
+//! newest token in the truncated window), a `[MASK]` token at index `n_items`,
+//! Cloze masked-item training with calibrated **gBCE** multi-negative loss, and
+//! exact analytical backpropagation via [`AdamW`].
 //!
-//! All training and inference use zero `unsafe` code and truncate consistently
-//! to the **newest** `max_seq` items.
+//! Zero `unsafe` code; truncates consistently to the **newest** `max_seq` items.
 
 use ahash::AHashSet;
 
@@ -14,116 +15,17 @@ use rayon::prelude::*;
 
 use crate::data::Sequences;
 use crate::error::{Error, Result};
-use crate::math::activations::{log_sigmoid, sigmoid, softmax_in_place};
 use crate::math::rng::{XorShift64, randn_vec};
 use crate::math::scoring::top_k_from_scores;
 use crate::math::simd::dot;
 use crate::progress::ProgressObserver;
 
-/// Maximum negative-sampling retries before skipping a masked position.
-const MAX_NEG_TRIES: usize = 16;
+use super::transformer::{
+    Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad,
+};
 
-// ─── Layer Norm ─────────────────────────────────────────────────────────────
-
-fn layer_norm(x: &mut [f32], gamma: &[f32], beta: &[f32]) {
-    let n = x.len() as f32;
-    let mean = x.iter().sum::<f32>() / n;
-    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
-    let inv_std = 1.0 / (var + 1e-8).sqrt();
-    for (i, v) in x.iter_mut().enumerate() {
-        *v = gamma[i] * ((*v - mean) * inv_std) + beta[i];
-    }
-}
-
-// ─── Single-head bidirectional dot-product attention ────────────────────────
-
-fn bidirectional_attention(
-    x: &[f32],
-    d: usize,
-    seq_len: usize,
-    w_q: &[f32],
-    w_k: &[f32],
-    w_v: &[f32],
-) -> Vec<f32> {
-    let scale = (d as f32).powf(-0.5);
-
-    let project = |w: &[f32]| -> Vec<f32> {
-        let mut out = vec![0.0_f32; seq_len * d];
-        for i in 0..seq_len {
-            let out_row = &mut out[i * d..(i + 1) * d];
-            for k in 0..d {
-                let x_ik = x[i * d + k];
-                let w_row = &w[k * d..(k + 1) * d];
-                for j in 0..d {
-                    out_row[j] += x_ik * w_row[j];
-                }
-            }
-        }
-        out
-    };
-
-    let q = project(w_q);
-    let k = project(w_k);
-    let v = project(w_v);
-
-    let mut attn = vec![f32::NEG_INFINITY; seq_len * seq_len];
-    for i in 0..seq_len {
-        for j in 0..seq_len {
-            attn[i * seq_len + j] =
-                dot(&q[i * d..(i + 1) * d], &k[j * d..(j + 1) * d]) * scale;
-        }
-        softmax_in_place(&mut attn[i * seq_len..(i + 1) * seq_len]);
-    }
-
-    let mut out = vec![0.0_f32; seq_len * d];
-    for i in 0..seq_len {
-        for j in 0..seq_len {
-            let w = attn[i * seq_len + j];
-            if w == 0.0 {
-                continue;
-            }
-            for f in 0..d {
-                out[i * d + f] += w * v[j * d + f];
-            }
-        }
-    }
-    out
-}
-
-// ─── 2-layer ReLU FFN ───────────────────────────────────────────────────────
-
-#[allow(clippy::too_many_arguments)]
-fn ffn(
-    x: &[f32],
-    d: usize,
-    w1: &[f32],
-    b1: &[f32],
-    w2: &[f32],
-    b2: &[f32],
-    h: &mut [f32],
-    out: &mut [f32],
-) {
-    let d_ff = w1.len() / d;
-    h[..d_ff].copy_from_slice(&b1[..d_ff]);
-    for k in 0..d {
-        let x_k = x[k];
-        let w1_row = &w1[k * d_ff..(k + 1) * d_ff];
-        for j in 0..d_ff {
-            h[j] += x_k * w1_row[j];
-        }
-    }
-    for v in &mut h[..d_ff] {
-        *v = v.max(0.0);
-    }
-    out[..d].copy_from_slice(&b2[..d]);
-    for k in 0..d_ff {
-        let h_k = h[k];
-        let w2_row = &w2[k * d..(k + 1) * d];
-        for j in 0..d {
-            out[j] += h_k * w2_row[j];
-        }
-    }
-}
+/// Maximum negative-sampling retries per negative slot before giving up.
+const MAX_NEG_TRIES: usize = 8;
 
 /// Configuration and trainer for [`Bert4RecModel`].
 #[derive(Debug, Clone)]
@@ -132,14 +34,24 @@ pub struct Bert4Rec {
     pub factors: usize,
     /// Number of bidirectional Transformer blocks.
     pub n_layers: usize,
+    /// Number of attention heads (must divide `factors`).
+    pub n_heads: usize,
     /// Maximum context sequence length (clamped to `>= 1`).
     pub max_seq: usize,
+    /// Dropout probability in `[0.0, 1.0)`.
+    pub dropout: f32,
     /// Probability of masking non-final items during Cloze training.
     pub mask_prob: f32,
-    /// Initial learning rate.
+    /// Initial AdamW learning rate.
     pub learning_rate: f32,
-    /// L2 regularization coefficient.
+    /// Legacy L2 regularization coefficient (used as fallback when `weight_decay == 0.0`).
     pub lambda: f32,
+    /// Decoupled AdamW weight decay coefficient.
+    pub weight_decay: f32,
+    /// Number of negative samples per masked position for gBCE loss.
+    pub n_negatives: usize,
+    /// gBCE calibration parameter `t` in `[0.0, 1.0]`.
+    pub gbce_t: f32,
     /// Number of training epochs.
     pub iterations: usize,
     /// Deterministic PRNG seed.
@@ -151,10 +63,15 @@ impl Default for Bert4Rec {
         Self {
             factors: 32,
             n_layers: 1,
+            n_heads: 1,
             max_seq: 50,
+            dropout: 0.0,
             mask_prob: 0.2,
-            learning_rate: 0.01,
+            learning_rate: 0.005,
             lambda: 0.001,
+            weight_decay: 0.0001,
+            n_negatives: 16,
+            gbce_t: 0.75,
             iterations: 20,
             seed: 42,
         }
@@ -176,9 +93,21 @@ impl Bert4Rec {
         self
     }
 
+    /// Set the number of attention heads (must divide `factors`).
+    pub fn with_n_heads(mut self, n_heads: usize) -> Self {
+        self.n_heads = n_heads;
+        self
+    }
+
     /// Set the maximum context sequence length (clamped to `>= 1`).
     pub fn with_max_seq(mut self, max_seq: usize) -> Self {
         self.max_seq = max_seq.max(1);
+        self
+    }
+
+    /// Set the dropout probability in `[0.0, 1.0)`.
+    pub fn with_dropout(mut self, dropout: f32) -> Self {
+        self.dropout = dropout;
         self
     }
 
@@ -188,7 +117,7 @@ impl Bert4Rec {
         self
     }
 
-    /// Set the initial learning rate.
+    /// Set the initial AdamW learning rate.
     pub fn with_learning_rate(mut self, learning_rate: f32) -> Self {
         self.learning_rate = learning_rate;
         self
@@ -197,6 +126,24 @@ impl Bert4Rec {
     /// Set the L2 regularization coefficient.
     pub fn with_lambda(mut self, lambda: f32) -> Self {
         self.lambda = lambda;
+        self
+    }
+
+    /// Set the decoupled AdamW weight decay coefficient.
+    pub fn with_weight_decay(mut self, weight_decay: f32) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Set the number of negative samples per masked position.
+    pub fn with_n_negatives(mut self, n_negatives: usize) -> Self {
+        self.n_negatives = n_negatives.max(1);
+        self
+    }
+
+    /// Set the gBCE calibration parameter `t` in `[0.0, 1.0]`.
+    pub fn with_gbce_t(mut self, gbce_t: f32) -> Self {
+        self.gbce_t = gbce_t;
         self
     }
 
@@ -226,6 +173,16 @@ impl Bert4Rec {
         if self.factors == 0 {
             return Err(Error::InvalidParameter("factors must be >= 1".into()));
         }
+        if self.n_heads == 0 || self.factors % self.n_heads != 0 {
+            return Err(Error::InvalidParameter(
+                "n_heads must be >= 1 and divide factors evenly".into(),
+            ));
+        }
+        if !self.dropout.is_finite() || !(0.0..1.0).contains(&self.dropout) {
+            return Err(Error::InvalidParameter(
+                "dropout must be finite and in [0.0, 1.0)".into(),
+            ));
+        }
         if !self.mask_prob.is_finite() || !(0.0..=1.0).contains(&self.mask_prob) {
             return Err(Error::InvalidParameter(
                 "mask_prob must be finite and in [0.0, 1.0]".into(),
@@ -241,12 +198,27 @@ impl Bert4Rec {
                 "lambda must be finite and >= 0".into(),
             ));
         }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return Err(Error::InvalidParameter(
+                "weight_decay must be finite and >= 0".into(),
+            ));
+        }
+        if !self.gbce_t.is_finite() || !(0.0..=1.0).contains(&self.gbce_t) {
+            return Err(Error::InvalidParameter(
+                "gbce_t must be finite and in [0.0, 1.0]".into(),
+            ));
+        }
 
         let n_items = sequences.n_items();
         let n_users = sequences.n_users();
         let d = self.factors;
         let max_seq = self.max_seq.max(1);
         let mask_token = n_items; // Items are 0..n_items; [MASK] is n_items.
+        let eff_wd = if self.weight_decay > 0.0 {
+            self.weight_decay
+        } else {
+            self.lambda
+        };
 
         for &item in sequences.items() {
             if item < 0 || (item as usize) >= n_items {
@@ -256,7 +228,15 @@ impl Bert4Rec {
             }
         }
 
-        let mut model = Bert4RecModel::init(n_items, d, self.n_layers, max_seq, self.seed)?;
+        let mut model = Bert4RecModel::init(
+            n_items,
+            d,
+            self.n_layers,
+            self.n_heads,
+            max_seq,
+            self.dropout,
+            self.seed,
+        )?;
 
         if n_items < 2 || n_users == 0 || self.iterations == 0 {
             return Ok(model);
@@ -272,9 +252,22 @@ impl Bert4Rec {
             })
             .collect();
 
-        let mut ipos_buf = vec![0.0_f32; d];
-        let mut ineg_buf = vec![0.0_f32; d];
-        let mut sr_grad = vec![0.0_f32; d];
+        let opt = AdamW::new(eff_wd);
+        let mut item_state = AdamWState::zeros(model.item_emb.len());
+        let mut pos_state = AdamWState::zeros(model.pos_emb.len());
+        let mut layer_states: Vec<_> = model.layers.iter().map(|l| l.init_adam_state()).collect();
+        let mut final_ln_state = model.final_ln.init_adam_state();
+
+        let mut item_grads = vec![0.0_f32; model.item_emb.len()];
+        let mut pos_grads = vec![0.0_f32; model.pos_emb.len()];
+        let mut layer_grads: Vec<_> = model.layers.iter().map(|l| l.zero_grads()).collect();
+        let mut final_ln_grads = model.final_ln.zero_grads();
+
+        let n_neg_cap = self.n_negatives.max(1).min(n_items - 1);
+        let mut neg_ids = Vec::with_capacity(n_neg_cap);
+        let mut neg_logits = Vec::with_capacity(n_neg_cap);
+        let mut d_neg_logits = vec![0.0_f32; n_neg_cap];
+        let mut step = 0_u64;
 
         for iter in 0..self.iterations {
             let lr = self.learning_rate / (1.0 + 0.01 * iter as f32);
@@ -283,11 +276,7 @@ impl Bert4Rec {
 
             for (u, seen) in user_seen.iter().enumerate().take(n_users) {
                 let seq = sequences.user_items(u);
-                if seq.len() < 2 {
-                    continue;
-                }
-
-                if seen.len() >= n_items {
+                if seq.len() < 2 || seen.len() >= n_items {
                     continue;
                 }
 
@@ -303,26 +292,14 @@ impl Bert4Rec {
                 );
 
                 let mut masked_seq = Vec::with_capacity(seq_len);
-                let mut targets = Vec::new(); // (pos_in_ctx, target_pos, target_neg)
+                let mut targets: Vec<(usize, usize)> = Vec::new(); // (pos, target_item)
 
                 for (pos, &raw_item) in ctx.iter().enumerate() {
                     let item = raw_item as usize;
                     let is_last = pos == seq_len - 1;
                     if is_last || rng.next_f32() < self.mask_prob {
-                        let mut target_neg = None;
-                        for _ in 0..MAX_NEG_TRIES {
-                            let cand = rng.next_usize(n_items);
-                            if cand != item && !seen.contains(&cand) {
-                                target_neg = Some(cand);
-                                break;
-                            }
-                        }
-                        if let Some(neg) = target_neg {
-                            masked_seq.push(mask_token);
-                            targets.push((pos, item, neg));
-                        } else {
-                            masked_seq.push(item);
-                        }
+                        masked_seq.push(mask_token);
+                        targets.push((pos, item));
                     } else {
                         masked_seq.push(item);
                     }
@@ -332,43 +309,144 @@ impl Bert4Rec {
                     continue;
                 }
 
-                let hidden = model.forward_all(&masked_seq);
+                // Build input embeddings for masked sequence.
+                let mut h = vec![0.0_f32; seq_len * d];
+                for (pos, &tok) in masked_seq.iter().enumerate() {
+                    let rev_pos = seq_len - 1 - pos;
+                    for f in 0..d {
+                        h[pos * d + f] =
+                            model.item_emb[tok * d + f] + model.pos_emb[rev_pos * d + f];
+                    }
+                }
 
-                for (pos, target_pos, target_neg) in targets {
-                    let repr = &hidden[pos * d..(pos + 1) * d];
+                // Forward through bidirectional GELU Transformer blocks + final LayerNorm.
+                let mut caches = Vec::with_capacity(model.layers.len());
+                for layer in &model.layers {
+                    let (next_h, cache) = layer.forward_train(&h, seq_len, None, Some(&mut rng));
+                    caches.push(cache);
+                    h = next_h;
+                }
+                let (out_h, final_ln_cache) = model.final_ln.forward(&h, seq_len);
+
+                // Compute gBCE multi-negative loss at every masked position.
+                let mut d_out_h = vec![0.0_f32; seq_len * d];
+                let inv_targets = 1.0 / targets.len() as f32;
+
+                for &(pos, target_pos) in &targets {
+                    neg_ids.clear();
+                    neg_logits.clear();
+
+                    for _ in 0..n_neg_cap {
+                        let mut picked = None;
+                        for _ in 0..MAX_NEG_TRIES {
+                            let cand = rng.next_usize(n_items);
+                            if cand != target_pos && !seen.contains(&cand) {
+                                picked = Some(cand);
+                                break;
+                            }
+                        }
+                        if let Some(neg) = picked {
+                            neg_ids.push(neg);
+                        }
+                    }
+                    if neg_ids.is_empty() {
+                        continue;
+                    }
+
+                    let repr = &out_h[pos * d..(pos + 1) * d];
                     let pos_off = target_pos * d;
-                    let neg_off = target_neg * d;
+                    let s_pos = dot(repr, &model.item_emb[pos_off..pos_off + d]);
+                    for &neg in &neg_ids {
+                        let neg_off = neg * d;
+                        neg_logits.push(dot(repr, &model.item_emb[neg_off..neg_off + d]));
+                    }
 
-                    ipos_buf.copy_from_slice(&model.item_emb[pos_off..pos_off + d]);
-                    ineg_buf.copy_from_slice(&model.item_emb[neg_off..neg_off + d]);
-
-                    let s_pos = dot(repr, &ipos_buf);
-                    let s_neg = dot(repr, &ineg_buf);
-                    let diff = s_pos - s_neg;
-
-                    // Overflow-safe BPR loss and gradient.
-                    let loss = (-log_sigmoid(diff)) as f64;
-                    let sigmoid_neg = sigmoid(-diff);
-                    total_loss += loss;
+                    let (loss, d_pos_raw) = gbce_loss_and_grad(
+                        s_pos,
+                        &neg_logits,
+                        n_items,
+                        self.gbce_t,
+                        &mut d_neg_logits[..neg_logits.len()],
+                    );
+                    total_loss += loss as f64;
                     n_samples += 1;
 
+                    let d_pos = d_pos_raw * inv_targets;
+                    let d_repr = &mut d_out_h[pos * d..(pos + 1) * d];
                     for f in 0..d {
-                        let gr_pos = -sigmoid_neg * repr[f];
-                        let gr_neg = sigmoid_neg * repr[f];
-                        let ip = ipos_buf[f];
-                        let ine = ineg_buf[f];
-                        sr_grad[f] = -sigmoid_neg * (ip - ine);
-
-                        model.item_emb[pos_off + f] = ip - lr * (gr_pos + self.lambda * ip);
-                        model.item_emb[neg_off + f] = ine - lr * (gr_neg + self.lambda * ine);
+                        let ip = model.item_emb[pos_off + f];
+                        item_grads[pos_off + f] += d_pos * repr[f];
+                        d_repr[f] += d_pos * ip;
                     }
+                    for (j, &neg) in neg_ids.iter().enumerate() {
+                        let d_neg = d_neg_logits[j] * inv_targets;
+                        let neg_off = neg * d;
+                        for f in 0..d {
+                            let ine = model.item_emb[neg_off + f];
+                            item_grads[neg_off + f] += d_neg * repr[f];
+                            d_repr[f] += d_neg * ine;
+                        }
+                    }
+                }
 
-                    // Recency-indexed rev_pos based on truncated ctx length (matches forward_all).
+                // Exact backward pass through final LayerNorm and all Transformer blocks.
+                let mut d_h = model
+                    .final_ln
+                    .backward(&d_out_h, &final_ln_cache, seq_len, &mut final_ln_grads);
+                for l in (0..model.layers.len()).rev() {
+                    d_h = model.layers[l].backward(&d_h, &caches[l], &mut layer_grads[l]);
+                }
+
+                // Scatter gradients into item_emb (including [MASK] row) and pos_emb.
+                for (pos, &tok) in masked_seq.iter().enumerate() {
                     let rev_pos = seq_len - 1 - pos;
-                    let p_off = rev_pos * d;
+                    let dh_row = &d_h[pos * d..(pos + 1) * d];
                     for f in 0..d {
-                        model.pos_emb[p_off + f] -= lr * sr_grad[f];
+                        let g = dh_row[f];
+                        item_grads[tok * d + f] += g;
+                        pos_grads[rev_pos * d + f] += g;
                     }
+                }
+
+                // One AdamW step per sequence.
+                step += 1;
+                opt.step_slice(
+                    &mut model.item_emb,
+                    &item_grads,
+                    &mut item_state.m,
+                    &mut item_state.v,
+                    lr,
+                    step,
+                    true,
+                );
+                item_grads.fill(0.0);
+
+                opt.step_slice(
+                    &mut model.pos_emb,
+                    &pos_grads,
+                    &mut pos_state.m,
+                    &mut pos_state.v,
+                    lr,
+                    step,
+                    true,
+                );
+                pos_grads.fill(0.0);
+
+                model.final_ln.apply_adamw(
+                    &mut final_ln_grads,
+                    &mut final_ln_state,
+                    &opt,
+                    lr,
+                    step,
+                );
+                for l in 0..model.layers.len() {
+                    model.layers[l].apply_adamw(
+                        &mut layer_grads[l],
+                        &mut layer_states[l],
+                        &opt,
+                        lr,
+                        step,
+                    );
                 }
             }
 
@@ -377,7 +455,11 @@ impl Bert4Rec {
                 obs.on_step(
                     iter + 1,
                     self.iterations,
-                    &format!("BERT4Rec epoch {}/{} loss={avg_loss:.4}", iter + 1, self.iterations),
+                    &format!(
+                        "BERT4Rec epoch {}/{} loss={avg_loss:.4}",
+                        iter + 1,
+                        self.iterations
+                    ),
                 );
             }
         }
@@ -386,26 +468,18 @@ impl Bert4Rec {
     }
 }
 
-/// Fitted BERT4Rec sequential recommendation model.
+/// Fitted BERT4Rec sequential recommendation model with persisted Transformer weights.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bert4RecModel {
     n_items: usize,
     d: usize,
-    n_layers: usize,
+    n_heads: usize,
     max_seq: usize,
     item_emb: Vec<f32>,
     pos_emb: Vec<f32>,
-    wq: Vec<Vec<f32>>,
-    wk: Vec<Vec<f32>>,
-    wv: Vec<Vec<f32>>,
-    ffn_w1: Vec<Vec<f32>>,
-    ffn_b1: Vec<Vec<f32>>,
-    ffn_w2: Vec<Vec<f32>>,
-    ffn_b2: Vec<Vec<f32>>,
-    ln1_g: Vec<Vec<f32>>,
-    ln1_b: Vec<Vec<f32>>,
-    ln2_g: Vec<Vec<f32>>,
-    ln2_b: Vec<Vec<f32>>,
+    layers: Vec<TransformerBlock>,
+    final_ln: LayerNorm,
 }
 
 impl Bert4RecModel {
@@ -413,7 +487,9 @@ impl Bert4RecModel {
         n_items: usize,
         d: usize,
         n_layers: usize,
+        n_heads: usize,
         max_seq: usize,
+        dropout: f32,
         seed: u64,
     ) -> Result<Self> {
         let scale = (1.0 / d as f32).sqrt();
@@ -429,60 +505,31 @@ impl Bert4RecModel {
             .checked_mul(d)
             .ok_or_else(|| Error::CapacityExceeded("pos_emb size overflow".into()))?;
 
-        let mut rng_seed = seed;
-        let mut mk = |n: usize, bump: u64| {
-            rng_seed = rng_seed.wrapping_add(bump);
-            randn_vec(n, scale, rng_seed)
-        };
+        let item_emb = randn_vec(item_len, scale, seed.wrapping_add(1));
+        let pos_emb = randn_vec(pos_len, scale, seed.wrapping_add(2));
 
-        let item_emb = mk(item_len, 1);
-        let pos_emb = mk(pos_len, 2);
-
-        let mut wq = Vec::with_capacity(n_layers);
-        let mut wk = Vec::with_capacity(n_layers);
-        let mut wv = Vec::with_capacity(n_layers);
-        let mut ffn_w1 = Vec::with_capacity(n_layers);
-        let mut ffn_b1 = Vec::with_capacity(n_layers);
-        let mut ffn_w2 = Vec::with_capacity(n_layers);
-        let mut ffn_b2 = Vec::with_capacity(n_layers);
-        let mut ln1_g = Vec::with_capacity(n_layers);
-        let mut ln1_b = Vec::with_capacity(n_layers);
-        let mut ln2_g = Vec::with_capacity(n_layers);
-        let mut ln2_b = Vec::with_capacity(n_layers);
-
+        let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            let b = (l as u64 + 1) * 10;
-            wq.push(mk(d * d, b + 3));
-            wk.push(mk(d * d, b + 4));
-            wv.push(mk(d * d, b + 5));
-            ffn_w1.push(mk(d * d_ff, b + 6));
-            ffn_b1.push(vec![0.0_f32; d_ff]);
-            ffn_w2.push(mk(d_ff * d, b + 7));
-            ffn_b2.push(vec![0.0_f32; d]);
-            ln1_g.push(vec![1.0_f32; d]);
-            ln1_b.push(vec![0.0_f32; d]);
-            ln2_g.push(vec![1.0_f32; d]);
-            ln2_b.push(vec![0.0_f32; d]);
+            layers.push(TransformerBlock::new(
+                d,
+                n_heads,
+                d_ff,
+                Activation::Gelu,
+                false,
+                dropout,
+                seed.wrapping_add((l as u64 + 1) * 100),
+            ));
         }
 
         Ok(Self {
             n_items,
             d,
-            n_layers,
+            n_heads,
             max_seq,
             item_emb,
             pos_emb,
-            wq,
-            wk,
-            wv,
-            ffn_w1,
-            ffn_b1,
-            ffn_w2,
-            ffn_b2,
-            ln1_g,
-            ln1_b,
-            ln2_g,
-            ln2_b,
+            layers,
+            final_ln: LayerNorm::new(d),
         })
     }
 
@@ -496,6 +543,12 @@ impl Bert4RecModel {
     #[inline]
     pub fn factors(&self) -> usize {
         self.d
+    }
+
+    /// Number of attention heads per Transformer block.
+    #[inline]
+    pub fn n_heads(&self) -> usize {
+        self.n_heads
     }
 
     /// Maximum sequence length used during training and inference.
@@ -522,8 +575,21 @@ impl Bert4RecModel {
         &self.pos_emb
     }
 
-    /// Run bidirectional forward pass on `tokens` (truncated to the newest `max_seq`).
-    fn forward_all(&self, tokens: &[usize]) -> Vec<f32> {
+    /// Persisted bidirectional GELU Transformer encoder blocks.
+    #[inline]
+    pub fn layers(&self) -> &[TransformerBlock] {
+        &self.layers
+    }
+
+    /// Final output [`LayerNorm`] applied after the Transformer stack.
+    #[inline]
+    pub fn final_ln(&self) -> &LayerNorm {
+        &self.final_ln
+    }
+
+    /// Run exact bidirectional Transformer forward pass on `tokens` (truncated to newest
+    /// `max_seq`).
+    pub fn forward_all(&self, tokens: &[usize]) -> Vec<f32> {
         let d = self.d;
         let start = tokens.len().saturating_sub(self.max_seq);
         let cut = &tokens[start..];
@@ -534,49 +600,38 @@ impl Bert4RecModel {
 
         let mut h = vec![0.0_f32; seq_len * d];
         for (pos, &token) in cut.iter().enumerate() {
-            let rev_pos = seq_len - 1 - pos; // 0 = newest token in window
+            let rev_pos = seq_len - 1 - pos;
             for f in 0..d {
                 h[pos * d + f] = self.item_emb[token * d + f] + self.pos_emb[rev_pos * d + f];
             }
         }
 
-        for l in 0..self.n_layers {
-            let attn_out =
-                bidirectional_attention(&h, d, seq_len, &self.wq[l], &self.wk[l], &self.wv[l]);
-            let mut h2 = vec![0.0_f32; seq_len * d];
-            for i in 0..seq_len {
-                let row = &mut h2[i * d..(i + 1) * d];
-                for f in 0..d {
-                    row[f] = h[i * d + f] + attn_out[i * d + f];
-                }
-                layer_norm(row, &self.ln1_g[l], &self.ln1_b[l]);
-            }
-
-            let d_ff = self.ffn_w1[l].len() / d;
-            let mut h_scratch = vec![0.0_f32; d_ff];
-            let mut ffn_scratch = vec![0.0_f32; d];
-            let mut h3 = vec![0.0_f32; seq_len * d];
-            for i in 0..seq_len {
-                ffn(
-                    &h2[i * d..(i + 1) * d],
-                    d,
-                    &self.ffn_w1[l],
-                    &self.ffn_b1[l],
-                    &self.ffn_w2[l],
-                    &self.ffn_b2[l],
-                    &mut h_scratch,
-                    &mut ffn_scratch,
-                );
-                let row = &mut h3[i * d..(i + 1) * d];
-                for f in 0..d {
-                    row[f] = h2[i * d + f] + ffn_scratch[f];
-                }
-                layer_norm(row, &self.ln2_g[l], &self.ln2_b[l]);
-            }
-            h = h3;
+        for layer in &self.layers {
+            h = layer.forward_eval(&h, seq_len, None);
         }
 
-        h
+        let (out, _) = self.final_ln.forward(&h, seq_len);
+        out
+    }
+
+    /// Predict next-item scores for a single sequence by appending `[MASK]` and running
+    /// the full bidirectional Transformer encoder.
+    pub fn predict_next_sequence(&self, seq: &[i32]) -> Vec<f32> {
+        let keep = self.max_seq.saturating_sub(1);
+        let start = seq.len().saturating_sub(keep);
+        let mut tokens: Vec<usize> = seq[start..].iter().map(|&id| id as usize).collect();
+        tokens.push(self.mask_token_id());
+
+        let hidden = self.forward_all(&tokens);
+        let d = self.d;
+        let last_off = (tokens.len() - 1) * d;
+        let repr = &hidden[last_off..last_off + d];
+
+        let mut scores = Vec::with_capacity(self.n_items);
+        for item in 0..self.n_items {
+            scores.push(dot(&self.item_emb[item * d..(item + 1) * d], repr));
+        }
+        scores
     }
 
     /// Generate top-`k` item recommendations for a batch of validated sequences.
@@ -602,23 +657,9 @@ impl Bert4RecModel {
             return Ok(vec![(Vec::new(), Vec::new()); n_users]);
         }
 
-        let mask_token = self.mask_token_id();
         let recommend_one = |u: usize| -> (Vec<i32>, Vec<f32>) {
             let seq = sequences.user_items(u);
-            let keep = self.max_seq.saturating_sub(1);
-            let start = seq.len().saturating_sub(keep);
-            let mut tokens: Vec<usize> = seq[start..].iter().map(|&id| id as usize).collect();
-            tokens.push(mask_token);
-
-            let hidden = self.forward_all(&tokens);
-            let d = self.d;
-            let last_off = (tokens.len() - 1) * d;
-            let repr = &hidden[last_off..last_off + d];
-
-            let mut scores = Vec::with_capacity(self.n_items);
-            for item in 0..self.n_items {
-                scores.push(dot(&self.item_emb[item * d..(item + 1) * d], repr));
-            }
+            let scores = self.predict_next_sequence(seq);
 
             let mut excl_buf;
             let excl = if exclude_seen {
@@ -633,7 +674,8 @@ impl Bert4RecModel {
         };
 
         #[cfg(feature = "parallel")]
-        let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).into_par_iter().map(recommend_one).collect();
+        let out: Vec<(Vec<i32>, Vec<f32>)> =
+            (0..n_users).into_par_iter().map(recommend_one).collect();
         #[cfg(not(feature = "parallel"))]
         let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).map(recommend_one).collect();
 
@@ -644,11 +686,24 @@ impl Bert4RecModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn sample_sequences() -> Sequences {
         let indptr = vec![0, 4, 8, 13];
         let items = vec![0, 1, 2, 3, 1, 2, 3, 4, 0, 2, 4, 5, 1];
         Sequences::new(indptr, items, None, 3, 6).expect("valid sequences")
+    }
+
+    struct LossCollector(Mutex<Vec<f64>>);
+
+    impl ProgressObserver for LossCollector {
+        fn on_step(&self, _step: usize, _total: usize, message: &str) {
+            if let Some(pos) = message.find("loss=")
+                && let Ok(val) = message[pos + 5..].trim().parse::<f64>()
+            {
+                self.0.lock().unwrap().push(val);
+            }
+        }
     }
 
     #[test]
@@ -662,6 +717,7 @@ mod tests {
         let seqs = sample_sequences();
         let cfg = Bert4Rec::new(8)
             .with_n_layers(1)
+            .with_n_heads(2)
             .with_max_seq(3)
             .with_mask_prob(0.3)
             .with_iterations(4)
@@ -705,5 +761,43 @@ mod tests {
         assert_eq!(model.max_seq(), 1);
         let recs = model.recommend_batch(&empty, 5, true).expect("recommend");
         assert_eq!(recs, vec![(vec![], vec![])]);
+    }
+
+    #[test]
+    fn sequential_order_sensitivity_and_loss_decreases() {
+        let seqs = sample_sequences();
+        let obs = LossCollector(Mutex::new(Vec::new()));
+        let model = Bert4Rec::new(8)
+            .with_n_layers(2)
+            .with_n_heads(2)
+            .with_max_seq(5)
+            .with_mask_prob(0.25)
+            .with_n_negatives(4)
+            .with_learning_rate(0.01)
+            .with_iterations(15)
+            .with_seed(13)
+            .fit_with_progress(&seqs, Some(&obs))
+            .expect("fit");
+
+        let s_ab = model.predict_next_sequence(&[0, 1]);
+        let s_ba = model.predict_next_sequence(&[1, 0]);
+        let max_diff = s_ab
+            .iter()
+            .zip(&s_ba)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "expected [0,1] vs [1,0] to yield different scores, max_diff={max_diff}"
+        );
+
+        let losses = obs.0.lock().unwrap();
+        assert_eq!(losses.len(), 15);
+        assert!(
+            losses.last().unwrap() < losses.first().unwrap(),
+            "expected BERT4Rec loss to decrease: first={}, last={}",
+            losses.first().unwrap(),
+            losses.last().unwrap()
+        );
     }
 }

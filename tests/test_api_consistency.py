@@ -20,7 +20,20 @@ from rusket.model import ImplicitRecommender, Miner, RuleMinerMixin, SequentialR
 
 # ─── Class registries ────────────────────────────────────────────────────────
 
-IMPLICIT_RECOMMENDERS = [rusket.ALS, rusket.BPR, rusket.EASE, rusket.ItemKNN, rusket.SVD, rusket.LightGCN]
+OPTIONAL_IMPLICIT_RECOMMENDERS = [
+    getattr(rusket, name)
+    for name in ("RP3beta", "ELSA", "SANSA", "GFCF")
+    if hasattr(rusket, name)
+]
+IMPLICIT_RECOMMENDERS = [
+    rusket.ALS,
+    rusket.BPR,
+    rusket.EASE,
+    rusket.ItemKNN,
+    rusket.SVD,
+    rusket.LightGCN,
+    *OPTIONAL_IMPLICIT_RECOMMENDERS,
+]
 SEQUENTIAL_RECOMMENDERS = [rusket.FPMC, rusket.SASRec]
 ALL_RECOMMENDERS = IMPLICIT_RECOMMENDERS + SEQUENTIAL_RECOMMENDERS
 
@@ -28,6 +41,11 @@ RULE_MINERS = [rusket.FPGrowth, rusket.Eclat]
 
 # FM is standalone — no from_transactions, no recommend_items in the usual sense
 STANDALONE = [rusket.FM]
+OPTIONAL_EMBEDDERS = [
+    getattr(rusket, name)
+    for name in ("IncrementalPCA",)
+    if hasattr(rusket, name)
+]
 
 ALL_CLASSES = ALL_RECOMMENDERS + RULE_MINERS + STANDALONE
 
@@ -55,8 +73,13 @@ class TestClassHierarchy:
 # ─── __init__ signature conventions ──────────────────────────────────────────
 
 
-# Deterministic models don't need seed (EASE, ItemKNN)
-STOCHASTIC_MODELS = [cls for cls in ALL_RECOMMENDERS + STANDALONE if cls not in (rusket.EASE, rusket.ItemKNN)]
+# Deterministic models don't need seed (EASE, ItemKNN, RP3beta, SANSA, GFCF)
+_DETERMINISTIC_NAMES = ("EASE", "ItemKNN", "RP3Beta", "RP3beta", "SANSA", "GFCF")
+STOCHASTIC_MODELS = [
+    cls
+    for cls in ALL_RECOMMENDERS + STANDALONE
+    if cls.__name__ not in _DETERMINISTIC_NAMES
+]
 
 
 class TestInitSignature:
@@ -188,3 +211,27 @@ class TestExcludeSeen:
     def test_has_exclude_seen(self, cls: type) -> None:
         sig = inspect.signature(cls.recommend_items)
         assert "exclude_seen" in sig.parameters, f"{cls.__name__}.recommend_items must have exclude_seen parameter"
+
+
+# ─── Embedders (IncrementalPCA) ──────────────────────────────────────────────
+
+
+class TestEmbedders:
+    """Verify public API conventions for embedding/decomposition classes."""
+
+    @pytest.mark.parametrize(
+        "cls",
+        OPTIONAL_EMBEDDERS or [pytest.param(None, marks=pytest.mark.skip(reason="IncrementalPCA not exported"))],
+        ids=lambda c: c.__name__ if c is not None else "missing",
+    )
+    def test_embedder_api(self, cls: type) -> None:
+        assert cls.__doc__ is not None, f"{cls.__name__} must have a class docstring"
+        assert hasattr(cls, "fit") or hasattr(cls, "partial_fit"), (
+            f"{cls.__name__} must expose fit or partial_fit"
+        )
+        assert hasattr(cls, "transform"), f"{cls.__name__} must expose transform"
+        sig = inspect.signature(cls.__init__)
+        assert "random_state" not in sig.parameters, (
+            f"{cls.__name__}.__init__ uses 'random_state' — rename to 'seed'"
+        )
+

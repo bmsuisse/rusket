@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from rusket._rusket import bert4rec_fit, bert4rec_predict  # type: ignore[attr-defined]
+from rusket._rusket import bert4rec_fit_model, bert4rec_predict  # type: ignore[attr-defined]
 
 from ..model import SequentialRecommender
 
@@ -29,14 +29,24 @@ class BERT4Rec(SequentialRecommender):
         Embedding dimensionality (latent factors).
     n_layers : int
         Number of transformer blocks.
+    n_heads : int, default=1
+        Number of attention heads (must divide ``factors``).
     max_seq : int
         Maximum sequence length to consider.
+    dropout : float, default=0.0
+        Dropout probability applied inside Transformer blocks.
     mask_prob : float, default=0.2
         Probability of masking an item during the Cloze task training.
     learning_rate : float
-        Adam learning rate.
+        AdamW learning rate.
     lambda\\_ : float
-        L2 regularization coefficient.
+        Legacy L2 regularization coefficient.
+    weight_decay : float, default=1e-4
+        Decoupled AdamW weight decay coefficient.
+    n_negatives : int, default=16
+        Number of negative samples per masked position for gBCE loss.
+    gbce_t : float, default=0.75
+        gBCE calibration parameter in ``[0.0, 1.0]``.
     iterations : int
         Number of training epochs.
     seed : int or None
@@ -60,16 +70,26 @@ class BERT4Rec(SequentialRecommender):
         seed: int | None = None,
         verbose: int = 0,
         use_cuda: bool | None = None,
+        n_heads: int = 1,
+        dropout: float = 0.0,
+        n_negatives: int = 16,
+        gbce_t: float = 0.75,
+        weight_decay: float = 1e-4,
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
         super().__init__(**kwargs)
         self.factors = factors
         self.n_layers = n_layers
+        self.n_heads = n_heads
         self.max_seq = max_seq
+        self.dropout = dropout
         self.mask_prob = mask_prob
         self.learning_rate = learning_rate
         self.lambda_ = lambda_
+        self.weight_decay = weight_decay
+        self.n_negatives = n_negatives
+        self.gbce_t = gbce_t
         self.iterations = iterations
         self.seed = seed
         self.verbose = verbose
@@ -91,8 +111,9 @@ class BERT4Rec(SequentialRecommender):
     def __repr__(self) -> str:
         return (
             f"BERT4Rec(factors={self.factors}, n_layers={self.n_layers}, "
-            f"max_seq={self.max_seq}, mask_prob={self.mask_prob}, "
-            f"iterations={self.iterations})"
+            f"n_heads={self.n_heads}, max_seq={self.max_seq}, "
+            f"mask_prob={self.mask_prob}, n_negatives={self.n_negatives}, "
+            f"gbce_t={self.gbce_t}, iterations={self.iterations})"
         )
 
     @classmethod
@@ -178,21 +199,25 @@ class BERT4Rec(SequentialRecommender):
 
         encoded_seqs_rust = [list(map(int, seq)) for seq in encoded_seqs]
 
-        ei = bert4rec_fit(
+        self._rust_model: Any = bert4rec_fit_model(
             encoded_seqs_rust,
             self._n_items,
             self.factors,
             self.n_layers,
+            self.n_heads,
             self.max_seq,
+            float(self.dropout),
             float(self.mask_prob),
             float(self.learning_rate),
-            float(self.lambda_),
+            float(self.weight_decay if self.weight_decay > 0 else self.lambda_),
+            self.n_negatives,
+            float(self.gbce_t),
             self.iterations,
             int(seed),
             bool(self.verbose),
         )
 
-        self._item_factors = np.asarray(ei, dtype=np.float32)
+        self._item_factors = np.asarray(self._rust_model.item_embeddings(), dtype=np.float32)
         self._user_sequences = {u: list(seq) for u, seq in enumerate(sequences)}
         self.item_names = [str(it) for it in sorted_items]
         self.fitted = True
@@ -246,15 +271,22 @@ class BERT4Rec(SequentialRecommender):
         encoded_seq = [self._item_map[it] for it in sequence if it in self._item_map]
         encoded_seq_rust = [int(i) for i in encoded_seq]
 
-        # Use batch predict, even for a single user
-        ids, scores = bert4rec_predict(
-            self._item_factors,
-            [encoded_seq_rust],
-            self.max_seq,
-            bool(exclude_seen),
-            self._n_items,
-            int(n),
-        )
+        rust_model = getattr(self, "_rust_model", None)
+        if rust_model is not None:
+            ids, scores = rust_model.recommend_batch(
+                [encoded_seq_rust],
+                int(n),
+                bool(exclude_seen),
+            )
+        else:
+            ids, scores = bert4rec_predict(
+                self._item_factors,
+                [encoded_seq_rust],
+                self.max_seq,
+                bool(exclude_seen),
+                self._n_items,
+                int(n),
+            )
 
         top_ids = ids[0]
         top_scores = scores[0]
