@@ -50,9 +50,7 @@ pub fn fused_gram_top_k(
         )));
     }
     if !shrinkage.is_finite() || shrinkage < 0.0 {
-        return Err(Error::InvalidParameter(
-            "shrinkage must be finite and >= 0".into(),
-        ));
+        return Err(Error::InvalidParameter("shrinkage must be finite and >= 0".into()));
     }
 
     // Standardize to left * right of shape (n_out, n_inner) * (n_inner, n_out).
@@ -74,11 +72,7 @@ pub fn fused_gram_top_k(
             }
             touched.clear();
 
-            let mut counts: Vec<u32> = if use_shrinkage {
-                vec![0u32; n_out]
-            } else {
-                Vec::new()
-            };
+            let mut counts: Vec<u32> = if use_shrinkage { vec![0u32; n_out] } else { Vec::new() };
 
             let l_start = left.indptr()[row_idx] as usize;
             let l_end = left.indptr()[row_idx + 1] as usize;

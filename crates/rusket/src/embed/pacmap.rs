@@ -10,12 +10,12 @@
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::ProgressObserver;
 use crate::embed::nn_descent;
 use crate::embed::pca::{Pca, PcaSolver};
 use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
 use crate::math::simd;
-use crate::ProgressObserver;
 
 /// Configuration for [`pacmap_fit`].
 #[derive(Debug, Clone)]
@@ -80,11 +80,7 @@ fn sample_near_pairs_scaled(
                 cnt += 1;
             }
         }
-        sigma[i] = if cnt > 0 {
-            (sum / cnt as f32).max(1e-6)
-        } else {
-            1.0
-        };
+        sigma[i] = if cnt > 0 { (sum / cnt as f32).max(1e-6) } else { 1.0 };
     }
 
     let mut pairs = Vec::with_capacity(n * k_near);
@@ -110,16 +106,9 @@ fn sample_near_pairs_scaled(
 
 /// Mid-near pairs per PaCMAP paper: for each pair, sample 6 random candidates (`!= i`)
 /// and pick the 2nd closest.
-fn sample_mid_near_pairs(
-    data: &[f32],
-    n: usize,
-    d: usize,
-    mn_per_point: usize,
-    seed: u64,
-) -> Vec<(u32, u32)> {
+fn sample_mid_near_pairs(data: &[f32], n: usize, d: usize, mn_per_point: usize, seed: u64) -> Vec<(u32, u32)> {
     let sample_one = |i: usize| -> Vec<(u32, u32)> {
-        let mut rng =
-            XorShift64::new(seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let mut rng = XorShift64::new(seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let mut local = Vec::with_capacity(mn_per_point);
         let mut cands: [(f32, u32); 6] = [(f32::INFINITY, 0); 6];
         let row_i = &data[i * d..(i + 1) * d];
@@ -152,8 +141,7 @@ fn sample_mid_near_pairs(
 /// Further pairs: random pairs for global repulsion.
 fn sample_further_pairs(n: usize, fp_per_point: usize, seed: u64) -> Vec<(u32, u32)> {
     let sample_one = |i: usize| -> Vec<(u32, u32)> {
-        let mut rng =
-            XorShift64::new(seed.wrapping_add((i as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) + 1));
+        let mut rng = XorShift64::new(seed.wrapping_add((i as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) + 1));
         let mut local = Vec::with_capacity(fp_per_point);
         for _ in 0..fp_per_point {
             let mut j = rng.next_usize(n);
@@ -199,9 +187,7 @@ fn pca_init(data: &[f32], n: usize, d: usize, nc: usize, seed: u64) -> Vec<f32> 
     }
 
     let mut rng = XorShift64::new(seed);
-    (0..n * nc)
-        .map(|_| (rng.next_f32() - 0.5) * 2e-4)
-        .collect()
+    (0..n * nc).map(|_| (rng.next_f32() - 0.5) * 2e-4).collect()
 }
 
 struct AdamState {
@@ -266,11 +252,7 @@ fn build_adjacency(
     mn_pairs: &[(u32, u32)],
     fp_pairs: &[(u32, u32)],
 ) -> (Vec<u32>, Vec<(u32, u8)>) {
-    let groups: [(&[(u32, u32)], u8); 3] = [
-        (near_pairs, PAIR_NEAR),
-        (mn_pairs, PAIR_MN),
-        (fp_pairs, PAIR_FP),
-    ];
+    let groups: [(&[(u32, u32)], u8); 3] = [(near_pairs, PAIR_NEAR), (mn_pairs, PAIR_MN), (fp_pairs, PAIR_FP)];
 
     let mut degree = vec![0u32; n];
     for (pairs, _) in groups.iter() {
@@ -389,9 +371,7 @@ pub fn pacmap_fit(
     progress: Option<&dyn ProgressObserver>,
 ) -> Result<Vec<f32>> {
     if n < 3 {
-        return Err(Error::InvalidParameter(
-            "PaCMAP requires at least 3 data points".into(),
-        ));
+        return Err(Error::InvalidParameter("PaCMAP requires at least 3 data points".into()));
     }
     if d == 0 {
         return Err(Error::InvalidShape("feature dimension d must be >= 1".into()));
@@ -406,9 +386,7 @@ pub fn pacmap_fit(
         )));
     }
     if config.n_components == 0 {
-        return Err(Error::InvalidParameter(
-            "n_components must be >= 1".into(),
-        ));
+        return Err(Error::InvalidParameter("n_components must be >= 1".into()));
     }
 
     // Clamp n_components safely so pca_init, optimization, and output shape always agree.

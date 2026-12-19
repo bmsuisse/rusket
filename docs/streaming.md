@@ -26,14 +26,15 @@ graph LR
 ## Reading from Disk (Parquet / CSV)
 
 ```python
-import pandas as pd
+import pyarrow.parquet as pq
 from rusket import FPMiner
 
 miner = FPMiner(n_items=100_000)
 
-for chunk in pd.read_parquet("massive_event_log.parquet", chunksize=10_000_000):
-    txn_ids = chunk["user_session"].to_numpy(dtype="int64")
-    item_ids = chunk["product_id"].to_numpy(dtype="int32")
+parquet_file = pq.ParquetFile("massive_event_log.parquet")
+for batch in parquet_file.iter_batches(batch_size=10_000_000, columns=["user_session", "product_id"]):
+    txn_ids = batch.column("user_session").to_numpy(zero_copy_only=False).astype("int64", copy=False)
+    item_ids = batch.column("product_id").to_numpy(zero_copy_only=False).astype("int32", copy=False)
     miner.add_chunk(txn_ids, item_ids)
 
 freq_itemsets = miner.mine(

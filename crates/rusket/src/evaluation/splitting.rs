@@ -40,11 +40,7 @@ pub fn train_test_split(n_rows: usize, test_ratio: f64, seed: u64) -> Result<Vec
 /// interaction with the largest timestamp is held out (ties keep the earliest index).
 /// When `timestamps` is `None`, one interaction per user is selected uniformly at
 /// random using a deterministic [`XorShift64`] PRNG seeded by `seed`.
-pub fn leave_one_out(
-    user_ids: &[i32],
-    timestamps: Option<&[i64]>,
-    seed: u64,
-) -> Result<Vec<bool>> {
+pub fn leave_one_out(user_ids: &[i32], timestamps: Option<&[i64]>, seed: u64) -> Result<Vec<bool>> {
     let n = user_ids.len();
     if let Some(ts) = timestamps
         && ts.len() != n

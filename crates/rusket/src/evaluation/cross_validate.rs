@@ -5,12 +5,12 @@ use ahash::AHashMap;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::ProgressObserver;
 use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
 use crate::evaluation::metrics::{hit_rate_at_k, ndcg_at_k, precision_at_k, recall_at_k};
 use crate::math::rng::XorShift64;
-use crate::math::scoring::{score_users_tiled, ScoreBiases};
-use crate::ProgressObserver;
+use crate::math::scoring::{ScoreBiases, score_users_tiled};
 
 /// Primary metric used to select the best configuration during cross-validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,9 +174,7 @@ pub fn build_cv_folds(
         )));
     }
     if n_folds < 2 {
-        return Err(Error::InvalidParameter(format!(
-            "n_folds must be >= 2, got {n_folds}"
-        )));
+        return Err(Error::InvalidParameter(format!("n_folds must be >= 2, got {n_folds}")));
     }
     if n < n_folds {
         return Err(Error::InvalidParameter(format!(
@@ -192,11 +190,7 @@ pub fn build_cv_folds(
     let mut fold_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_folds);
     for fi in 0..n_folds {
         let start = fi * fold_size;
-        let end = if fi == n_folds - 1 {
-            n
-        } else {
-            (fi + 1) * fold_size
-        };
+        let end = if fi == n_folds - 1 { n } else { (fi + 1) * fold_size };
         fold_ranges.push((start, end));
     }
 
@@ -416,17 +410,9 @@ where
     };
 
     #[cfg(feature = "parallel")]
-    let results: Result<Vec<CvConfigResult>> = configs
-        .par_iter()
-        .enumerate()
-        .map(run_config)
-        .collect();
+    let results: Result<Vec<CvConfigResult>> = configs.par_iter().enumerate().map(run_config).collect();
     #[cfg(not(feature = "parallel"))]
-    let results: Result<Vec<CvConfigResult>> = configs
-        .iter()
-        .enumerate()
-        .map(run_config)
-        .collect();
+    let results: Result<Vec<CvConfigResult>> = configs.iter().enumerate().map(run_config).collect();
 
     let configs_out = results?;
     let mut best_config_idx = 0usize;

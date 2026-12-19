@@ -288,12 +288,7 @@ impl Fin {
     }
 
     /// Mine frequent itemsets from a binary CSR matrix (`indptr`, `indices`, `n_items`).
-    pub fn mine_csr(
-        &self,
-        indptr: &[i32],
-        indices: &[i32],
-        n_items: usize,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_csr(&self, indptr: &[i32], indices: &[i32], n_items: usize) -> Result<FrequentItemsets> {
         let txns = transactions_from_csr(indptr, indices, n_items)?;
         self.mine(&txns)
     }
@@ -305,16 +300,10 @@ impl Fin {
     }
 }
 
-pub(crate) fn mine_fin_txns(
-    txns: &Transactions,
-    min_count: u64,
-    max_len: Option<usize>,
-) -> Result<FrequentItemsets> {
+pub(crate) fn mine_fin_txns(txns: &Transactions, min_count: u64, max_len: Option<usize>) -> Result<FrequentItemsets> {
     let n_rows = txns.n_transactions() as u64;
     let item_counts = count_items(txns);
-    let Some((global_to_local, original_items)) =
-        filter_and_sort_items(&item_counts, min_count, false)
-    else {
+    let Some((global_to_local, original_items)) = filter_and_sort_items(&item_counts, min_count, false) else {
         return Ok(FrequentItemsets::empty(n_rows));
     };
 

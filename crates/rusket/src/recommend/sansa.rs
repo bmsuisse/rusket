@@ -76,19 +76,13 @@ impl Sansa {
 
     fn validate(&self) -> Result<()> {
         if !self.l2.is_finite() || self.l2 <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "l2 must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("l2 must be finite and > 0".into()));
         }
         if !self.density.is_finite() || self.density <= 0.0 || self.density > 1.0 {
-            return Err(Error::InvalidParameter(
-                "density must be finite and in (0, 1]".into(),
-            ));
+            return Err(Error::InvalidParameter("density must be finite and in (0, 1]".into()));
         }
         if self.target_nnz_per_row == 0 {
-            return Err(Error::InvalidParameter(
-                "target_nnz_per_row must be > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("target_nnz_per_row must be > 0".into()));
         }
         Ok(())
     }
@@ -202,9 +196,7 @@ fn build_sparse_gram_lower(
 /// Compare `(col, val)` descending by `|val|`, breaking ties by ascending `col`.
 #[inline]
 fn cmp_abs_desc(a: &(usize, f64), b: &(usize, f64)) -> Ordering {
-    b.1.abs()
-        .total_cmp(&a.1.abs())
-        .then_with(|| a.0.cmp(&b.0))
+    b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0))
 }
 
 /// Left-looking sparse Incomplete Cholesky factorization `G ≈ L L^T`.
@@ -363,8 +355,7 @@ fn refine_inverse_lower(
         };
 
         #[cfg(feature = "parallel")]
-        let next_rows: Vec<Vec<(usize, f64)>> =
-            (0..n_items).into_par_iter().map(compute_row).collect();
+        let next_rows: Vec<Vec<(usize, f64)>> = (0..n_items).into_par_iter().map(compute_row).collect();
         #[cfg(not(feature = "parallel"))]
         let next_rows: Vec<Vec<(usize, f64)>> = (0..n_items).map(compute_row).collect();
         m_rows = next_rows;
@@ -557,12 +548,7 @@ mod tests {
         assert!(Sansa::new().l2(0.0).fit(&csr.as_view()).is_err());
         assert!(Sansa::new().density(0.0).fit(&csr.as_view()).is_err());
         assert!(Sansa::new().density(1.5).fit(&csr.as_view()).is_err());
-        assert!(
-            Sansa::new()
-                .target_nnz_per_row(0)
-                .fit(&csr.as_view())
-                .is_err()
-        );
+        assert!(Sansa::new().target_nnz_per_row(0).fit(&csr.as_view()).is_err());
         assert!(m1.similar_items(99, 2).is_err());
     }
 }

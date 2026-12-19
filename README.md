@@ -10,7 +10,8 @@
 <p align="center">
   <a href="https://pypi.org/project/rusket/"><img src="https://img.shields.io/pypi/v/rusket?color=%2334D058&logo=pypi&logoColor=white" alt="PyPI"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-blue?logo=python&logoColor=white" alt="Python"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.83%2B-orange?logo=rust" alt="Rust"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust" alt="Rust"></a>
+  <a href="https://crates.io/crates/rusket"><img src="https://img.shields.io/crates/v/rusket.svg?color=%23DEA584&logo=rust" alt="crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
   <a href="https://bmsuisse.github.io/rusket/"><img src="https://img.shields.io/badge/docs-Zensical-blue" alt="Docs"></a>
 </p>
@@ -24,7 +25,8 @@
 | ⚡ **Blazing fast** | All algorithms run in compiled Rust (via PyO3) with multi-threaded Rayon parallelism and SIMD-accelerated kernels. ALS is **11×**, and FP-Growth is **140×** faster than PySpark. |
 | 📦 **Zero dependencies** | No TensorFlow, no PyTorch, no JVM. A single ~3 MB wheel is all you need — `pip install rusket` and go. |
 | 🧑‍💻 **Easy to use** | Common cases are one-liners: `model.recommend_items(user_id)`, `model.recommend_users(item_id)`, `model.export_item_factors()` for vector/embedding export. No boilerplate. |
-| 🏗️ **Modern data stack** | Native Pandas, Polars, and Apache Spark support with zero-copy Arrow transfers. Works seamlessly with Delta Lake, Databricks, Snowflake, and any dbt/Parquet pipeline. |
+| 🏗️ **Modern data stack** | Native **Arrow PyCapsule** zero-copy interop for **Pandas 3.0+**, **Polars**, **PyArrow**, **DuckDB**, and **PySpark**. Works seamlessly with Delta Lake, Databricks, Snowflake, and Parquet pipelines. |
+| 🦀 **Pure-Rust crate** | Available as a standalone [`rusket`](https://crates.io/crates/rusket) crate on crates.io with zero Python/PyO3 dependencies — see the [Rust guide](docs/rust.md). |
 
 ---
 
@@ -34,7 +36,7 @@
 
 **Zero runtime dependencies.** No TensorFlow, no PyTorch, no JVM — just `pip install rusket` and go. The entire engine is compiled Rust, distributed as a single ~3 MB wheel.
 
-It features Collaborative Filtering (ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, EASE), Sequential Recommendation (FPMC, SASRec), Context-aware Prediction (FM), Pattern Mining (FP-Growth, Eclat, FIN, LCM, HUPM, PrefixSpan), and built-in Hyperparameter Tuning (Optuna + MLflow tracking) with high performance and low memory footprints. Both functional and OOP APIs are available for seamless integration.
+It features Collaborative Filtering (**ALS**, **BPR**, **SVD**, **LightGCN**, **ItemKNN**, **UserKNN**, **EASE**, **RP3Beta**, **ELSA**, **SANSA**, **GFCF**), Sequential Recommendation (**FPMC**, real-backprop **SASRec / gSASRec**, **BERT4Rec**), Context-aware Prediction (**FM**), native **HNSW ANN** retrieval, Pattern Mining (**FP-Growth**, **Eclat**, **FIN**, **NegFIN**, **LCM**, **HUPM**, **PrefixSpan**), portable `.rusket` safetensors serialization, and built-in Hyperparameter Tuning (Optuna + MLflow tracking). Both Python (zero runtime deps) and [pure-Rust crate](docs/rust.md) APIs are available.
 
 ---
 
@@ -45,7 +47,7 @@ It features Collaborative Filtering (ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, 
 | **Core language** | Rust (PyO3) | TF + PyTorch + Cython | Cython / C++ | Scala / Java (JVM) |
 | **Runtime deps** | **0** | TF + PyTorch + gensim (~2 GB) | OpenBLAS / MKL | JVM + Spark |
 | **Install size** | ~3 MB | ~2 GB | ~50 MB | ~300 MB |
-| **Algorithms** | ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, EASE, FM, FPMC, SASRec, FP-Growth, Eclat, FIN, LCM, HUPM, PrefixSpan | ALS, BPR, SVD, LightGCN, ItemCF, FM, DeepFM, ... | ALS, BPR | ALS, FP-Growth, PrefixSpan |
+| **Algorithms** | ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, EASE, RP3Beta, ELSA, SANSA, GFCF, FM, FPMC, gSASRec, BERT4Rec, FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM, PrefixSpan | ALS, BPR, SVD, LightGCN, ItemCF, FM, DeepFM, ... | ALS, BPR | ALS, FP-Growth, PrefixSpan |
 | **Recommender API** | ✅ Hybrid Engine + i2i Similarity | ✅ | ✅ | ✅ (ALS only) |
 | **Graph & Embeddings** | ✅ NetworkX Export, Vector DB Export | ❌ | ❌ | ❌ |
 | **OOP class API** | ✅ `ALS.from_transactions(df).fit()` | ✅ | ✅ | ✅ |
@@ -425,22 +427,26 @@ Every algorithm in `rusket` exposes a **class-based API** in addition to the fun
 |-------|--------------|-------------|
 | `FPGrowth` | `Miner`, `RuleMinerMixin` | FP-Tree parallel mining |
 | `Eclat` | `Miner`, `RuleMinerMixin` | Vertical bitset mining |
-| `FPGrowth` | `Miner`, `RuleMinerMixin` | Frequent Pattern Growth algorithm |
-| `FIN` | `Miner`, `RuleMinerMixin` | FP-tree Node-list intersection mining |
+| `FIN` / `NegFIN` | `Miner`, `RuleMinerMixin` | Node-list / N-list intersection mining |
 | `LCM` | `Miner`, `RuleMinerMixin` | Linear-time Closed itemset Mining |
 | `HUPM` | `Miner` | High-Utility Pattern Mining (EFIM) |
 | `PrefixSpan` | `Miner` | Sequential pattern mining |
-| `ALS` | `ImplicitRecommender` | Alternating Least Squares CF |
+| `ALS` / `eALS` | `ImplicitRecommender` | Alternating Least Squares CF (CG / Cholesky / eALS) |
 | `BPR` | `ImplicitRecommender` | Bayesian Personalized Ranking CF |
-| `SVD` | `ImplicitRecommender` | Funk SVD (biased SGD) |
-| `LightGCN` | `ImplicitRecommender` | Graph Convolutional CF |
+| `SVD` | `ImplicitRecommender` | Funk SVD / SVD++ (biased SGD) |
+| `LightGCN` | `ImplicitRecommender` | Graph Convolutional CF with InfoNCE SSL |
 | `ItemKNN` | `ImplicitRecommender` | Item-based k-NN CF |
 | `UserKNN` | `ImplicitRecommender` | User-based k-NN CF |
 | `EASE` | `ImplicitRecommender` | Embarrassingly Shallow Autoencoders |
+| `RP3Beta` | `ImplicitRecommender` | 3-step bipartite random walk recommender |
+| `ELSA` | `ImplicitRecommender` | Scalable Linear Shallow Autoencoder |
+| `SANSA` | `ImplicitRecommender` | Sparse incomplete-Cholesky autoencoder |
+| `GFCF` | `ImplicitRecommender` | Graph Filter Collaborative Filtering |
 | `FM` | `BaseModel` | Factorization Machines (CTR prediction) |
 | `FPMC` | `SequentialRecommender` | Factorizing Personalized Markov Chains |
-| `SASRec` | `SequentialRecommender` | Self-Attentive Sequential Recommendation |
-| `HybridEmbeddingIndex` | — | CF + semantic embedding fusion |
+| `SASRec` | `SequentialRecommender` | Self-Attentive Sequential Rec (gSASRec, real Rust backprop) |
+| `BERT4Rec` | `SequentialRecommender` | Bidirectional Transformer Sequential Rec (real Rust backprop) |
+| `HybridEmbeddingIndex` | — | CF + semantic embedding fusion + HNSW/native ANN |
 
 All classes share the following data-ingestion class methods inherited from `BaseModel`:
 
@@ -463,8 +469,8 @@ rules  = model.association_rules(metric="lift")    # pd.DataFrame [antecedents, 
 recs   = model.recommend_items(["bread", "milk"])  # list of suggested items
 ```
 
-`ImplicitRecommender` subclasses (`ALS`, `BPR`, `SVD`, `LightGCN`, `ItemKNN`, `UserKNN`, `EASE`) follow the **scikit-learn** `fit()`/`predict()` pattern.
-`SequentialRecommender` subclasses (`FPMC`, `SASRec`) use `from_transactions(..., time_col=...).fit()` for sequential next-item prediction:
+`ImplicitRecommender` subclasses (`ALS`, `BPR`, `SVD`, `LightGCN`, `ItemKNN`, `UserKNN`, `EASE`, `RP3Beta`, `ELSA`, `SANSA`, `GFCF`) follow the **scikit-learn** `fit()`/`predict()` pattern.
+`SequentialRecommender` subclasses (`FPMC`, `SASRec`, `BERT4Rec`) use `from_transactions(..., timestamp_col=...).fit()` for sequential next-item prediction:
 
 ```python
 # Option A — construct then fit with a sparse matrix
@@ -891,20 +897,19 @@ rusket.is_gpu_enabled()  # → False
 
 #### Supported Models
 
-All 12 recommender models respect the global GPU flag:
+Model **training** executes in compiled multi-threaded Rust; optional GPU acceleration (via CuPy or PyTorch CUDA) is applied to **scoring/inference** on the models below:
 
 | Model | GPU-accelerated operations |
 |-------|--------------------------|
-| **ALS / eALS** | Gramian, Cholesky solve, batch scoring |
-| **BPR** | SGD updates, batch recommend |
-| **SVD** | Factor updates, batch scoring |
-| **EASE** | Gram matrix inversion |
-| **ItemKNN / UserKNN** | Similarity scoring |
-| **LightGCN** | Graph convolution, scoring |
-| **FM** | Prediction |
-| **FPMC** | Factor updates |
-| **SASRec / BERT4Rec** | Attention forward pass |
-| **NMF** | Multiplicative updates |
+| **ALS / eALS** | User/item scoring (`gpu_score_user`) |
+| **BPR** | User/item scoring (`gpu_score_user`) |
+| **SVD** | User/item scoring (`gpu_score_user`) |
+| **NMF** | User/item scoring (`gpu_score_user`) |
+| **LightGCN** | User/item scoring (`gpu_score_user`) |
+| **FPMC** | User/item scoring (`gpu_score_user`) |
+| **EASE** | Sparse-dense scoring matmul (`gpu_sparse_dense_matmul`) |
+| **ItemKNN** | Optional CUDA scoring path |
+| **UserKNN / FM / SASRec / BERT4Rec** | Flag accepted for API consistency; runs on Rust CPU backend |
 
 #### Installation
 
@@ -1036,7 +1041,7 @@ To pass the "1 Billion Row" threshold without OOM crashes, `rusket` employs a ze
 
 ### Prerequisites
 
-- **Rust** 1.83+ (`rustup update`)
+- **Rust** 1.85+ (`rustup update`)
 - **Python** 3.10+
 - [**uv**](https://docs.astral.sh/uv/) (recommended package manager)
 
@@ -1053,11 +1058,13 @@ uv run maturin develop --release
 # Run the full test suite
 uv run pytest tests/ -x -q
 
-# Type-check the Python layer
-uv run pyright rusket/
+# Type-check and lint the Python layer
+uv run basedpyright
+uv run ruff check rusket/ tests/ examples/
 
-# Cargo check (Rust)
+# Pure-Rust core check & tests
 cargo check
+cargo test
 ```
 
 ### Run Examples

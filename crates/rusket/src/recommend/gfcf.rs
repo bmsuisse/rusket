@@ -80,9 +80,7 @@ impl Gfcf {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.alpha.is_finite() || self.alpha < 0.0 || self.alpha > 1.0 {
-            return Err(Error::InvalidParameter(
-                "alpha must be finite and in [0, 1]".into(),
-            ));
+            return Err(Error::InvalidParameter("alpha must be finite and in [0, 1]".into()));
         }
         Ok(())
     }
@@ -149,13 +147,7 @@ impl Gfcf {
                 a_data[pos] = dt[pos] * du * item_norm[j];
             }
         }
-        let a_norm = CsrMatrix::new(
-            ip.to_vec(),
-            ix.to_vec(),
-            a_data,
-            n_users,
-            n_items,
-        )?;
+        let a_norm = CsrMatrix::new(ip.to_vec(), ix.to_vec(), a_data, n_users, n_items)?;
         let a_norm_t = a_norm.as_view().transpose();
 
         // Randomized SVD on A_norm to extract top-k right singular vectors V_k.
@@ -164,14 +156,7 @@ impl Gfcf {
         let l = (k + oversample).min(n_users).min(n_items);
 
         let v_k = if self.alpha < 1.0 && k > 0 {
-            randomized_right_singular_vectors(
-                &a_norm.as_view(),
-                &a_norm_t.as_view(),
-                k,
-                l,
-                self.n_iter,
-                self.seed,
-            )?
+            randomized_right_singular_vectors(&a_norm.as_view(), &a_norm_t.as_view(), k, l, self.n_iter, self.seed)?
         } else {
             vec![0.0f32; n_items * k]
         };

@@ -6,7 +6,7 @@ use ahash::AHashMap;
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
-use crate::math::scoring::{cmp_score_desc, score_users_tiled, ScoreBiases};
+use crate::math::scoring::{ScoreBiases, cmp_score_desc, score_users_tiled};
 use crate::math::simd;
 
 /// Strategy for combining candidate lists produced by multiple retrievers.
@@ -116,11 +116,7 @@ fn merge_candidates(per_model: &[&[(i32, f32)]], strategy: MergeStrategy) -> Vec
     out
 }
 
-fn rerank_user(
-    candidates: &[(i32, f32)],
-    user_id: usize,
-    reranker: &RerankerFactors<'_>,
-) -> Vec<(i32, f32)> {
+fn rerank_user(candidates: &[(i32, f32)], user_id: usize, reranker: &RerankerFactors<'_>) -> Vec<(i32, f32)> {
     let k = reranker.k_factors;
     let u_start = user_id * k;
     let u_end = u_start + k;
@@ -167,9 +163,7 @@ pub fn pipeline_batch_recommend(
     budget_bytes: usize,
 ) -> Result<PipelineResult> {
     if retrievers.is_empty() {
-        return Err(Error::InvalidParameter(
-            "at least one retriever is required".into(),
-        ));
+        return Err(Error::InvalidParameter("at least one retriever is required".into()));
     }
     if let MergeStrategy::Rrf { k } = merge_strategy
         && (!k.is_finite() || k < 0.0)
@@ -276,10 +270,7 @@ pub fn pipeline_batch_recommend(
         let merged_slice: &[(i32, f32)] = if n_retrievers == 1 {
             &per_retriever[0][pos]
         } else {
-            let refs: Vec<&[(i32, f32)]> = per_retriever
-                .iter()
-                .map(|r| r[pos].as_slice())
-                .collect();
+            let refs: Vec<&[(i32, f32)]> = per_retriever.iter().map(|r| r[pos].as_slice()).collect();
             merged_buf = merge_candidates(&refs, merge_strategy);
             &merged_buf
         };
@@ -297,10 +288,7 @@ pub fn pipeline_batch_recommend(
     };
 
     #[cfg(feature = "parallel")]
-    let per_user: Vec<Vec<(i32, i32, f32)>> = (0..n_targets)
-        .into_par_iter()
-        .map(finish_user)
-        .collect();
+    let per_user: Vec<Vec<(i32, i32, f32)>> = (0..n_targets).into_par_iter().map(finish_user).collect();
     #[cfg(not(feature = "parallel"))]
     let per_user: Vec<Vec<(i32, i32, f32)>> = (0..n_targets).map(finish_user).collect();
 

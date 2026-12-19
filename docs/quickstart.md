@@ -91,13 +91,15 @@ suggestions = model.recommend_items(basket_contents, n=3)
 ## Billion-Scale Streaming
 
 ```python
+import pyarrow.parquet as pq
 from rusket import FPMiner
 
 miner = FPMiner(n_items=500_000)
 
-for chunk in pd.read_parquet("sales_fact.parquet", chunksize=10_000_000):
-    txn  = chunk["receipt_id"].to_numpy(dtype="int64")
-    item = chunk["product_idx"].to_numpy(dtype="int32")
+parquet_file = pq.ParquetFile("sales_fact.parquet")
+for batch in parquet_file.iter_batches(batch_size=10_000_000, columns=["receipt_id", "product_idx"]):
+    txn = batch.column("receipt_id").to_numpy(zero_copy_only=False).astype("int64", copy=False)
+    item = batch.column("product_idx").to_numpy(zero_copy_only=False).astype("int32", copy=False)
     miner.add_chunk(txn, item)
 
 freq  = miner.mine(min_support=0.001, max_len=3)

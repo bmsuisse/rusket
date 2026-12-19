@@ -103,12 +103,7 @@ mod tests {
         let csr = CsrMatrix::from_coo(&[0, 1, 2, 3], &[0, 1, 2, 3], &[1.0; 4], 4, 5).unwrap();
         let view = csr.as_view();
 
-        let init = Bpr::new()
-            .factors(4)
-            .iterations(0)
-            .seed(11)
-            .fit(&view)
-            .unwrap();
+        let init = Bpr::new().factors(4).iterations(0).seed(11).fit(&view).unwrap();
         let trained = Bpr::new()
             .factors(4)
             .learning_rate(0.1)
@@ -142,12 +137,7 @@ mod tests {
         let csr = CsrMatrix::from_coo(&rows, &cols, &vals, 4, 5).unwrap();
         let view = csr.as_view();
 
-        let svd_init = FunkSvd::new()
-            .factors(4)
-            .iterations(0)
-            .seed(3)
-            .fit(&view)
-            .unwrap();
+        let svd_init = FunkSvd::new().factors(4).iterations(0).seed(3).fit(&view).unwrap();
         let svd_fit = FunkSvd::new()
             .factors(4)
             .learning_rate(0.02)
@@ -158,12 +148,7 @@ mod tests {
             .unwrap();
         assert!(svd_fit.rmse(&view).unwrap() < svd_init.rmse(&view).unwrap());
 
-        let pp_init = SvdPp::new()
-            .factors(4)
-            .iterations(0)
-            .seed(3)
-            .fit(&view)
-            .unwrap();
+        let pp_init = SvdPp::new().factors(4).iterations(0).seed(3).fit(&view).unwrap();
         let pp_fit = SvdPp::new()
             .factors(4)
             .learning_rate(0.02)
@@ -181,18 +166,9 @@ mod tests {
     #[test]
     fn ease_matches_closed_form_and_woodbury() {
         // 3 users x 4 items triggers Woodbury path; compare against 4 users x 4 items direct.
-        let csr_tall = CsrMatrix::from_coo(
-            &[0, 0, 1, 1, 2, 2, 3, 3],
-            &[0, 1, 0, 1, 2, 3, 2, 3],
-            &[1.0; 8],
-            4,
-            4,
-        )
-        .unwrap();
-        let model = Ease::new()
-            .regularization(1.0)
-            .fit(&csr_tall.as_view())
-            .unwrap();
+        let csr_tall =
+            CsrMatrix::from_coo(&[0, 0, 1, 1, 2, 2, 3, 3], &[0, 1, 0, 1, 2, 3, 2, 3], &[1.0; 8], 4, 4).unwrap();
+        let model = Ease::new().regularization(1.0).fit(&csr_tall.as_view()).unwrap();
 
         // Expected diagonal is zero.
         for i in 0..4 {
@@ -206,12 +182,8 @@ mod tests {
         assert!((model.weights[2]).abs() < 1e-6);
 
         // Woodbury path: 2 users x 4 items (n_users < n_items).
-        let csr_wide =
-            CsrMatrix::from_coo(&[0, 0, 1, 1], &[0, 1, 2, 3], &[1.0; 4], 2, 4).unwrap();
-        let model_w = Ease::new()
-            .regularization(1.0)
-            .fit(&csr_wide.as_view())
-            .unwrap();
+        let csr_wide = CsrMatrix::from_coo(&[0, 0, 1, 1], &[0, 1, 2, 3], &[1.0; 4], 2, 4).unwrap();
+        let model_w = Ease::new().regularization(1.0).fit(&csr_wide.as_view()).unwrap();
         // G = [[2,-1],[-1,2]]/1 -> P[0,1] = -1/3, P[1,1] = 2/3 -> B[0,1] = 1/2.
         assert!((model_w.weights[1] - 0.5).abs() < 1e-4);
         assert!((model_w.weights[4] - 0.5).abs() < 1e-4);
@@ -258,14 +230,7 @@ mod tests {
     #[test]
     fn fm_respects_non_unit_feature_values() {
         // Feature 0 has large positive value for class 1 and small/negative for class 0.
-        let csr = CsrMatrix::from_coo(
-            &[0, 1, 2, 3],
-            &[0, 0, 0, 0],
-            &[10.0, 8.0, -8.0, -10.0],
-            4,
-            2,
-        )
-        .unwrap();
+        let csr = CsrMatrix::from_coo(&[0, 1, 2, 3], &[0, 0, 0, 0], &[10.0, 8.0, -8.0, -10.0], 4, 2).unwrap();
         let y = [1.0f32, 1.0, 0.0, 0.0];
         let model = Fm::new()
             .factors(2)

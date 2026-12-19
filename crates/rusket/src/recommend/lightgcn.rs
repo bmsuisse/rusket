@@ -29,11 +29,7 @@ fn init_embeddings(n: usize, k: usize, seed: u64) -> Vec<f32> {
 }
 
 /// Edge-dropout graph augmentation for SGL contrastive learning.
-fn edge_dropout(
-    u_csr: &CsrView<'_>,
-    p: f32,
-    seed: u64,
-) -> (CsrMatrix, CsrMatrix, Vec<f32>, Vec<f32>) {
+fn edge_dropout(u_csr: &CsrView<'_>, p: f32, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f32>, Vec<f32>) {
     let n_users = u_csr.n_rows();
     let n_items = u_csr.n_cols();
     let mut rng = XorShift64::new(seed);
@@ -52,8 +48,7 @@ fn edge_dropout(
         indptr.push(indices.len() as i64);
     }
     let data = vec![1.0f32; indices.len()];
-    let dropped_u = CsrMatrix::new(indptr, indices, data, n_users, n_items)
-        .unwrap_or_else(|_| u_csr.to_owned());
+    let dropped_u = CsrMatrix::new(indptr, indices, data, n_users, n_items).unwrap_or_else(|_| u_csr.to_owned());
     let dropped_i = dropped_u.transpose();
 
     let d_u = (0..n_users)
@@ -334,31 +329,58 @@ impl LightGcn {
     }
 
     /// Set the embedding dimension `factors`.
-    pub fn factors(mut self, factors: usize) -> Self { self.factors = factors; self }
+    pub fn factors(mut self, factors: usize) -> Self {
+        self.factors = factors;
+        self
+    }
 
     /// Set the number of propagation layers.
-    pub fn n_layers(mut self, n_layers: usize) -> Self { self.n_layers = n_layers; self }
+    pub fn n_layers(mut self, n_layers: usize) -> Self {
+        self.n_layers = n_layers;
+        self
+    }
 
     /// Set the Adam learning rate.
-    pub fn learning_rate(mut self, lr: f32) -> Self { self.learning_rate = lr; self }
+    pub fn learning_rate(mut self, lr: f32) -> Self {
+        self.learning_rate = lr;
+        self
+    }
 
     /// Set the L2 regularization parameter.
-    pub fn regularization(mut self, reg: f32) -> Self { self.regularization = reg; self }
+    pub fn regularization(mut self, reg: f32) -> Self {
+        self.regularization = reg;
+        self
+    }
 
     /// Set SGL edge-dropout ratio (`0.0` disables contrastive SSL).
-    pub fn ssl_ratio(mut self, ssl_ratio: f32) -> Self { self.ssl_ratio = ssl_ratio; self }
+    pub fn ssl_ratio(mut self, ssl_ratio: f32) -> Self {
+        self.ssl_ratio = ssl_ratio;
+        self
+    }
 
     /// Set InfoNCE softmax temperature.
-    pub fn ssl_temp(mut self, ssl_temp: f32) -> Self { self.ssl_temp = ssl_temp; self }
+    pub fn ssl_temp(mut self, ssl_temp: f32) -> Self {
+        self.ssl_temp = ssl_temp;
+        self
+    }
 
     /// Set InfoNCE loss weight.
-    pub fn ssl_weight(mut self, ssl_weight: f32) -> Self { self.ssl_weight = ssl_weight; self }
+    pub fn ssl_weight(mut self, ssl_weight: f32) -> Self {
+        self.ssl_weight = ssl_weight;
+        self
+    }
 
     /// Set number of training epochs.
-    pub fn iterations(mut self, iterations: usize) -> Self { self.iterations = iterations; self }
+    pub fn iterations(mut self, iterations: usize) -> Self {
+        self.iterations = iterations;
+        self
+    }
 
     /// Set deterministic PRNG seed.
-    pub fn seed(mut self, seed: u64) -> Self { self.seed = seed; self }
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
 
     /// Fit LightGCN on an implicit interaction CSR matrix.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<LightGcnModel> {
@@ -375,19 +397,13 @@ impl LightGcn {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
         if !(0.0..1.0).contains(&self.ssl_ratio) {
-            return Err(Error::InvalidParameter(
-                "ssl_ratio must be in [0.0, 1.0)".into(),
-            ));
+            return Err(Error::InvalidParameter("ssl_ratio must be in [0.0, 1.0)".into()));
         }
 
         // Ensure canonical sorted rows for exact binary_search negative checks.
@@ -441,17 +457,11 @@ impl LightGcn {
         let use_ssl = self.ssl_ratio > 0.0 && self.ssl_weight > 0.0;
 
         for iter in 0..self.iterations {
-            let (final_u, final_i) = propagate(
-                &e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers,
-            );
+            let (final_u, final_i) = propagate(&e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
 
             // Safe partitioned BPR gradient accumulation across ALL interactions per user.
             let compute_partition = |tid: usize| -> (f32, Vec<f32>, Vec<f32>) {
-                let mut rng = XorShift64::new(
-                    self.seed
-                        .wrapping_add(iter as u64)
-                        .wrapping_add(tid as u64 * 997),
-                );
+                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(tid as u64 * 997));
                 let mut local_loss = 0.0f32;
                 let u_start = tid * chunk;
                 let u_end = (u_start + chunk).min(n_users);
@@ -499,13 +509,10 @@ impl LightGcn {
             };
 
             #[cfg(feature = "parallel")]
-            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> = (0..num_threads)
-                .into_par_iter()
-                .map(compute_partition)
-                .collect();
-            #[cfg(not(feature = "parallel"))]
             let parts: Vec<(f32, Vec<f32>, Vec<f32>)> =
-                (0..num_threads).map(compute_partition).collect();
+                (0..num_threads).into_par_iter().map(compute_partition).collect();
+            #[cfg(not(feature = "parallel"))]
+            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> = (0..num_threads).map(compute_partition).collect();
 
             let mut total_loss = 0.0f32;
             let mut g_fu = vec![0.0f32; n_users * k];
@@ -531,34 +538,56 @@ impl LightGcn {
                     edge_dropout(&u_csr, self.ssl_ratio, self.seed.wrapping_add(iter as u64 * 7 + 23));
 
                 let (v1_u, v1_i) = propagate(
-                    &e_u, &e_i, k,
-                    v1_u_csr.indptr(), v1_u_csr.indices(),
-                    v1_i_csr.indptr(), v1_i_csr.indices(),
-                    &v1_du, &v1_di, self.n_layers,
+                    &e_u,
+                    &e_i,
+                    k,
+                    v1_u_csr.indptr(),
+                    v1_u_csr.indices(),
+                    v1_i_csr.indptr(),
+                    v1_i_csr.indices(),
+                    &v1_du,
+                    &v1_di,
+                    self.n_layers,
                 );
                 let (v2_u, v2_i) = propagate(
-                    &e_u, &e_i, k,
-                    v2_u_csr.indptr(), v2_u_csr.indices(),
-                    v2_i_csr.indptr(), v2_i_csr.indices(),
-                    &v2_du, &v2_di, self.n_layers,
+                    &e_u,
+                    &e_i,
+                    k,
+                    v2_u_csr.indptr(),
+                    v2_u_csr.indices(),
+                    v2_i_csr.indptr(),
+                    v2_i_csr.indices(),
+                    &v2_du,
+                    &v2_di,
+                    self.n_layers,
                 );
 
-                let (_, g1_u, g2_u) =
-                    compute_infonce_loss(&v1_u, &v2_u, k, n_users, self.ssl_temp, 256);
-                let (_, g1_i, g2_i) =
-                    compute_infonce_loss(&v1_i, &v2_i, k, n_items, self.ssl_temp, 256);
+                let (_, g1_u, g2_u) = compute_infonce_loss(&v1_u, &v2_u, k, n_users, self.ssl_temp, 256);
+                let (_, g1_i, g2_i) = compute_infonce_loss(&v1_i, &v2_i, k, n_items, self.ssl_temp, 256);
 
                 let (g_eu_v1, g_ei_v1) = propagate(
-                    &g1_u, &g1_i, k,
-                    v1_u_csr.indptr(), v1_u_csr.indices(),
-                    v1_i_csr.indptr(), v1_i_csr.indices(),
-                    &v1_du, &v1_di, self.n_layers,
+                    &g1_u,
+                    &g1_i,
+                    k,
+                    v1_u_csr.indptr(),
+                    v1_u_csr.indices(),
+                    v1_i_csr.indptr(),
+                    v1_i_csr.indices(),
+                    &v1_du,
+                    &v1_di,
+                    self.n_layers,
                 );
                 let (g_eu_v2, g_ei_v2) = propagate(
-                    &g2_u, &g2_i, k,
-                    v2_u_csr.indptr(), v2_u_csr.indices(),
-                    v2_i_csr.indptr(), v2_i_csr.indices(),
-                    &v2_du, &v2_di, self.n_layers,
+                    &g2_u,
+                    &g2_i,
+                    k,
+                    v2_u_csr.indptr(),
+                    v2_u_csr.indices(),
+                    v2_i_csr.indptr(),
+                    v2_i_csr.indices(),
+                    &v2_du,
+                    &v2_di,
+                    self.n_layers,
                 );
 
                 for idx in 0..g_eu_ssl.len() {
@@ -569,13 +598,10 @@ impl LightGcn {
                 }
             }
 
-            let (g_eu, g_ei) = propagate(
-                &g_fu, &g_fi, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers,
-            );
+            let (g_eu, g_ei) = propagate(&g_fu, &g_fi, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
 
             let t = (iter + 1) as f32;
-            let step =
-                self.learning_rate * (1.0 - beta2.powf(t)).sqrt() / (1.0 - beta1.powf(t));
+            let step = self.learning_rate * (1.0 - beta2.powf(t)).sqrt() / (1.0 - beta1.powf(t));
             let reg = self.regularization;
 
             for idx in 0..e_u.len() {
@@ -603,9 +629,7 @@ impl LightGcn {
         }
 
         // Run final propagation and return propagated embeddings!
-        let (final_u, final_i) = propagate(
-            &e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers,
-        );
+        let (final_u, final_i) = propagate(&e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
 
         Ok(LightGcnModel {
             user_embeddings: final_u,
@@ -662,11 +686,7 @@ impl LightGcnModel {
     }
 
     /// Batch-recommend top-`n` items for all users.
-    pub fn recommend_all(
-        &self,
-        n: usize,
-        exclude: Option<&CsrView<'_>>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
+    pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
         let (exc_ip, exc_ix) = match exclude {
             Some(csr) => (Some(csr.indptr()), Some(csr.indices())),
             None => (None, None),

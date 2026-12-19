@@ -14,8 +14,6 @@ from faker import Faker
 
 from rusket import association_rules, fpgrowth
 
-# ── 1. Generate dataset with Faker ──────────────────────────────────────────
-
 
 def make_basket_df(
     n_transactions: int = 50_000,
@@ -44,38 +42,34 @@ def make_basket_df(
     return pd.DataFrame(matrix.astype(bool), columns=products)
 
 
-print("Generating 50k transaction dataset with Faker…")
-df = make_basket_df()
-print(f"  {len(df):,} transactions × {len(df.columns)} products\n")
+def main() -> None:
+    print("Generating 50k transaction dataset with Faker…")
+    df = make_basket_df()
+    print(f"  {len(df):,} transactions × {len(df.columns)} products\n")
+
+    print("Mining frequent itemsets (min_support=0.05)…")
+    freq = fpgrowth(df, min_support=0.05, use_colnames=True)
+    print(f"  Found {len(freq):,} frequent itemsets\n")
+
+    print("Generating association rules (lift ≥ 1.2)…")
+    rules = association_rules(
+        freq,
+        num_itemsets=len(df),
+        metric="lift",
+        min_threshold=1.2,
+    )
+    print(f"  Found {len(rules):,} rules\n")
+
+    top = (
+        rules.query("confidence >= 0.5")
+        .sort_values(["lift", "confidence"], ascending=False)
+        .head(10)[["antecedents", "consequents", "support", "confidence", "lift"]]
+        .reset_index(drop=True)
+    )
+
+    print("🛒 Top 10 cross-sell opportunities:")
+    print(top.to_string())
 
 
-# ── 2. Mine frequent itemsets ───────────────────────────────────────────────
-
-print("Mining frequent itemsets (min_support=0.05)…")
-freq = fpgrowth(df, min_support=0.05, use_colnames=True)
-print(f"  Found {len(freq):,} frequent itemsets\n")
-
-
-# ── 3. Generate association rules ───────────────────────────────────────────
-
-print("Generating association rules (lift ≥ 1.2)…")
-rules = association_rules(
-    freq,
-    num_itemsets=len(df),
-    metric="lift",
-    min_threshold=1.2,
-)
-print(f"  Found {len(rules):,} rules\n")
-
-
-# ── 4. Top cross-sell opportunities ─────────────────────────────────────────
-
-top = (
-    rules.query("confidence >= 0.5")
-    .sort_values(["lift", "confidence"], ascending=False)
-    .head(10)[["antecedents", "consequents", "support", "confidence", "lift"]]
-    .reset_index(drop=True)
-)
-
-print("🛒 Top 10 cross-sell opportunities:")
-print(top.to_string())
+if __name__ == "__main__":
+    main()

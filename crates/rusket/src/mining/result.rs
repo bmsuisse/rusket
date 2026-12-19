@@ -173,10 +173,7 @@ pub struct AssociationRuleSet {
 impl AssociationRuleSet {
     /// Construct a new [`AssociationRuleSet`].
     pub fn new(metric_names: Vec<String>, rules: Vec<Rule>) -> Self {
-        Self {
-            metric_names,
-            rules,
-        }
+        Self { metric_names, rules }
     }
 
     /// Number of mined rules.

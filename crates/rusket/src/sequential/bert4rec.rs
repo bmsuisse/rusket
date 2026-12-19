@@ -20,9 +20,7 @@ use crate::math::scoring::top_k_from_scores;
 use crate::math::simd::dot;
 use crate::progress::ProgressObserver;
 
-use super::transformer::{
-    Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad,
-};
+use super::transformer::{Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad};
 
 /// Maximum negative-sampling retries per negative slot before giving up.
 const MAX_NEG_TRIES: usize = 8;
@@ -189,19 +187,13 @@ impl Bert4Rec {
             ));
         }
         if !self.learning_rate.is_finite() || self.learning_rate < 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and >= 0".into()));
         }
         if !self.lambda.is_finite() || self.lambda < 0.0 {
-            return Err(Error::InvalidParameter(
-                "lambda must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("lambda must be finite and >= 0".into()));
         }
         if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(Error::InvalidParameter(
-                "weight_decay must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("weight_decay must be finite and >= 0".into()));
         }
         if !self.gbce_t.is_finite() || !(0.0..=1.0).contains(&self.gbce_t) {
             return Err(Error::InvalidParameter(
@@ -243,13 +235,7 @@ impl Bert4Rec {
         }
 
         let user_seen: Vec<AHashSet<usize>> = (0..n_users)
-            .map(|u| {
-                sequences
-                    .user_items(u)
-                    .iter()
-                    .map(|&id| id as usize)
-                    .collect()
-            })
+            .map(|u| sequences.user_items(u).iter().map(|&id| id as usize).collect())
             .collect();
 
         let opt = AdamW::new(eff_wd);
@@ -285,11 +271,7 @@ impl Bert4Rec {
                 let ctx = &seq[start..];
                 let seq_len = ctx.len();
 
-                let mut rng = XorShift64::new(
-                    self.seed
-                        .wrapping_add(iter as u64 * 997)
-                        .wrapping_add(u as u64 * 131),
-                );
+                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64 * 997).wrapping_add(u as u64 * 131));
 
                 let mut masked_seq = Vec::with_capacity(seq_len);
                 let mut targets: Vec<(usize, usize)> = Vec::new(); // (pos, target_item)
@@ -314,8 +296,7 @@ impl Bert4Rec {
                 for (pos, &tok) in masked_seq.iter().enumerate() {
                     let rev_pos = seq_len - 1 - pos;
                     for f in 0..d {
-                        h[pos * d + f] =
-                            model.item_emb[tok * d + f] + model.pos_emb[rev_pos * d + f];
+                        h[pos * d + f] = model.item_emb[tok * d + f] + model.pos_emb[rev_pos * d + f];
                     }
                 }
 
@@ -432,21 +413,11 @@ impl Bert4Rec {
                 );
                 pos_grads.fill(0.0);
 
-                model.final_ln.apply_adamw(
-                    &mut final_ln_grads,
-                    &mut final_ln_state,
-                    &opt,
-                    lr,
-                    step,
-                );
+                model
+                    .final_ln
+                    .apply_adamw(&mut final_ln_grads, &mut final_ln_state, &opt, lr, step);
                 for l in 0..model.layers.len() {
-                    model.layers[l].apply_adamw(
-                        &mut layer_grads[l],
-                        &mut layer_states[l],
-                        &opt,
-                        lr,
-                        step,
-                    );
+                    model.layers[l].apply_adamw(&mut layer_grads[l], &mut layer_states[l], &opt, lr, step);
                 }
             }
 
@@ -455,11 +426,7 @@ impl Bert4Rec {
                 obs.on_step(
                     iter + 1,
                     self.iterations,
-                    &format!(
-                        "BERT4Rec epoch {}/{} loss={avg_loss:.4}",
-                        iter + 1,
-                        self.iterations
-                    ),
+                    &format!("BERT4Rec epoch {}/{} loss={avg_loss:.4}", iter + 1, self.iterations),
                 );
             }
         }
@@ -674,8 +641,7 @@ impl Bert4RecModel {
         };
 
         #[cfg(feature = "parallel")]
-        let out: Vec<(Vec<i32>, Vec<f32>)> =
-            (0..n_users).into_par_iter().map(recommend_one).collect();
+        let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).into_par_iter().map(recommend_one).collect();
         #[cfg(not(feature = "parallel"))]
         let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).map(recommend_one).collect();
 

@@ -449,7 +449,7 @@ recommendations_pl = als.batch_recommend(n=10, format="polars")
 
 # 3. Export L2-normalized item and user factors directly to Spark for Delta tables
 user_factors_df = als.export_user_factors(normalize=True, format="spark")
-item_factors_df = als.export_factors(normalize=True, format="spark")
+item_factors_df = als.export_item_factors(normalize=True, format="spark")
 
 # 4. Save to Delta
 user_factors_df.write.format("delta").mode("overwrite").saveAsTable("silver_layer.user_embeddings")
@@ -538,7 +538,7 @@ recs, scores = pipeline.recommend(user_id=42, n=5)
 ```python
 import lancedb
 # Direct export from model
-df_vectors = model.export_factors()
+df_vectors = model.export_item_factors()
 db = lancedb.connect("./lancedb")
 table = db.create_table("item_embeddings", data=df_vectors, mode="overwrite")
 ```

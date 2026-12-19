@@ -12,11 +12,7 @@ use rusket::sequential::{Bert4Rec, Bert4RecModel, Fpmc, SasRec, SasRecModel};
 
 use crate::errors::{IntoPyResult, slice1, slice2};
 
-fn sequences_from_nested(
-    seqs: &[Vec<usize>],
-    timestamps: Option<&[Vec<i64>]>,
-    n_items: usize,
-) -> PyResult<Sequences> {
+fn sequences_from_nested(seqs: &[Vec<usize>], timestamps: Option<&[Vec<i64>]>, n_items: usize) -> PyResult<Sequences> {
     let n_users = seqs.len();
     let mut indptr = Vec::with_capacity(n_users + 1);
     let mut items = Vec::new();
@@ -27,9 +23,9 @@ fn sequences_from_nested(
             items.push(item as i32);
         }
         if let (Some(ts_all), Some(flat)) = (timestamps, ts_flat.as_mut()) {
-            let ts_u = ts_all.get(u).ok_or_else(|| {
-                PyValueError::new_err("timestamps length must match sequences length")
-            })?;
+            let ts_u = ts_all
+                .get(u)
+                .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
             flat.extend_from_slice(ts_u);
         }
         indptr.push(items.len() as i64);
@@ -342,9 +338,9 @@ fn sequences_1based_to_0based(
             }
             items.push((raw_item - 1) as i32);
             if let (Some(ts_all), Some(flat)) = (timestamps, ts_flat.as_mut()) {
-                let ts_u = ts_all.get(u).ok_or_else(|| {
-                    PyValueError::new_err("timestamps length must match sequences length")
-                })?;
+                let ts_u = ts_all
+                    .get(u)
+                    .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
                 let val = ts_u.get(idx).copied().unwrap_or(0);
                 flat.push(val);
             }

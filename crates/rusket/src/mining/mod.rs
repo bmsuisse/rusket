@@ -41,11 +41,7 @@ mod tests {
         map
     }
 
-    fn brute_force_frequent(
-        txns: &Transactions,
-        min_count: u64,
-        max_len: Option<usize>,
-    ) -> BTreeMap<Vec<u32>, u64> {
+    fn brute_force_frequent(txns: &Transactions, min_count: u64, max_len: Option<usize>) -> BTreeMap<Vec<u32>, u64> {
         let n_items = txns.n_items();
         let mut out = BTreeMap::new();
         let limit = 1usize << n_items;
@@ -70,16 +66,11 @@ mod tests {
         out
     }
 
-    fn brute_force_closed(
-        freq: &BTreeMap<Vec<u32>, u64>,
-        max_len: Option<usize>,
-    ) -> BTreeMap<Vec<u32>, u64> {
+    fn brute_force_closed(freq: &BTreeMap<Vec<u32>, u64>, max_len: Option<usize>) -> BTreeMap<Vec<u32>, u64> {
         let mut closed = BTreeMap::new();
         for (iset, &cnt) in freq {
             let is_closed = !freq.iter().any(|(other, &ocnt)| {
-                other.len() > iset.len()
-                    && ocnt == cnt
-                    && iset.iter().all(|x| other.binary_search(x).is_ok())
+                other.len() > iset.len() && ocnt == cnt && iset.iter().all(|x| other.binary_search(x).is_ok())
             });
             if is_closed && max_len.is_none_or(|ml| iset.len() <= ml) {
                 closed.insert(iset.clone(), cnt);
@@ -112,27 +103,9 @@ mod tests {
                         .mine(&txns)
                         .unwrap(),
                 );
-                let ec = canonical_map(
-                    &Eclat::new()
-                        .min_count(min_count)
-                        .max_len(max_len)
-                        .mine(&txns)
-                        .unwrap(),
-                );
-                let fn_ = canonical_map(
-                    &Fin::new()
-                        .min_count(min_count)
-                        .max_len(max_len)
-                        .mine(&txns)
-                        .unwrap(),
-                );
-                let nf = canonical_map(
-                    &NegFin::new()
-                        .min_count(min_count)
-                        .max_len(max_len)
-                        .mine(&txns)
-                        .unwrap(),
-                );
+                let ec = canonical_map(&Eclat::new().min_count(min_count).max_len(max_len).mine(&txns).unwrap());
+                let fn_ = canonical_map(&Fin::new().min_count(min_count).max_len(max_len).mine(&txns).unwrap());
+                let nf = canonical_map(&NegFin::new().min_count(min_count).max_len(max_len).mine(&txns).unwrap());
                 assert_eq!(fp, expected, "FpGrowth mismatch min={min_count} max={max_len:?}");
                 assert_eq!(ec, expected, "Eclat mismatch min={min_count} max={max_len:?}");
                 assert_eq!(fn_, expected, "Fin mismatch min={min_count} max={max_len:?}");
@@ -202,11 +175,7 @@ mod tests {
         let row: Vec<u32> = (0..n_items).collect();
         let txns = Transactions::from_rows(vec![row.clone(), row]).unwrap();
 
-        let res = NegFin::new()
-            .min_count(2)
-            .max_len(Some(2))
-            .mine(&txns)
-            .unwrap();
+        let res = NegFin::new().min_count(2).max_len(Some(2)).mine(&txns).unwrap();
         let expected_len = n_items as usize + (n_items as usize * (n_items as usize - 1)) / 2;
         assert_eq!(res.len(), expected_len);
 
@@ -272,11 +241,7 @@ mod tests {
         assert_eq!(pruned_set, expected_set);
 
         // Unsorted keys should still resolve correctly.
-        let unsorted: Vec<(&[u32], f64)> = vec![
-            (&[2, 1], 0.5),
-            (&[1], 0.6),
-            (&[2], 0.7),
-        ];
+        let unsorted: Vec<(&[u32], f64)> = vec![(&[2, 1], 0.5), (&[1], 0.6), (&[2], 0.7)];
         let u_rules = AssociationRules::new()
             .metric("confidence")
             .min_threshold(0.5)
@@ -338,10 +303,7 @@ mod tests {
         assert_eq!(map.get(&vec![b]), Some(&3));
         assert_eq!(map.get(&vec![c]), Some(&3));
 
-        let ordered: BTreeMap<Vec<u32>, u64> = res
-            .iter()
-            .map(|(cnt, s)| (s.to_vec(), cnt))
-            .collect();
+        let ordered: BTreeMap<Vec<u32>, u64> = res.iter().map(|(cnt, s)| (s.to_vec(), cnt)).collect();
         assert_eq!(ordered.get(&vec![a, c]), Some(&3));
         assert_eq!(ordered.get(&vec![a, b]), Some(&2));
         assert_eq!(ordered.get(&vec![b, c]), Some(&2));
@@ -356,10 +318,7 @@ mod tests {
         let txns = [t0, t1, t2];
 
         let res = Efim::new(10.0).mine(&txns).unwrap();
-        let map: BTreeMap<Vec<u32>, f64> = res
-            .iter()
-            .map(|(u, s)| (s.to_vec(), u))
-            .collect();
+        let map: BTreeMap<Vec<u32>, f64> = res.iter().map(|(u, s)| (s.to_vec(), u)).collect();
 
         // Exact utilities:
         // {0} = 4 + 6 = 10

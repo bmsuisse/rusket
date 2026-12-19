@@ -11,8 +11,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_array::types::{
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -42,17 +41,11 @@ impl PyTable {
         if batches.iter().any(|batch| {
             let fields = batch.schema_ref().fields();
             fields.len() != schema.fields().len()
-                || fields
-                    .iter()
-                    .zip(schema.fields())
-                    .any(|(actual, expected)| {
-                        actual.name() != expected.name()
-                            || !actual.data_type().equals_datatype(expected.data_type())
-                    })
+                || fields.iter().zip(schema.fields()).any(|(actual, expected)| {
+                    actual.name() != expected.name() || !actual.data_type().equals_datatype(expected.data_type())
+                })
         }) {
-            return Err(PyRuntimeError::new_err(
-                "all batches must share the same schema",
-            ));
+            return Err(PyRuntimeError::new_err("all batches must share the same schema"));
         }
         Ok(Self { batches, schema })
     }
@@ -72,11 +65,7 @@ impl PyTable {
 
     #[getter]
     fn column_names(&self) -> Vec<String> {
-        self.schema
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect()
+        self.schema.fields().iter().map(|f| f.name().clone()).collect()
     }
 
     fn __len__(&self) -> usize {
@@ -98,8 +87,7 @@ impl PyTable {
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
-        let reader =
-            RecordBatchIterator::new(self.batches.clone().into_iter().map(Ok), self.schema.clone());
+        let reader = RecordBatchIterator::new(self.batches.clone().into_iter().map(Ok), self.schema.clone());
         PyCapsule::new(
             py,
             FFI_ArrowArrayStream::new(Box::new(reader)),
@@ -108,8 +96,8 @@ impl PyTable {
     }
 
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let schema = FFI_ArrowSchema::try_from(self.schema.as_ref())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let schema =
+            FFI_ArrowSchema::try_from(self.schema.as_ref()).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         PyCapsule::new(
             py,
             schema,
@@ -120,16 +108,13 @@ impl PyTable {
 
 /// Import any Python object implementing `__arrow_c_stream__` (Pandas 3+, Polars, PyArrow, DuckDB).
 pub fn import_stream(obj: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
-    let capsule = obj
-        .call_method0("__arrow_c_stream__")?
-        .cast_into::<PyCapsule>()?;
+    let capsule = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
     let ptr = capsule
         .pointer_checked(Some(STREAM_CAPSULE))?
         .cast::<FFI_ArrowArrayStream>();
     // SAFETY: capsule name check guarantees `FFI_ArrowArrayStream`; `from_raw` moves it out
     // and marks the capsule's copy released to avoid double-free.
-    unsafe { ArrowArrayStreamReader::from_raw(ptr.as_ptr()) }
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    unsafe { ArrowArrayStreamReader::from_raw(ptr.as_ptr()) }.map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 /// Extract an integer column element as `Option<i64>` (returning `None` for nulls).
@@ -146,71 +131,43 @@ pub fn read_int_column(col: &ArrayRef) -> PyResult<Vec<Option<i64>>> {
         DataType::Int32 => {
             let a = col.as_primitive::<Int32Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::Int16 => {
             let a = col.as_primitive::<Int16Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::Int8 => {
             let a = col.as_primitive::<Int8Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::UInt64 => {
             let a = col.as_primitive::<UInt64Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::UInt32 => {
             let a = col.as_primitive::<UInt32Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::UInt16 => {
             let a = col.as_primitive::<UInt16Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         DataType::UInt8 => {
             let a = col.as_primitive::<UInt8Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as i64)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
             }
         }
         other => {
@@ -235,11 +192,7 @@ fn read_float_column(col: &ArrayRef) -> PyResult<Vec<Option<f32>>> {
         DataType::Float64 => {
             let a = col.as_primitive::<Float64Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i) as f32)
-                });
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as f32) });
             }
         }
         _ => {
@@ -378,14 +331,8 @@ pub fn arrow_to_csr<'py>(
         }
     }
 
-    let csr = CsrMatrix::from_coo(
-        &coo_rows,
-        &coo_cols,
-        &coo_vals,
-        row_labels.len(),
-        col_labels.len(),
-    )
-    .into_py_result()?;
+    let csr =
+        CsrMatrix::from_coo(&coo_rows, &coo_cols, &coo_vals, row_labels.len(), col_labels.len()).into_py_result()?;
     let (indptr, indices, data) = csr.into_parts();
     Ok((
         indptr.into_pyarray(py),
@@ -398,11 +345,7 @@ pub fn arrow_to_csr<'py>(
 
 /// Build a [`PyTable`] from string label slices and float/int columns (helper for exporters).
 #[pyfunction]
-pub fn make_recommendations_table(
-    user_ids: Vec<String>,
-    item_ids: Vec<String>,
-    scores: Vec<f32>,
-) -> PyResult<PyTable> {
+pub fn make_recommendations_table(user_ids: Vec<String>, item_ids: Vec<String>, scores: Vec<f32>) -> PyResult<PyTable> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("user_id", DataType::Utf8, false),
         Field::new("item_id", DataType::Utf8, false),

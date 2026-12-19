@@ -74,16 +74,10 @@ impl BitSet {
 }
 
 /// Convert a relative `min_support` in `(0.0, 1.0]` into an integer minimum count.
-pub(crate) fn resolve_min_count(
-    n_transactions: usize,
-    min_support: f64,
-    min_count: Option<u64>,
-) -> Result<u64> {
+pub(crate) fn resolve_min_count(n_transactions: usize, min_support: f64, min_count: Option<u64>) -> Result<u64> {
     if let Some(mc) = min_count {
         if mc == 0 {
-            return Err(Error::InvalidParameter(
-                "min_count must be at least 1".into(),
-            ));
+            return Err(Error::InvalidParameter("min_count must be at least 1".into()));
         }
         return Ok(mc);
     }
@@ -98,9 +92,7 @@ pub(crate) fn resolve_min_count(
 /// Validate `max_len` parameter when supplied.
 pub(crate) fn validate_max_len(max_len: Option<usize>) -> Result<()> {
     if let Some(0) = max_len {
-        return Err(Error::InvalidParameter(
-            "max_len must be >= 1 when specified".into(),
-        ));
+        return Err(Error::InvalidParameter("max_len must be >= 1 when specified".into()));
     }
     Ok(())
 }
@@ -152,11 +144,7 @@ pub(crate) fn filter_and_sort_items(
 }
 
 /// Build vertical [`BitSet`]s for all frequent items from deduplicated [`Transactions`].
-pub(crate) fn build_bitsets(
-    txns: &Transactions,
-    global_to_local: &[u32],
-    frequent_len: usize,
-) -> Vec<BitSet> {
+pub(crate) fn build_bitsets(txns: &Transactions, global_to_local: &[u32], frequent_len: usize) -> Vec<BitSet> {
     let n_rows = txns.n_transactions();
     let mut bitsets = vec![BitSet::new(n_rows); frequent_len];
     for (r, row) in txns.iter().enumerate() {
@@ -171,10 +159,6 @@ pub(crate) fn build_bitsets(
 }
 
 /// Construct validated [`Transactions`] from an `i32` CSR slice triple.
-pub(crate) fn transactions_from_csr(
-    indptr: &[i32],
-    indices: &[i32],
-    n_items: usize,
-) -> Result<Transactions> {
+pub(crate) fn transactions_from_csr(indptr: &[i32], indices: &[i32], n_items: usize) -> Result<Transactions> {
     Transactions::from_csr(indptr, indices, n_items)
 }

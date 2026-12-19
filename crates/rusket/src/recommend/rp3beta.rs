@@ -83,14 +83,10 @@ impl Rp3Beta {
     /// Validate hyperparameters.
     fn validate(&self) -> Result<()> {
         if !self.alpha.is_finite() || self.alpha < 0.0 {
-            return Err(Error::InvalidParameter(
-                "alpha must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("alpha must be finite and >= 0".into()));
         }
         if !self.beta.is_finite() || self.beta < 0.0 {
-            return Err(Error::InvalidParameter(
-                "beta must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("beta must be finite and >= 0".into()));
         }
         Ok(())
     }
@@ -150,10 +146,7 @@ impl Rp3Beta {
             })
             .collect();
 
-        let item_deg_inv: Vec<f64> = item_deg
-            .iter()
-            .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
-            .collect();
+        let item_deg_inv: Vec<f64> = item_deg.iter().map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 }).collect();
 
         // Build row-normalized P_ui CSR (users x items).
         let mut p_ui_data = vec![0.0f64; dt.len()];
@@ -294,8 +287,7 @@ impl Rp3Beta {
         };
 
         #[cfg(feature = "parallel")]
-        let rows: Vec<(Vec<usize>, Vec<f32>)> =
-            (0..n_items).into_par_iter().map(compute_row).collect();
+        let rows: Vec<(Vec<usize>, Vec<f32>)> = (0..n_items).into_par_iter().map(compute_row).collect();
         #[cfg(not(feature = "parallel"))]
         let rows: Vec<(Vec<usize>, Vec<f32>)> = (0..n_items).map(compute_row).collect();
 

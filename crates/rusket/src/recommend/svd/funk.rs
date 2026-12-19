@@ -85,14 +85,10 @@ impl FunkSvd {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
 
         let n_users = ratings.n_rows();
@@ -160,10 +156,7 @@ impl FunkSvd {
                 let pred = global_mean
                     + user_biases[u]
                     + item_biases[i]
-                    + simd::dot(
-                        &user_factors[u_off..u_off + k],
-                        &item_factors[i_off..i_off + k],
-                    );
+                    + simd::dot(&user_factors[u_off..u_off + k], &item_factors[i_off..i_off + k]);
                 let err = r - pred;
                 sse += (err as f64) * (err as f64);
 
@@ -297,11 +290,7 @@ impl SvdModel {
     }
 
     /// Batch-recommend top-`n` items for all users.
-    pub fn recommend_all(
-        &self,
-        n: usize,
-        exclude: Option<&CsrView<'_>>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
+    pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
         let biases = ScoreBiases {
             global: self.global_mean,
             user: Some(&self.user_biases),

@@ -44,7 +44,7 @@ def _ensure_dataset() -> None:
         ex09.download_dataset()
 
 
-def load_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]
+def load_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]  # noqa: F821
     _ensure_dataset()
     import pandas as pd
 
@@ -76,8 +76,9 @@ def load_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]
 
 
 def main() -> None:
-    import rusket
     from rusket.hupm import HUPM
+
+    import rusket
 
     df = load_retail_with_revenue()
 

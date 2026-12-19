@@ -25,11 +25,8 @@ pub fn frequent_itemsets_to_batch(fi: &FrequentItemsets) -> Result<RecordBatch> 
         Field::new("support", DataType::Float64, false),
         Field::new("itemsets", DataType::List(item_field), false),
     ]));
-    RecordBatch::try_new(
-        schema,
-        vec![Arc::new(Float64Array::from(supports)), Arc::new(list_arr)],
-    )
-    .map_err(|e| Error::InvalidShape(e.to_string()))
+    RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(supports)), Arc::new(list_arr)])
+        .map_err(|e| Error::InvalidShape(e.to_string()))
 }
 
 /// Extract non-null `(row_idx, col_idx, val)` triplets from an Arrow [`RecordBatch`]
@@ -63,9 +60,7 @@ pub fn extract_triplets_from_batch(
         match arr.data_type() {
             DataType::Int32 => Ok(Some(arr.as_primitive::<Int32Type>().value(i))),
             DataType::Int64 => Ok(Some(arr.as_primitive::<Int64Type>().value(i) as i32)),
-            other => Err(Error::InvalidParameter(format!(
-                "unsupported integer dtype: {other}"
-            ))),
+            other => Err(Error::InvalidParameter(format!("unsupported integer dtype: {other}"))),
         }
     };
     let read_f32 = |arr: &dyn Array, i: usize| -> Result<Option<f32>> {
@@ -75,9 +70,7 @@ pub fn extract_triplets_from_batch(
         match arr.data_type() {
             DataType::Float32 => Ok(Some(arr.as_primitive::<Float32Type>().value(i))),
             DataType::Float64 => Ok(Some(arr.as_primitive::<Float64Type>().value(i) as f32)),
-            other => Err(Error::InvalidParameter(format!(
-                "unsupported float dtype: {other}"
-            ))),
+            other => Err(Error::InvalidParameter(format!("unsupported float dtype: {other}"))),
         }
     };
 

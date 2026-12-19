@@ -1,11 +1,6 @@
 name: Regression & Benchmark
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - '*'
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -14,23 +9,43 @@ permissions:
   contents: read
 
 jobs:
-  benchmark:
-    name: Benchmark (regression guard)
+  criterion:
+    name: Criterion benchmarks (Rust)
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
+          key: criterion-v1
+      - name: Run Criterion benchmarks
+        run: |
+          if [ -d crates/rusket/benches ]; then
+            cargo bench -p rusket --all-features -- --save-baseline ci
+          else
+            echo "No crates/rusket/benches directory found -- skipping Criterion run"
+          fi
+      - name: Upload Criterion report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-report
+          path: target/criterion/
+          if-no-files-found: ignore
+
+  python-benchmark:
+    name: Regression tests (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: regression-v2
-      - uses: astral-sh/setup-uv@v7
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v9.0.0
         with:
           python-version: "3.13"
-          allow-prereleases: true
+      - run: uv sync --dev --all-extras
       - run: uv run maturin develop --release
 
       # 1. Absolute-threshold regression tests (machine-agnostic)
@@ -59,7 +74,7 @@ jobs:
       # 3. Upload benchmark results for audit
       - name: Upload benchmark results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
           name: benchmark-results
           path: tests/benchmarks/

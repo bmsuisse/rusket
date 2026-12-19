@@ -126,10 +126,7 @@ impl PartialOrd for MinCandidate {
 }
 impl Ord for MinCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .dist
-            .total_cmp(&self.dist)
-            .then_with(|| other.idx.cmp(&self.idx))
+        other.dist.total_cmp(&self.dist).then_with(|| other.idx.cmp(&self.idx))
     }
 }
 
@@ -153,9 +150,7 @@ impl PartialOrd for MaxCandidate {
 }
 impl Ord for MaxCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist
-            .total_cmp(&other.dist)
-            .then_with(|| self.idx.cmp(&other.idx))
+        self.dist.total_cmp(&other.dist).then_with(|| self.idx.cmp(&other.idx))
     }
 }
 
@@ -494,15 +489,8 @@ impl AnnIndex {
             // 1. Greedy descent through layers strictly above `node_lvl`.
             if max_level > node_lvl {
                 for lvl in (node_lvl + 1..=max_level).rev() {
-                    let (next_ep, next_d) = greedy_search_layer(
-                        &stored,
-                        n_features,
-                        metric,
-                        &layers[lvl],
-                        q,
-                        curr,
-                        curr_dist,
-                    );
+                    let (next_ep, next_d) =
+                        greedy_search_layer(&stored, n_features, metric, &layers[lvl], q, curr, curr_dist);
                     curr = next_ep;
                     curr_dist = next_d;
                 }
@@ -535,14 +523,7 @@ impl AnnIndex {
                         adj.push(node_id);
                     }
                     if adj.len() > max_m {
-                        let pruned = prune_neighbors(
-                            &stored,
-                            n_features,
-                            metric,
-                            nbr,
-                            adj,
-                            max_m,
-                        );
+                        let pruned = prune_neighbors(&stored, n_features, metric, nbr, adj, max_m);
                         layers[lvl][nbr as usize] = pruned;
                     }
                 }
@@ -647,8 +628,7 @@ impl AnnIndex {
                 self.extra_entries.clone()
             } else {
                 let mut curr = self.entry_point;
-                let mut curr_dist =
-                    search_distance(self.metric, q, vector_at(&self.data, self.n_features, curr));
+                let mut curr_dist = search_distance(self.metric, q, vector_at(&self.data, self.n_features, curr));
                 for lvl in (1..=self.max_level).rev() {
                     let (next_ep, next_d) = greedy_search_layer(
                         &self.data,
@@ -700,12 +680,7 @@ impl AnnIndex {
     }
 
     /// Search for the `k` approximate nearest neighbors of a single query vector.
-    pub fn search(
-        &self,
-        query: &[f32],
-        k: usize,
-        ef_search: Option<usize>,
-    ) -> Result<(Vec<u32>, Vec<f32>)> {
+    pub fn search(&self, query: &[f32], k: usize, ef_search: Option<usize>) -> Result<(Vec<u32>, Vec<f32>)> {
         self.kneighbors(query, 1, k, ef_search)
     }
 
@@ -861,14 +836,7 @@ mod tests {
         (r * theta.cos()) as f32
     }
 
-    fn exact_top_k(
-        data: &[f32],
-        n: usize,
-        d: usize,
-        query: &[f32],
-        k: usize,
-        metric: DistanceMetric,
-    ) -> Vec<u32> {
+    fn exact_top_k(data: &[f32], n: usize, d: usize, query: &[f32], k: usize, metric: DistanceMetric) -> Vec<u32> {
         let mut q_norm = vec![0.0f32; d];
         let q = if metric == DistanceMetric::Cosine {
             normalize_into(query, &mut q_norm);
@@ -922,10 +890,7 @@ mod tests {
                 }
             }
             let recall = hits as f64 / (n_queries * k) as f64;
-            assert!(
-                recall >= 0.95,
-                "metric {metric:?} recall@{k} = {recall:.4} < 0.95"
-            );
+            assert!(recall >= 0.95, "metric {metric:?} recall@{k} = {recall:.4} < 0.95");
         }
     }
 

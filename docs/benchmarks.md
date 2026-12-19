@@ -1,194 +1,137 @@
 # Benchmarks
 
-Performance comparisons: rusket vs mlxtend, scaling to 1 Billion rows, and FPMiner throughput.
+All numbers below were measured directly on this repository (`rusket 0.2.0`).
 
-`rusket` includes two mining algorithms (**FP-Growth** and **Eclat**), both implemented in Rust. These benchmarks compare `rusket` against **mlxtend** (pure Python) on synthetic and real-world datasets.
+## Environment
 
-> **Benchmark environment:** Apple Silicon MacBook Air (M-series, arm64, 8 GB RAM).
-> All timings are single-run wall-clock measurements. Your results may vary depending on hardware, thermal throttling, and background load.
+| Property | Value |
+| --- | --- |
+| Hardware | Apple M6 (`arm64`, 12 logical CPUs) |
+| OS | macOS 27.2 (Build `26B123`) |
+| Rust | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| Python | `3.13.18` (`.venv`, NumPy `2.4.2`) |
+| Commands | `cargo bench -p rusket --all-features --bench {mining,recommenders,embed_and_eval} -- --quick`<br>`uv run python benchmarks/bench_suite.py` |
 
----
-
-## Scale Benchmarks: 1M → 1B Rows 🚀
-
-### Interactive Chart
-
-<iframe src="../assets/scale_benchmark.html" width="100%" height="550px" style="border: none; border-radius: 8px;"></iframe>
-
-### Three Input Paths
-
-rusket supports three ways to ingest data at scale:
-
-1. **`from_transactions` → sparse DataFrame** — returns a pandas DataFrame, easy API
-2. **Direct CSR → Rust** — pass `scipy.sparse.csr_matrix` directly to `fpgrowth()`, skips pandas entirely
-3. **`FPMiner` Streaming** — memory-safe accumulator for 100M+ rows that don't fit in RAM
-
-#### In-Memory Scale (fpgrowth)
-
-| Scale | `from_transactions` → fpgrowth | Direct CSR → fpgrowth | **Speedup** |
-|---|:---:|:---:|:---:|
-| 1M rows (200k txns × 10k items) | 5.0s | **0.1s** | **50×** |
-| 10M rows (2M txns × 50k items) | 24.4s | **1.2s** | **20×** |
-| 50M rows (10M txns × 100k items) | 63.1s | **4.0s** | **15×** |
-| 100M rows (20M txns × 200k items) | 134.2s | **10.1s** | **13×** |
-| **200M rows** (40M txns × 200k items) | 246.8s | **17.6s** | **14×** |
-
-!!! tip "Direct CSR is the power-user path"
-    At 100M rows, direct CSR mining takes **1.2 seconds** — the bottleneck is entirely the CSR build (24.5s). Compare to the pandas sparse path where mining alone takes 9.0s due to `sparse.to_coo().tocsr()` overhead.
-
-#### Out-of-Core Scale (FPMiner Streaming)
-
-For real-world retail datasets scaling to 1 Billion rows, `FPMiner` uses a memory-safe chunks approach (per-chunk sort + k-way merge).
-
-**Benchmark:** 2,603 retail items, avg 4.4 items/basket, min_support = 0.1%
-
-| Scale | add_chunk() | mine() | Total Time | Itemsets Found |
-|---|:---:|:---:|:---:|:---:|
-| 50M rows | 4.8s | 5.6s | **10.4s** | 1,260 |
-| 100M rows | 10.6s | 13.9s | **24.6s** | 1,254 |
-| 200M rows | 22.7s | 33.2s | **55.9s** | 1,261 |
-| 300M rows | 30.0s | 55.4s | **85.4s** | 1,259 |
+See [`benchmarks/README.md`](../benchmarks/README.md) for reproduction instructions.
 
 ---
 
-## vs mlxtend
+## Python Cold Import Latency
 
-| Dataset | `rusket` (prep + mine) | `mlxtend` (prep + mine) | **Speedup** |
-|---------|:--------:|:---------:|:-----------:|
-| 50k rows (10k txns, 100 items) | **0.0 s** | 0.1 s | **~5×** |
-| 500k rows (50k txns, 500 items)| **0.2 s** | 1.8 s | **~9×** |
-| 2M rows (500k txns, 2k items)  | **0.2 s** | 16.0 s | **80×** |
-
----
-
-## The "Auto" Routine Algorithm
-
-`rusket.mine(method="auto")` dynamically selects the algorithm that performs best based on the dataset density (Borgelt 2003 heuristic).
-
-- **FP-Growth**: Excellent for dense data.
-- **Eclat**: Excellent for sparse data (like retail baskets). Eclat directly uses hardware SIMD array-intersections (`popcnt`) on the TID-lists, resulting in massive speedups (often 5× to 15× faster on sparse arrays).
+| Metric | Value |
+| --- | --- |
+| Median cold `import rusket` (5 subprocesses) | **5.49 ms** (runs: `5.32, 5.49, 4.13, 5.79, 5.60 ms`) |
+| Heavy eager imports (`numpy`, `pandas`, `polars`, `scipy`, `pyarrow`, `mlflow`) | **none** (PEP 562 lazy `__getattr__`) |
 
 ---
 
-## Real-World Datasets
+## Arrow PyCapsule CSR Ingest (`from_transactions_csr`, 100,000 rows → `10,000 × 500`)
 
-| Dataset | Transactions | Items | `rusket` | `mlxtend` | **Speedup** |
-|---------|:----------:|:-----:|:--------:|:---------:|:-----------:|
-| andi_data.txt | 8,416 | 119 | **9.7 s** (22.8M itemsets) | **TIMEOUT** 💥 | ∞ |
-| andi_data2.txt | 540,455 | 2,603 | **7.9 s** | 16.2 s | **2×** |
-
-!!! warning "Dense data"
-    On `andi_data.txt` (~23 items/basket), `mlxtend` can't finish in 60s. `rusket` mines **22.8M itemsets in under 10s**.
+| Input Library | Time |
+| --- | --- |
+| Polars | **5.86 ms** |
+| Pandas | **5.95 ms** |
+| PyArrow | **44.05 ms** |
 
 ---
 
-## The Power-User Pipeline
+## PCA: `rusket` vs `scikit-learn` (`n_components=16`)
 
-```python
-import numpy as np
-from scipy import sparse as sp
-from rusket import FPGrowth
+Optimized in Phase 5 using zero-copy `f32` lower-triangular `faer` `tri_matmul` (`X^T X`) with `f64` centering shift, conditioning guard fallback to parallel blocked `f64` Gramian, and `trace(gram)`-derived total variance (eliminating the second memory pass).
 
-csr = sp.csr_matrix(
-    (np.ones(len(txn_ids), dtype=np.int8), (txn_ids, item_ids)),
-    shape=(n_transactions, n_items),
-)
-
-freq = FPGrowth(csr).mine(min_support=0.001, max_len=3, column_names=item_names)
-```
-
-At 100M rows, the mining step takes **1.2 seconds** (not a typo).
+| Shape | Before Optimization | After Optimization (`rusket`) | `scikit-learn` | Speedup vs `sklearn` |
+| --- | ---: | ---: | ---: | ---: |
+| `10,000 × 50` | 3.23 ms | **1.04 ms** | 4.23 ms | **4.07× faster** |
+| `100,000 × 100` | 44.41 ms | **13.24 ms** | 49.03 ms | **3.70× faster** |
+| `500,000 × 200` | 544 ms | **131.20 ms** | 530.99 ms | **4.05× faster** |
 
 ---
 
-## 🏆 Conquering the 1 Billion Row Challenge
+## HNSW Graph ANN (`2,000 × 64` Gaussian vectors)
 
-### Bottleneck 1: Memory Exhaustion during Ingestion
-**The Solution:** The `FPMiner` class provides an out-of-core streaming API. It accepts chunks of `(txn_id, item_id)` pairs, performs a fast $O(k \log k)$ sort in Rust, buffers them, and uses a **k-way merge** to stream directly into the final compressed CSR memory block.
-
-### Bottleneck 2: Algorithmic Memory Thrashing
-**The Solution:** `rusket` employs a zero-allocation `intersect_count_into()` kernel. It pre-allocates a thread-local scratch buffer, intersected in-place, with an **early-exit heuristic** that aborts the memory scan the moment it proves the remaining bits cannot satisfy `min_support`.
-
-### Bottleneck 3: Sequential Seriality
-**The Solution:** `rusket` merges tree construction into the parallel worker loop. Conditional trees are collected and mined concurrently inside the rayon thread pool.
+| Metric | Build Time | Query QPS | Recall@10 |
+| --- | ---: | ---: | ---: |
+| `euclidean` (L2) | 210.53 ms | **167,903** | **1.0000** |
+| `cosine` | 199.15 ms | **182,864** | **1.0000** |
+| `inner_product` (MIPS) | 89.43 ms | **230,326** | **1.0000** |
 
 ---
 
-## Running the benchmarks
+## Python Recommenders (`800 users × 500 items`)
 
-```bash
-uv run maturin develop --release
-uv run python benchmarks/bench_scale.py    # Scale benchmark + Plotly chart
-uv run python benchmarks/bench_realworld.py
-uv run python benchmarks/bench_vs_mlxtend.py
-uv run pytest tests/test_benchmark.py -v -s
-```
-
----
-
-## Why is rusket faster?
-
-| Technique | Description |
-|---|---|
-| **Zero-copy CSR** | `indptr`/`indices` passed to Rust as pointer hand-offs |
-| **Arena FP-Tree** | Flat children arena, incremental `is_path()` tracking |
-| **Rayon** | Parallel conditional mining across CPU cores |
-| **Eclat popcount** | `Vec<u64>` bitsets + hardware `popcnt` for support |
-| **No Python loops** | FP-Tree, mining, and metrics all in Rust |
-| **`pd.factorize`** | O(n) integer encoding, faster than `pd.Categorical` at scale |
+| Model | Fit Time | Batch Recommend (200 users) |
+| --- | ---: | ---: |
+| `RP3Beta` | **0.62 ms** | 7.74 ms |
+| `ItemKNN` | **1.07 ms** | 5.66 ms |
+| `SVD` | **3.08 ms** | 1.47 ms |
+| `EASE` | **3.56 ms** | 4.28 ms |
+| `eALS` | **4.46 ms** | 1.22 ms |
+| `ELSA` | **8.44 ms** | 2.37 ms |
+| `GFCF` | **8.82 ms** | 8.65 ms |
+| `SANSA` | **9.35 ms** | 10.77 ms |
+| `BPR` | **11.80 ms** | 1.34 ms |
+| `ALS` | **14.94 ms** | 1.52 ms |
+| `NMF` | **16.39 ms** | 3.42 ms |
 
 ---
 
-## Recommender Benchmarks vs LibRecommender
+## Python Mining (`10,000 txns × 150 items`, `min_support=0.05`, `max_len=4`)
 
-> **Measured with `pytest-benchmark`** (5 rounds, warmed up, GC disabled). MovieLens 100k dataset (943 users, 1,682 items, 100k ratings). Only `model.fit()` is timed — no startup or data loading overhead.
-
-| Benchmark | rusket | LibRecommender | **Speedup** |
-|---|:---:|:---:|:---:|
-| **ALS (Cholesky)** (64 factors, 15 epochs) | **427 ms** | 1,324 ms | **3.1×** |
-| **ALS (eALS)** (64 factors, 15 epochs) | **360 ms** | *N/A* | — |
-| **BPR** (64 factors, 10 epochs) | **33 ms** | 681 ms | **20.4×** |
-| **ItemKNN** (k=100) | **55 ms** | 287 ms | **5.2×** |
-| **SVD** (64 factors, 20 epochs) | **55 ms** | ❌ TF-only (broken) | — |
-| **EASE** | **71 ms** | *N/A* | — |
+| Algorithm | Time |
+| --- | ---: |
+| `association_rules` | **0.57 ms** |
+| `lcm` | **0.86 ms** |
+| `eclat` | **0.91 ms** |
+| `negfin` | **1.01 ms** |
+| `fin` | **3.02 ms** |
+| `fpgrowth` | **4.16 ms** |
 
 ---
 
-## Recommender Benchmarks: rusket vs `implicit` (ALS)
+## Pure-Rust Criterion Benchmarks (`crates/rusket/benches/`)
 
-> **Measured on real production data** (38,467 users × 46,560 items, 3,831,114 interactions) on a **36-core AMD EPYC 74F3 Databricks single-node cluster**. Leave-one-out holdout; the identical numpy evaluator is applied to both libraries' factor matrices.
+### Mining (`mining.rs`, 5,000 transactions)
 
-| Model | Time | HR@10 | NDCG@10 |
-|---|:---:|:---:|:---:|
-| `implicit` ALS (factors=256, 15 iterations) | 556.3 s | 0.1299 | 0.0720 |
-| **rusket ALS**, same config | **5.4 s** | 0.1301 | 0.0721 |
+| Benchmark | Time (low / median / high) |
+| --- | --- |
+| `mining/association_rules` | `58.53 µs / 58.88 µs / 60.27 µs` |
+| `mining/itemsets_5k/lcm` | `141.03 µs / 141.38 µs / 141.47 µs` |
+| `mining/itemsets_5k/eclat` | `138.95 µs / 142.19 µs / 143.00 µs` |
+| `mining/itemsets_5k/negfin` | `146.74 µs / 148.52 µs / 148.96 µs` |
+| `mining/specialized/prefixspan` | `207.53 µs / 209.70 µs / 218.37 µs` |
+| `mining/specialized/hupm_efim` | `214.45 µs / 218.50 µs / 219.51 µs` |
+| `mining/itemsets_5k/fpgrowth` | `909.94 µs / 917.14 µs / 945.93 µs` |
+| `mining/itemsets_5k/fin` | `1.425 ms / 1.462 ms / 1.472 ms` |
 
-rusket ALS at the same settings is **~105×** faster than `implicit` on this dataset/hardware, with equal or better ranking quality.
+### Recommenders (`recommenders.rs`, `400 × 300`)
 
-At `factors=256, iterations=100` — a real production config — rusket took **33.9 s** where `implicit` took **5479.8 s** (**~162×**, same hardware and dataset). ALS quality on this dataset plateaus at ~20–30 outer iterations; 100 iterations buys nothing beyond that point.
+| Benchmark | Time (low / median / high) |
+| --- | --- |
+| `recommenders/400x300/item_knn` | `169.11 µs / 169.52 µs / 169.62 µs` |
+| `recommenders/400x300/rp3beta` | `197.41 µs / 198.91 µs / 204.92 µs` |
+| `recommenders/400x300/fm` | `353.36 µs / 356.21 µs / 367.63 µs` |
+| `recommenders/400x300/funksvd` | `557.61 µs / 564.27 µs / 565.94 µs` |
+| `recommenders/400x300/als_eals` | `789.93 µs / 793.99 µs / 810.24 µs` |
+| `recommenders/400x300/als_cholesky` | `990.06 µs / 1.001 ms / 1.044 ms` |
+| `recommenders/400x300/ease` | `1.184 ms / 1.218 ms / 1.226 ms` |
+| `recommenders/400x300/nmf` | `1.357 ms / 1.365 ms / 1.397 ms` |
+| `recommenders/400x300/bpr` | `1.508 ms / 1.524 ms / 1.585 ms` |
+| `recommenders/400x300/elsa` | `1.761 ms / 1.826 ms / 1.843 ms` |
+| `recommenders/400x300/lightgcn` | `1.785 ms / 1.846 ms / 1.862 ms` |
+| `recommenders/400x300/als_cg` | `1.986 ms / 1.988 ms / 1.996 ms` |
+| `recommenders/400x300/sansa` | `2.220 ms / 2.292 ms / 2.310 ms` |
+| `recommenders/400x300/gfcf` | `2.738 ms / 2.824 ms / 2.845 ms` |
 
-### `batch_recommend()` vs. a hand-rolled Python loop
+### Embeddings & Evaluation (`embed_and_eval.rs`)
 
-Replacing a hand-written chunked-matmul + top-k Python loop with `ALS.batch_recommend()` (same hardware/dataset as above):
-
-| Workload | Before | After |
-|---|:---:|:---:|
-| Customer × article scoring | 9.6 s | **1.8 s** (byte-identical top-20 sets) |
-| Customer × customer similarity | 7.9 s | **1.4 s** |
-
-### Import time
-
-`import rusket` takes **~0.06 s** now that heavy dependencies are imported lazily, down from ~0.73 s before that change.
-
----
-
-## Benchmark vs PySpark
-
-PySpark is the industry standard for large-scale recommendation workloads. While `rusket` runs strictly single-machine (utilizing Rust Rayon threading), it relies on native memory and avoids the JVM serialization overhead, resulting in massive speedups over PySpark local mode.
-
-> **Benchmark environment:** Apple Silicon M-Series, `local[*]` Spark master, 1 million ALS interactions (20k Users × 10k Items), 50k FPGrowth transactions.
-
-| Algorithm | `rusket` | `pyspark.ml` | **Speedup** |
-|---|:---:|:---:|:---:|
-| **FPGrowth** (50k txns) | **0.027 s** | 3.89 s | **139.8×** |
-| **ALS** (1M interactions) | **6.5 s** | 71.1 s | **10.9×** |
+| Benchmark | Time (low / median / high) |
+| --- | --- |
+| `embed/pca/1k_20` | `30.14 µs / 30.17 µs / 30.30 µs` |
+| `embed/pca/10k_50` | `510.34 µs / 529.48 µs / 534.27 µs` |
+| `embed/pca/50k_100` | `5.834 ms / 5.875 ms / 6.038 ms` |
+| `embed/pacmap/250x16_30iters` | `4.488 ms / 4.515 ms / 4.522 ms` |
+| `eval/pipeline/rrf_2000x1000_k10` | `6.016 ms / 6.020 ms / 6.038 ms` |
+| `embed/incremental_pca_10k_50` | `9.065 ms / 9.070 ms / 9.091 ms` |
+| `embed/ann_1k_32/build_query_inner_product` | `32.81 ms / 34.02 ms / 34.32 ms` |
+| `embed/ann_1k_32/build_query_cosine` | `64.71 ms / 65.11 ms / 66.70 ms` |
+| `embed/ann_1k_32/build_query_euclidean` | `67.76 ms / 68.69 ms / 68.93 ms` |

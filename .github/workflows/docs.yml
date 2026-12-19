@@ -7,8 +7,9 @@ on:
       - 'docs/**'
       - 'zensical.toml'
       - 'benchmarks/**'
-      - 'rusket/**/*.py'   # re-generate API ref on source changes
-      - 'scripts/**'        # re-run if the generation scripts themselves change
+      - 'crates/rusket/src/**'
+      - 'rusket/**'
+      - 'scripts/**'
   workflow_dispatch:
 
 permissions:
@@ -20,17 +21,13 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # needed for git-cliff (full history)
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v9.0.0
         with:
           python-version: "3.12"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
 
       - name: Install dependencies
         run: uv sync --all-extras --dev
@@ -65,10 +62,6 @@ jobs:
       # ── Benchmarks ───────────────────────────────────────────────────
       - name: Generate Scale Benchmark
         run: uv run python benchmarks/bench_scale.py
-
-      - name: Generate ALS Benchmark (1M)
-        run: uv run python benchmarks/bench_als.py --size 1m
-        # Note: 25M/1B are excluded from CI due to runner time/memory limits.
 
       # ── Build & deploy to GitHub Pages ───────────────────────────────
       - name: Build docs with Zensical

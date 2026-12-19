@@ -37,11 +37,7 @@ pub struct StreamingMiner {
 
 impl StreamingMiner {
     /// Create a new [`StreamingMiner`] for item IDs in `0..n_items`.
-    pub fn new(
-        n_items: usize,
-        max_ram_mb: Option<usize>,
-        hint_n_transactions: Option<usize>,
-    ) -> Self {
+    pub fn new(n_items: usize, max_ram_mb: Option<usize>, hint_n_transactions: Option<usize>) -> Self {
         let max_ram_bytes = max_ram_mb.map(|mb| mb.saturating_mul(1024 * 1024));
         let txns = match hint_n_transactions {
             Some(n) => AHashMap::with_capacity(n),
@@ -108,20 +104,12 @@ impl StreamingMiner {
     }
 
     /// Mine frequent itemsets using FP-Growth.
-    pub fn mine_fpgrowth(
-        &self,
-        min_support: f64,
-        max_len: Option<usize>,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_fpgrowth(&self, min_support: f64, max_len: Option<usize>) -> Result<FrequentItemsets> {
         self.mine_with(Algorithm::FpGrowth, min_support, max_len)
     }
 
     /// Mine frequent itemsets using Eclat.
-    pub fn mine_eclat(
-        &self,
-        min_support: f64,
-        max_len: Option<usize>,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_eclat(&self, min_support: f64, max_len: Option<usize>) -> Result<FrequentItemsets> {
         self.mine_with(Algorithm::Eclat, min_support, max_len)
     }
 
@@ -131,11 +119,7 @@ impl StreamingMiner {
     }
 
     /// Mine frequent itemsets using NegFIN.
-    pub fn mine_negfin(
-        &self,
-        min_support: f64,
-        max_len: Option<usize>,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_negfin(&self, min_support: f64, max_len: Option<usize>) -> Result<FrequentItemsets> {
         self.mine_with(Algorithm::NegFin, min_support, max_len)
     }
 
@@ -203,12 +187,7 @@ impl StreamingMiner {
         (indptr, indices, n_txn, inv_remap)
     }
 
-    fn mine_with(
-        &self,
-        algo: Algorithm,
-        min_support: f64,
-        max_len: Option<usize>,
-    ) -> Result<FrequentItemsets> {
+    fn mine_with(&self, algo: Algorithm, min_support: f64, max_len: Option<usize>) -> Result<FrequentItemsets> {
         validate_max_len(max_len)?;
         let n_txn_est = self.txns.len();
         if n_txn_est == 0 {

@@ -102,14 +102,10 @@ impl Fpmc {
             return Err(Error::InvalidParameter("factors must be >= 1".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate < 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and >= 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
 
         let n_users = sequences.n_users();
@@ -368,11 +364,7 @@ impl FpmcModel {
     /// Flat elapsed-time factor matrix of shape `(max_time_steps, factors)` if enabled.
     #[inline]
     pub fn time_factors(&self) -> Option<&[f32]> {
-        if self.vtime.is_empty() {
-            None
-        } else {
-            Some(&self.vtime)
-        }
+        if self.vtime.is_empty() { None } else { Some(&self.vtime) }
     }
 
     /// Predict the FPMC affinity score for `(user, last_item) -> target_item`.
@@ -419,12 +411,7 @@ impl FpmcModel {
     }
 
     /// Score every catalog item for `(user, last_item)` with optional `elapsed_days`.
-    pub fn predict_user(
-        &self,
-        user: usize,
-        last_item: usize,
-        elapsed_days: Option<usize>,
-    ) -> Result<Vec<f32>> {
+    pub fn predict_user(&self, user: usize, last_item: usize, elapsed_days: Option<usize>) -> Result<Vec<f32>> {
         if user >= self.n_users {
             return Err(Error::InvalidIndex(format!(
                 "user {user} out of bounds for n_users={}",
@@ -520,15 +507,9 @@ mod tests {
     #[test]
     fn recommends_non_empty_finite_and_excludes_seen() {
         let seqs = sample_sequences();
-        let model = Fpmc::new(8)
-            .with_iterations(10)
-            .with_seed(7)
-            .fit(&seqs)
-            .expect("fit");
+        let model = Fpmc::new(8).with_iterations(10).with_seed(7).fit(&seqs).expect("fit");
         let seen = seqs.user_items(0);
-        let (ids, scores) = model
-            .recommend_items(0, 3, 3, Some(seen), None)
-            .expect("recommend");
+        let (ids, scores) = model.recommend_items(0, 3, 3, Some(seen), None).expect("recommend");
         assert!(!ids.is_empty());
         assert_eq!(ids.len(), scores.len());
         assert!(scores.iter().all(|s| s.is_finite()));
@@ -539,8 +520,7 @@ mod tests {
 
     #[test]
     fn handles_timestamps_and_zero_transitions() {
-        let empty = Sequences::new(vec![0, 0, 1], vec![0], Some(vec![10]), 2, 3)
-            .expect("valid short seqs");
+        let empty = Sequences::new(vec![0, 0, 1], vec![0], Some(vec![10]), 2, 3).expect("valid short seqs");
         let model = Fpmc::new(4)
             .with_max_time_steps(5)
             .with_iterations(3)

@@ -90,25 +90,11 @@ impl AlsModel {
         } else {
             (0.0, 0.0, None)
         };
-        top_k_for_vector(
-            query,
-            &self.user_factors,
-            self.n_users,
-            k,
-            gb,
-            bi,
-            ub,
-            None,
-            n,
-        )
+        top_k_for_vector(query, &self.user_factors, self.n_users, k, gb, bi, ub, None, n)
     }
 
     /// Batch-recommend top-`n` items for all users using memory-bounded tiled scoring.
-    pub fn recommend_all(
-        &self,
-        n: usize,
-        exclude: Option<&CsrView<'_>>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
+    pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
         let biases = if self.use_biases {
             ScoreBiases {
                 global: self.global_bias,
@@ -139,12 +125,7 @@ impl AlsModel {
     }
 
     /// Fold in (recalculate) a latent vector for an unseen or updated user from `(indices, data)`.
-    pub fn recalculate_user(
-        &self,
-        indices: &[i32],
-        data: &[f32],
-        config: &AlsConfig,
-    ) -> Result<Vec<f32>> {
+    pub fn recalculate_user(&self, indices: &[i32], data: &[f32], config: &AlsConfig) -> Result<Vec<f32>> {
         if indices.len() != data.len() {
             return Err(Error::InvalidShape(format!(
                 "indices length {} != data length {}",

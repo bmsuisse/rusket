@@ -31,12 +31,7 @@ fn build_discount_table(k: usize) -> Vec<f32> {
 /// Uses a single [`AHashSet`] for the user's relevant items and a shared
 /// precomputed `log2` discount table.
 #[inline]
-fn all_metrics_single_pass(
-    actual: &[i32],
-    predicted: &[i32],
-    k: usize,
-    discounts: &[f32],
-) -> (f32, f32, f32, f32) {
+fn all_metrics_single_pass(actual: &[i32], predicted: &[i32], k: usize, discounts: &[f32]) -> (f32, f32, f32, f32) {
     if actual.is_empty() || k == 0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
@@ -95,10 +90,7 @@ pub fn precision_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
         return 0.0;
     }
     let actual_set: AHashSet<i32> = actual.iter().copied().collect();
-    let hits = predicted[..k_actual]
-        .iter()
-        .filter(|i| actual_set.contains(i))
-        .count();
+    let hits = predicted[..k_actual].iter().filter(|i| actual_set.contains(i)).count();
     hits as f32 / k as f32
 }
 
@@ -112,10 +104,7 @@ pub fn recall_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
         return 0.0;
     }
     let actual_set: AHashSet<i32> = actual.iter().copied().collect();
-    let hits = predicted[..k_actual]
-        .iter()
-        .filter(|i| actual_set.contains(i))
-        .count();
+    let hits = predicted[..k_actual].iter().filter(|i| actual_set.contains(i)).count();
     hits as f32 / actual_set.len() as f32
 }
 

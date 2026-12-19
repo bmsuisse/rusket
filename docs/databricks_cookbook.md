@@ -53,7 +53,7 @@ Rather than keeping factors in memory or scoring one by one, we can export the t
 ```python
 # Export normalized vectors directly back to Spark DataFrames!
 user_factors_df = als.export_user_factors(normalize=True, format="spark")
-item_factors_df = als.export_factors(normalize=True, format="spark")
+item_factors_df = als.export_item_factors(normalize=True, format="spark")
 
 # Save to your Delta Lake silver tier
 user_factors_df.write.format("delta").mode("overwrite").saveAsTable("silver_layer.user_embeddings")

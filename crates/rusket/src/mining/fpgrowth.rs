@@ -135,8 +135,7 @@ impl FpTree {
             branch_counts.push(node_count);
         }
 
-        let Some((old_to_new, mut valid_orig)) = filter_and_sort_items(&counts, min_count, false)
-        else {
+        let Some((old_to_new, mut valid_orig)) = filter_and_sort_items(&counts, min_count, false) else {
             let mut empty = Self::new(0, Vec::new());
             empty.cond_items = Vec::with_capacity(self.cond_items.len() + 1);
             empty.cond_items.extend_from_slice(&self.cond_items);
@@ -192,14 +191,7 @@ fn emit_single_path(
         iset_buf.push(orig_item);
         results.push(next_min, iset_buf);
         if remaining_max_len > 1 {
-            emit_single_path(
-                path,
-                idx + 1,
-                remaining_max_len - 1,
-                next_min,
-                iset_buf,
-                results,
-            );
+            emit_single_path(path, idx + 1, remaining_max_len - 1, next_min, iset_buf, results);
         }
         iset_buf.pop();
     }
@@ -331,12 +323,7 @@ impl FpGrowth {
     }
 
     /// Mine frequent itemsets from a binary CSR matrix (`indptr`, `indices`, `n_items`).
-    pub fn mine_csr(
-        &self,
-        indptr: &[i32],
-        indices: &[i32],
-        n_items: usize,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_csr(&self, indptr: &[i32], indices: &[i32], n_items: usize) -> Result<FrequentItemsets> {
         let txns = transactions_from_csr(indptr, indices, n_items)?;
         self.mine(&txns)
     }
@@ -355,9 +342,7 @@ pub(crate) fn mine_fpgrowth_txns(
 ) -> Result<FrequentItemsets> {
     let n_rows = txns.n_transactions() as u64;
     let item_counts = count_items(txns);
-    let Some((global_to_local, original_items)) =
-        filter_and_sort_items(&item_counts, min_count, false)
-    else {
+    let Some((global_to_local, original_items)) = filter_and_sort_items(&item_counts, min_count, false) else {
         return Ok(FrequentItemsets::empty(n_rows));
     };
 

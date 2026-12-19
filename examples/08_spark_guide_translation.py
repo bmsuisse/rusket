@@ -18,9 +18,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from rusket.recommend import score_potential
 
 from rusket import ALS
-from rusket.recommend import score_potential
 
 
 def download_sample_movielens(data_dir: Path) -> Path:

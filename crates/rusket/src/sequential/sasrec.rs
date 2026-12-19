@@ -22,9 +22,7 @@ use crate::math::scoring::top_k_from_scores;
 use crate::math::simd::dot;
 use crate::progress::ProgressObserver;
 
-use super::transformer::{
-    Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad,
-};
+use super::transformer::{Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad};
 
 /// Maximum negative-sampling retries per negative slot before giving up.
 const MAX_NEG_TRIES: usize = 8;
@@ -186,19 +184,13 @@ impl SasRec {
             ));
         }
         if !self.learning_rate.is_finite() || self.learning_rate < 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and >= 0".into()));
         }
         if !self.lambda.is_finite() || self.lambda < 0.0 {
-            return Err(Error::InvalidParameter(
-                "lambda must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("lambda must be finite and >= 0".into()));
         }
         if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
-            return Err(Error::InvalidParameter(
-                "weight_decay must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("weight_decay must be finite and >= 0".into()));
         }
         if !self.gbce_t.is_finite() || !(0.0..=1.0).contains(&self.gbce_t) {
             return Err(Error::InvalidParameter(
@@ -242,13 +234,7 @@ impl SasRec {
         }
 
         let user_seen: Vec<AHashSet<usize>> = (0..n_users)
-            .map(|u| {
-                sequences
-                    .user_items(u)
-                    .iter()
-                    .map(|&id| id as usize)
-                    .collect()
-            })
+            .map(|u| sequences.user_items(u).iter().map(|&id| id as usize).collect())
             .collect();
 
         let opt = AdamW::new(eff_wd);
@@ -289,11 +275,7 @@ impl SasRec {
                 let seq_len = ctx.len();
                 let time_window = sequences.user_timestamps(u).map(|ts| &ts[start..]);
 
-                let mut rng = XorShift64::new(
-                    self.seed
-                        .wrapping_add(iter as u64 * 997)
-                        .wrapping_add(u as u64 * 131),
-                );
+                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64 * 997).wrapping_add(u as u64 * 131));
 
                 // Build input embeddings for all causal positions t = 0..seq_len.
                 let mut h = vec![0.0_f32; seq_len * d];
@@ -415,11 +397,7 @@ impl SasRec {
                     let item = raw_item as usize;
                     let rev_pos = seq_len - 1 - pos;
                     let dh_row = &d_h[pos * d..(pos + 1) * d];
-                    let tb = if max_time_steps > 0 {
-                        time_buckets[pos]
-                    } else {
-                        None
-                    };
+                    let tb = if max_time_steps > 0 { time_buckets[pos] } else { None };
                     for f in 0..d {
                         let g = dh_row[f];
                         item_grads[item * d + f] += g;
@@ -467,21 +445,11 @@ impl SasRec {
                     time_grads.fill(0.0);
                 }
 
-                model.final_ln.apply_adamw(
-                    &mut final_ln_grads,
-                    &mut final_ln_state,
-                    &opt,
-                    lr,
-                    step,
-                );
+                model
+                    .final_ln
+                    .apply_adamw(&mut final_ln_grads, &mut final_ln_state, &opt, lr, step);
                 for l in 0..model.layers.len() {
-                    model.layers[l].apply_adamw(
-                        &mut layer_grads[l],
-                        &mut layer_states[l],
-                        &opt,
-                        lr,
-                        step,
-                    );
+                    model.layers[l].apply_adamw(&mut layer_grads[l], &mut layer_states[l], &opt, lr, step);
                 }
             }
 
@@ -490,11 +458,7 @@ impl SasRec {
                 obs.on_step(
                     iter + 1,
                     self.iterations,
-                    &format!(
-                        "gSASRec epoch {}/{} loss={avg_loss:.4}",
-                        iter + 1,
-                        self.iterations
-                    ),
+                    &format!("gSASRec epoch {}/{} loss={avg_loss:.4}", iter + 1, self.iterations),
                 );
             }
         }
@@ -746,8 +710,7 @@ impl SasRecModel {
         };
 
         #[cfg(feature = "parallel")]
-        let out: Vec<(Vec<i32>, Vec<f32>)> =
-            (0..n_users).into_par_iter().map(recommend_one).collect();
+        let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).into_par_iter().map(recommend_one).collect();
         #[cfg(not(feature = "parallel"))]
         let out: Vec<(Vec<i32>, Vec<f32>)> = (0..n_users).map(recommend_one).collect();
 

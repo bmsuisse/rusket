@@ -124,7 +124,7 @@ recommendations_pl = als.batch_recommend(n=10, format="polars")
 
 # Need it in Delta Lake? Export factors and scores directly to Spark DataFrames!
 user_factors_df = als.export_user_factors(normalize=True, format="spark")
-item_factors_df = als.export_factors(normalize=True, format="spark")
+item_factors_df = als.export_item_factors(normalize=True, format="spark")
 
 # Save to Delta
 user_factors_df.write.format("delta").mode("overwrite").saveAsTable("silver_layer.user_embeddings")

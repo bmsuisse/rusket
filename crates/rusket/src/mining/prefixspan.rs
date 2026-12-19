@@ -131,9 +131,7 @@ impl PrefixSpan {
     /// Mine frequent sequential patterns from borrowed sequence slices.
     pub fn mine_slices(&self, sequences: &[&[u32]]) -> Result<FrequentItemsets> {
         if self.min_count == 0 {
-            return Err(Error::InvalidParameter(
-                "min_count must be at least 1".into(),
-            ));
+            return Err(Error::InvalidParameter("min_count must be at least 1".into()));
         }
         validate_max_len(self.max_len)?;
 
@@ -166,10 +164,7 @@ impl PrefixSpan {
             return Ok(FrequentItemsets::empty(n_seqs as u64));
         }
 
-        let remapped: Vec<&[u32]> = offsets
-            .windows(2)
-            .map(|w| &flat_items[w[0]..w[1]])
-            .collect();
+        let remapped: Vec<&[u32]> = offsets.windows(2).map(|w| &flat_items[w[0]..w[1]]).collect();
 
         // Single-pass root projection.
         let mut root_counts = vec![0usize; n_dense];
@@ -220,10 +215,7 @@ impl PrefixSpan {
         };
 
         #[cfg(feature = "parallel")]
-        let pairs: Vec<(u64, Vec<u32>)> = frequent_roots
-            .par_iter()
-            .flat_map_iter(mine_root)
-            .collect();
+        let pairs: Vec<(u64, Vec<u32>)> = frequent_roots.par_iter().flat_map_iter(mine_root).collect();
 
         #[cfg(not(feature = "parallel"))]
         let pairs: Vec<(u64, Vec<u32>)> = frequent_roots.iter().flat_map(mine_root).collect();

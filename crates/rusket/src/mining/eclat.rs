@@ -3,8 +3,8 @@
 use crate::data::Transactions;
 use crate::error::Result;
 use crate::mining::common::{
-    BitSet, build_bitsets, count_items, filter_and_sort_items, resolve_min_count,
-    transactions_from_csr, validate_max_len,
+    BitSet, build_bitsets, count_items, filter_and_sort_items, resolve_min_count, transactions_from_csr,
+    validate_max_len,
 };
 use crate::mining::result::FrequentItemsets;
 
@@ -149,12 +149,7 @@ impl Eclat {
     }
 
     /// Mine frequent itemsets from a binary CSR matrix (`indptr`, `indices`, `n_items`).
-    pub fn mine_csr(
-        &self,
-        indptr: &[i32],
-        indices: &[i32],
-        n_items: usize,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_csr(&self, indptr: &[i32], indices: &[i32], n_items: usize) -> Result<FrequentItemsets> {
         let txns = transactions_from_csr(indptr, indices, n_items)?;
         self.mine(&txns)
     }
@@ -166,17 +161,11 @@ impl Eclat {
     }
 }
 
-pub(crate) fn mine_eclat_txns(
-    txns: &Transactions,
-    min_count: u64,
-    max_len: Option<usize>,
-) -> Result<FrequentItemsets> {
+pub(crate) fn mine_eclat_txns(txns: &Transactions, min_count: u64, max_len: Option<usize>) -> Result<FrequentItemsets> {
     let n_rows = txns.n_transactions() as u64;
     let item_counts = count_items(txns);
     // Ascending support order yields smaller vertical intersections earlier.
-    let Some((global_to_local, original_items)) =
-        filter_and_sort_items(&item_counts, min_count, true)
-    else {
+    let Some((global_to_local, original_items)) = filter_and_sort_items(&item_counts, min_count, true) else {
         return Ok(FrequentItemsets::empty(n_rows));
     };
 

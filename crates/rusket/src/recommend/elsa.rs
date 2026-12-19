@@ -89,9 +89,7 @@ impl Elsa {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
         if self.batch_size == 0 {
             return Err(Error::InvalidParameter("batch_size must be > 0".into()));
@@ -145,11 +143,7 @@ impl Elsa {
                 let s = ip[u] as usize;
                 let e = ip[u + 1] as usize;
                 let sq: f64 = dt[s..e].iter().map(|&v| (v as f64) * (v as f64)).sum();
-                if sq > 0.0 {
-                    (1.0 / sq.sqrt()) as f32
-                } else {
-                    0.0
-                }
+                if sq > 0.0 { (1.0 / sq.sqrt()) as f32 } else { 0.0 }
             })
             .collect();
 

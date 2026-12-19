@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use rusket::data::CsrMatrix;
 use rusket::evaluation::{
-    build_cv_folds, cross_validate_with, hit_rate_at_k, ndcg_at_k, precision_at_k, recall_at_k,
-    CvConfig, CvMetric, FittedFactors,
+    CvConfig, CvMetric, FittedFactors, build_cv_folds, cross_validate_with, hit_rate_at_k, ndcg_at_k, precision_at_k,
+    recall_at_k,
 };
 use rusket::recommend::{Als, AlsSolver, Bpr, Ease, Fm, FunkSvd, LightGcn, Nmf};
 
@@ -18,15 +18,10 @@ fn sample_implicit_csr() -> CsrMatrix {
 
 #[test]
 fn cross_validate_biased_als_matches_serving_recommend_items() {
-    let rows = [
-        0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 7, 7,
-    ];
-    let cols = [
-        0, 1, 2, 0, 2, 3, 1, 2, 4, 3, 4, 5, 4, 5, 6, 0, 5, 6, 1, 3, 2, 6,
-    ];
+    let rows = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 7, 7];
+    let cols = [0, 1, 2, 0, 2, 3, 1, 2, 4, 3, 4, 5, 4, 5, 6, 0, 5, 6, 1, 3, 2, 6];
     let vals = [
-        1.0f32, 2.0, 1.5, 1.0, 3.0, 1.0, 2.0, 1.0, 2.5, 1.0, 2.0, 1.5, 1.0, 3.0, 2.0, 1.0, 2.0,
-        1.0, 1.5, 1.0, 2.0, 1.0,
+        1.0f32, 2.0, 1.5, 1.0, 3.0, 1.0, 2.0, 1.0, 2.5, 1.0, 2.0, 1.5, 1.0, 3.0, 2.0, 1.0, 2.0, 1.0, 1.5, 1.0, 2.0, 1.0,
     ];
     let n_users = 8;
     let n_items = 7;
@@ -178,35 +173,15 @@ fn fixed_seed_determinism_all_recommenders() {
     assert_eq!(bpr_a.item_factors, bpr_b.item_factors);
 
     // SVD
-    let svd_a = FunkSvd::new()
-        .factors(4)
-        .iterations(10)
-        .seed(42)
-        .fit(&view)
-        .unwrap();
-    let svd_b = FunkSvd::new()
-        .factors(4)
-        .iterations(10)
-        .seed(42)
-        .fit(&view)
-        .unwrap();
+    let svd_a = FunkSvd::new().factors(4).iterations(10).seed(42).fit(&view).unwrap();
+    let svd_b = FunkSvd::new().factors(4).iterations(10).seed(42).fit(&view).unwrap();
     assert_eq!(svd_a.user_factors, svd_b.user_factors);
     assert_eq!(svd_a.item_factors, svd_b.item_factors);
 
     // FM
     let y = [1.0f32, 0.0, 1.0, 0.0, 1.0, 0.0];
-    let fm_a = Fm::new()
-        .factors(4)
-        .iterations(10)
-        .seed(42)
-        .fit(&view, &y)
-        .unwrap();
-    let fm_b = Fm::new()
-        .factors(4)
-        .iterations(10)
-        .seed(42)
-        .fit(&view, &y)
-        .unwrap();
+    let fm_a = Fm::new().factors(4).iterations(10).seed(42).fit(&view, &y).unwrap();
+    let fm_b = Fm::new().factors(4).iterations(10).seed(42).fit(&view, &y).unwrap();
     assert_eq!(fm_a.w, fm_b.w);
     assert_eq!(fm_a.v, fm_b.v);
 

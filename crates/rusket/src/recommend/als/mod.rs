@@ -192,9 +192,7 @@ impl Als {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !cfg.regularization.is_finite() || cfg.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
         if !cfg.alpha.is_finite() || cfg.alpha < 0.0 {
             return Err(Error::InvalidParameter("alpha must be finite and >= 0".into()));
@@ -469,8 +467,7 @@ fn update_biases(
             let i = indices[idx] as usize;
             let r = data[idx] as f64;
             let c = 1.0 + alpha_f64 * r;
-            let pred =
-                simd::dot(xu, &item_factors[i * k..(i + 1) * k]) as f64 + item_biases[i] as f64 + gb;
+            let pred = simd::dot(xu, &item_factors[i * k..(i + 1) * k]) as f64 + item_biases[i] as f64 + gb;
             num += c * (r - pred);
             den += c;
         }
@@ -492,9 +489,7 @@ fn update_biases(
             let u = indices_t[idx] as usize;
             let r = data_t[idx] as f64;
             let c = 1.0 + alpha_f64 * r;
-            let pred = simd::dot(&user_factors[u * k..(u + 1) * k], yi) as f64
-                + user_biases[u] as f64
-                + gb;
+            let pred = simd::dot(&user_factors[u * k..(u + 1) * k], yi) as f64 + user_biases[u] as f64 + gb;
             num += c * (r - pred);
             den += c;
         }

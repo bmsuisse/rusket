@@ -38,11 +38,8 @@ pub fn slice1<'py, T: numpy::Element>(
     arr: &'py numpy::PyReadonlyArray1<'py, T>,
     name: &str,
 ) -> pyo3::PyResult<&'py [T]> {
-    arr.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "array '{name}' must be contiguous (C-order) in memory"
-        ))
-    })
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("array '{name}' must be contiguous (C-order) in memory")))
 }
 
 /// Helper to borrow a contiguous slice from a `PyReadonlyArray2`, returning a clean `PyValueError`
@@ -51,9 +48,6 @@ pub fn slice2<'py, T: numpy::Element>(
     arr: &'py numpy::PyReadonlyArray2<'py, T>,
     name: &str,
 ) -> pyo3::PyResult<&'py [T]> {
-    arr.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "array '{name}' must be contiguous (C-order) in memory"
-        ))
-    })
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("array '{name}' must be contiguous (C-order) in memory")))
 }

@@ -291,6 +291,7 @@ def build_api_reference() -> str:
         ("mine_hupm", rusket.mine_hupm),
         ("mine_duckdb", rusket.mine_duckdb),
         ("mine_spark", rusket.mine_spark),
+        ("from_ratings", rusket.from_ratings),
         ("from_transactions", rusket.from_transactions),
         ("from_transactions_csr", rusket.from_transactions_csr),
         ("from_pandas", rusket.from_pandas),
@@ -298,11 +299,25 @@ def build_api_reference() -> str:
         ("from_spark", rusket.from_spark),
         ("from_arrow", rusket.from_arrow),
         ("evaluate", rusket.evaluate),
+        ("coverage_at_k", rusket.coverage_at_k),
+        ("novelty_at_k", rusket.novelty_at_k),
         ("train_test_split", rusket.train_test_split),
         ("leave_one_out_split", rusket.leave_one_out_split),
+        ("chronological_split", rusket.chronological_split),
+        ("user_stratified_split", rusket.user_stratified_split),
+        ("cross_validate", rusket.cross_validate),
+        ("optuna_optimize", rusket.optuna_optimize),
+        ("load_model", rusket.load_model),
         ("pca", rusket.pca),
         ("pca2", rusket.pca2),
         ("pca3", rusket.pca3),
+        ("pacmap", rusket.pacmap),
+        ("pacmap2", rusket.pacmap2),
+        ("pacmap3", rusket.pacmap3),
+        ("check_cuda_available", rusket.check_cuda_available),
+        ("enable_cuda", rusket.enable_cuda),
+        ("disable_cuda", rusket.disable_cuda),
+        ("is_cuda_enabled", rusket.is_cuda_enabled),
     ]
     for sym_name, obj in func_symbols:
         output_lines.append(_format_symbol(sym_name, obj, level=3))
@@ -322,12 +337,12 @@ def build_api_reference() -> str:
     oop_mining_symbols: list[tuple[str, Any]] = [
         ("FPGrowth", rusket.FPGrowth),
         ("Eclat", rusket.Eclat),
-
+        ("FIN", rusket.FIN),
+        ("NegFIN", rusket.NegFIN),
+        ("LCM", rusket.LCM),
         ("PrefixSpan", rusket.PrefixSpan),
         ("HUPM", rusket.HUPM),
         ("FPMiner", rusket.FPMiner),
-        ("FIN", rusket.FIN),
-        ("LCM", rusket.LCM),
     ]
     for sym_name, obj in oop_mining_symbols:
         output_lines.append(_format_symbol(sym_name, obj, level=3))
@@ -338,7 +353,7 @@ def build_api_reference() -> str:
     output_lines.append("## `RuleMinerMixin` — Shared Miner Interface")
     output_lines.append("")
     output_lines.append(
-        "`FPGrowth`, `Eclat`, `FIN`, `LCM`, and `HUPM` all inherit these methods from "
+        "`FPGrowth`, `Eclat`, `FIN`, `NegFIN`, `LCM`, and `HUPM` all inherit these methods from "
         "`RuleMinerMixin`.  You do not construct `RuleMinerMixin` directly."
     )
     output_lines.append("")
@@ -358,6 +373,7 @@ def build_api_reference() -> str:
     output_lines.append("")
 
     rec_symbols: list[tuple[str, Any]] = [
+        ("BaseModel", rusket.BaseModel),
         ("ALS", rusket.ALS),
         ("eALS", rusket.eALS),
         ("BPR", rusket.BPR),
@@ -365,14 +381,21 @@ def build_api_reference() -> str:
         ("Recommender", rusket.Recommender),
         ("NextBestAction", rusket.NextBestAction),
         ("EASE", rusket.EASE),
+        ("RP3Beta", rusket.RP3Beta),
+        ("ELSA", rusket.ELSA),
+        ("SANSA", rusket.SANSA),
+        ("GFCF", rusket.GFCF),
         ("ItemKNN", rusket.ItemKNN),
+        ("UserKNN", rusket.UserKNN),
         ("FPMC", rusket.FPMC),
         ("SVD", rusket.SVD),
         ("LightGCN", rusket.LightGCN),
         ("SASRec", rusket.SASRec),
+        ("BERT4Rec", rusket.BERT4Rec),
         ("PopularityRecommender", rusket.PopularityRecommender),
         ("ContentBased", rusket.ContentBased),
         ("HybridRecommender", rusket.HybridRecommender),
+        ("RuleBasedRecommender", rusket.RuleBasedRecommender),
         ("NMF", rusket.NMF),
     ]
     for sym_name, obj in rec_symbols:
@@ -385,12 +408,23 @@ def build_api_reference() -> str:
     output_lines.append("")
 
     util_symbols: list[tuple[str, Any]] = [
+        ("Table", rusket.Table),
         ("score_potential", rusket.score_potential),
         ("similar_items", rusket.similar_items),
         ("find_substitutes", rusket.find_substitutes),
         ("customer_saturation", rusket.customer_saturation),
         ("export_item_factors", rusket.export_item_factors),
+        ("export_user_factors", rusket.export_user_factors),
+        ("export_vectors", rusket.export_vectors),
+        ("export_multi_vectors", rusket.export_multi_vectors),
+        ("HybridEmbeddingIndex", rusket.HybridEmbeddingIndex),
+        ("fuse_embeddings", rusket.fuse_embeddings),
+        ("ApproximateNearestNeighbors", rusket.ApproximateNearestNeighbors),
+        ("FAISSIndex", rusket.FAISSIndex),
+        ("build_faiss_index", rusket.build_faiss_index),
         ("PCA", rusket.PCA),
+        ("IncrementalPCA", rusket.IncrementalPCA),
+        ("PaCMAP", rusket.PaCMAP),
         ("Pipeline", rusket.Pipeline),
     ]
     for sym_name, obj in util_symbols:
@@ -435,77 +469,11 @@ def build_api_reference() -> str:
     return "\n".join(output_lines) + "\n"
 
 
-def build_api_schema() -> str:
-    """Build a JSON schema of the public API."""
-    import inspect
-    import json
-    import rusket
-    import rusket.spark as spark_mod
-    import rusket.viz as viz_mod
-    
-    def _get_type_str(annotation: Any) -> str:
-        if annotation == inspect._empty:
-            return "Any"
-        return str(annotation).replace("typing.", "")
-    
-    def _serialize_func(obj: Any) -> dict[str, Any]:
-        try:
-            sig = inspect.signature(obj)
-            params = {
-                k: _get_type_str(v.annotation)
-                for k, v in sig.parameters.items() if k not in ("self", "cls")
-            }
-            ret = _get_type_str(sig.return_annotation)
-            doc = inspect.getdoc(obj) or ""
-            return {"parameters": params, "returns": ret, "doc": doc.split("\n")[0]}
-        except Exception:
-            return {}
-            
-    def _serialize_class(cls: type) -> dict[str, Any]:
-        methods = {}
-        for name, val in inspect.getmembers(cls, predicate=inspect.isroutine):
-            if name.startswith("_") and name != "__init__": continue
-            if name in cls.__dict__ or name == "__init__":
-                methods[name] = _serialize_func(val)
-        return {"methods": methods, "doc": (inspect.getdoc(cls) or "").split("\n")[0]}
-
-    schema = {"functions": {}, "classes": {}, "spark": {}}
-    
-    func_names = [
-        "mine", "fpgrowth", "eclat", "association_rules", "prefixspan", "hupm",
-        "sequences_from_event_log", "mine_hupm", "mine_duckdb", "mine_spark",
-        "from_transactions", "from_transactions_csr", "from_pandas", "from_polars", "from_spark",
-        "score_potential", "similar_items", "find_substitutes", "customer_saturation", "export_item_factors",
-        "from_arrow", "evaluate", "train_test_split", "leave_one_out_split", "pca", "pca2", "pca3"
-    ]
-    for fn in func_names:
-        schema["functions"][fn] = _serialize_func(getattr(rusket, fn))
-        
-    class_names = [
-        "FPGrowth", "Eclat", "FIN", "LCM", "PrefixSpan", "HUPM", "FPMiner",
-        "ALS", "BPR", "FM", "Recommender", "NextBestAction",
-        "FIN", "LCM", "EASE", "ItemKNN", "FPMC", "SVD", "LightGCN", "SASRec",
-        "PopularityRecommender", "ContentBased", "HybridRecommender", "NMF", "PCA", "Pipeline"
-    ]
-    for cn in class_names:
-        schema["classes"][cn] = _serialize_class(getattr(rusket, cn))
-        
-    spark_names = [
-        "mine_grouped", "rules_grouped", "prefixspan_grouped", "hupm_grouped", "recommend_batches", "to_spark"
-    ]
-    for sn in spark_names:
-        schema["spark"][sn] = _serialize_func(getattr(spark_mod, sn))
-        
-    return json.dumps(schema, indent=2)
-
-
 def main() -> None:
     target = ROOT / "docs" / "api-reference.md"
-    schema_target = ROOT / "docs" / "schema.json"
-    print("Generating API reference and JSON schema …")
+    print("Generating API reference …")
     try:
         content = build_api_reference()
-        schema_content = build_api_schema()
     except Exception as e:
         print(f"ERROR: Failed to generate docs: {e}", file=sys.stderr)
         import traceback
@@ -513,9 +481,7 @@ def main() -> None:
         traceback.print_exc()
         sys.exit(1)
     target.write_text(content, encoding="utf-8")
-    schema_target.write_text(schema_content, encoding="utf-8")
     print(f"✔ Wrote {target.relative_to(ROOT)}  ({len(content):,} chars)")
-    print(f"✔ Wrote {schema_target.relative_to(ROOT)}  ({len(schema_content):,} chars)")
 
 
 if __name__ == "__main__":

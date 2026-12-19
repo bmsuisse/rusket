@@ -95,14 +95,10 @@ impl Bpr {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
         if !self.neg_popularity_alpha.is_finite() || self.neg_popularity_alpha < 0.0 {
             return Err(Error::InvalidParameter(
@@ -337,11 +333,7 @@ impl BprModel {
     }
 
     /// Batch-recommend top-`n` items for all users.
-    pub fn recommend_all(
-        &self,
-        n: usize,
-        exclude: Option<&CsrView<'_>>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
+    pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
         let (exc_ip, exc_ix) = match exclude {
             Some(csr) => (Some(csr.indptr()), Some(csr.indices())),
             None => (None, None),

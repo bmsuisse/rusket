@@ -24,11 +24,7 @@ pub fn cmp_score_desc(a: &(i32, f32), b: &(i32, f32)) -> Ordering {
 /// Select the top `k` finite entries from `scores`, optionally masking sorted `exclude_ids`.
 ///
 /// Returns fewer than `k` entries when fewer eligible finite items remain.
-pub fn top_k_from_scores(
-    scores: &[f32],
-    k: usize,
-    exclude_ids: Option<&[i32]>,
-) -> (Vec<i32>, Vec<f32>) {
+pub fn top_k_from_scores(scores: &[f32], k: usize, exclude_ids: Option<&[i32]>) -> (Vec<i32>, Vec<f32>) {
     if k == 0 || scores.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -261,11 +257,9 @@ pub fn score_users_tiled(
     };
 
     #[cfg(feature = "parallel")]
-    let per_user: Vec<(i32, Vec<(i32, f32)>)> =
-        target_users.par_iter().map(|&u| compute_user(u)).collect();
+    let per_user: Vec<(i32, Vec<(i32, f32)>)> = target_users.par_iter().map(|&u| compute_user(u)).collect();
     #[cfg(not(feature = "parallel"))]
-    let per_user: Vec<(i32, Vec<(i32, f32)>)> =
-        target_users.iter().map(|&u| compute_user(u)).collect();
+    let per_user: Vec<(i32, Vec<(i32, f32)>)> = target_users.iter().map(|&u| compute_user(u)).collect();
 
     let total_out: usize = per_user.iter().map(|(_, v)| v.len()).sum();
     let mut out_users = Vec::with_capacity(total_out);
@@ -303,20 +297,7 @@ mod tests {
             user: Some(&[0.1, 0.2]),
             item: Some(&ib),
         };
-        let (u, i, s) = score_users_tiled(
-            &uf,
-            2,
-            &itf,
-            4,
-            2,
-            biases,
-            None,
-            None,
-            Some(&[0]),
-            2,
-            1024,
-        )
-        .unwrap();
+        let (u, i, s) = score_users_tiled(&uf, 2, &itf, 4, 2, biases, None, None, Some(&[0]), 2, 1024).unwrap();
         assert_eq!(u, vec![0, 0]);
         assert_eq!(i, vec![1, 0]);
         assert!((s[0] - 11.1).abs() < 1e-5);

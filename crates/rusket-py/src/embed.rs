@@ -4,8 +4,8 @@ use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, P
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::embed::{
-    AnnIndex as CoreAnnIndex, DistanceMetric, IncrementalPca as CoreIncrementalPca, PacmapConfig,
-    Pca, PcaSolver, nn_descent_build as core_nn_descent, pacmap_fit as core_pacmap_fit,
+    AnnIndex as CoreAnnIndex, DistanceMetric, IncrementalPca as CoreIncrementalPca, PacmapConfig, Pca, PcaSolver,
+    nn_descent_build as core_nn_descent, pacmap_fit as core_pacmap_fit,
 };
 
 use crate::errors::{IntoPyResult, slice2};
@@ -140,9 +140,7 @@ pub fn pacmap_fit<'py>(
         lr,
         seed,
     };
-    let out = py
-        .detach(|| core_pacmap_fit(s, n, d, &cfg, None))
-        .into_py_result()?;
+    let out = py.detach(|| core_pacmap_fit(s, n, d, &cfg, None)).into_py_result()?;
     let out_d = out.len() / n.max(1);
     mat2(py, out, n, out_d)
 }
@@ -171,9 +169,7 @@ impl AnnIndex {
             "cosine" => DistanceMetric::Cosine,
             "ip" | "inner_product" | "dot" => DistanceMetric::InnerProduct,
             other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown distance metric '{other}'"
-                )));
+                return Err(PyValueError::new_err(format!("unknown distance metric '{other}'")));
             }
         };
         let inner = py
@@ -264,10 +260,7 @@ impl RustIncrementalPCA {
 
     #[getter]
     pub fn explained_variance_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f32>> {
-        self.inner
-            .explained_variance_ratio()
-            .to_vec()
-            .into_pyarray(py)
+        self.inner.explained_variance_ratio().to_vec().into_pyarray(py)
     }
 
     #[getter]

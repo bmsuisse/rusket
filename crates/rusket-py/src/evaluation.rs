@@ -5,11 +5,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::data::CsrView;
 use rusket::evaluation::{
-    CvConfig, CvMetric, FittedFactors, MergeStrategy, RerankerFactors, RetrieverFactors,
-    build_cv_folds, cross_validate_with, hit_rate_at_k as core_hit_rate,
-    leave_one_out as core_loo, metrics_batch as core_metrics_batch, ndcg_at_k as core_ndcg,
-    pipeline_batch_recommend as core_pipeline_batch, precision_at_k as core_precision,
-    recall_at_k as core_recall, train_test_split as core_split,
+    CvConfig, CvMetric, FittedFactors, MergeStrategy, RerankerFactors, RetrieverFactors, build_cv_folds,
+    cross_validate_with, hit_rate_at_k as core_hit_rate, leave_one_out as core_loo,
+    metrics_batch as core_metrics_batch, ndcg_at_k as core_ndcg, pipeline_batch_recommend as core_pipeline_batch,
+    precision_at_k as core_precision, recall_at_k as core_recall, train_test_split as core_split,
 };
 use rusket::math::scoring::ScoreBiases;
 use rusket::recommend::{Als, AlsSolver, Bpr, Ease, FunkSvd, LightGcn, SvdPp};
@@ -171,9 +170,7 @@ pub fn pipeline_batch_recommend<'py>(
         2 => MergeStrategy::Mean,
         3 => MergeStrategy::Rrf { k: 60.0 },
         other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown merge_strategy code {other}"
-            )));
+            return Err(PyValueError::new_err(format!("unknown merge_strategy code {other}")));
         }
     };
     let mut retrievers = Vec::with_capacity(retriever_user_factors_list.len());
@@ -198,7 +195,11 @@ pub fn pipeline_batch_recommend<'py>(
         (Some(ruf), Some(rif)) => Some(RerankerFactors {
             user_factors: slice2(ruf, "reranker_user_factors")?,
             item_factors: slice2(rif, "reranker_item_factors")?,
-            n_items: if n_reranker_items > 0 { n_reranker_items } else { rif.shape()[0] },
+            n_items: if n_reranker_items > 0 {
+                n_reranker_items
+            } else {
+                rif.shape()[0]
+            },
             k_factors: if k_rerank > 0 { k_rerank } else { ruf.shape()[1] },
             biases: ScoreBiases::default(),
         }),
@@ -467,13 +468,7 @@ pub fn cross_validate_generic(
                         .next()
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(0);
-                    fit_cv_model(
-                        &kind,
-                        train,
-                        cfg,
-                        &extras[pos],
-                        cfg.seed.wrapping_add(fold_idx as u64),
-                    )
+                    fit_cv_model(&kind, train, cfg, &extras[pos], cfg.seed.wrapping_add(fold_idx as u64))
                 },
                 None,
                 None,

@@ -26,8 +26,7 @@ thread_local! {
 /// Returns [`Error::NumericalFailure`] if `A` is not positive definite.
 pub(crate) fn cholesky_solve_inplace(a: &mut [f64], b: &mut [f64], k: usize) -> Result<()> {
     let par = Par::Seq;
-    let req = cholesky_in_place_scratch::<f64>(k, par, Default::default())
-        .or(solve_in_place_scratch::<f64>(k, 1, par));
+    let req = cholesky_in_place_scratch::<f64>(k, par, Default::default()).or(solve_in_place_scratch::<f64>(k, 1, par));
 
     let ok = CHOL_MEM.with(|cell| {
         let mut mem = cell.borrow_mut();

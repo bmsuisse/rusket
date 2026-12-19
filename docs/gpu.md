@@ -42,20 +42,19 @@ knn  = rusket.ItemKNN(use_gpu=True)        # → GPU (explicit override)
 
 ## Supported Models
 
-All 12 recommender models respect the global GPU flag:
+All models accept the `use_cuda` / `use_gpu` flag (or inherit the global flag from `rusket.enable_gpu()` / `rusket.enable_cuda()`). Model **training** runs in compiled multi-threaded Rust; GPU acceleration is currently applied to **scoring/inference** on the models below:
 
 | Model | GPU-accelerated operations |
 |-------|--------------------------|
-| **ALS / eALS** | Gramian computation, Cholesky factor solve, batch recommendation scoring |
-| **BPR** | SGD factor updates, batch recommend |
-| **SVD** | Factor updates, batch scoring |
-| **EASE** | Gram matrix inversion (Cholesky) |
-| **ItemKNN / UserKNN** | Similarity computation and scoring |
-| **LightGCN** | Graph convolution layers, scoring |
-| **FM** | Prediction scores |
-| **FPMC** | Factor updates |
-| **SASRec / BERT4Rec** | Self-attention forward pass, scoring |
-| **NMF** | Multiplicative update rules |
+| **ALS / eALS** | User/item scoring & batch recommendation (`gpu_score_user`) |
+| **BPR** | User/item scoring (`gpu_score_user`) |
+| **SVD** | User/item scoring (`gpu_score_user`) |
+| **NMF** | User/item scoring (`gpu_score_user`) |
+| **LightGCN** | User/item scoring (`gpu_score_user`) |
+| **FPMC** | User/item scoring (`gpu_score_user`) |
+| **EASE** | Sparse-dense scoring matmul (`gpu_sparse_dense_matmul`) |
+| **ItemKNN** | Optional CUDA scoring path |
+| **UserKNN / FM / SASRec / BERT4Rec** | Flag accepted for API consistency; executes on Rust CPU backend |
 
 ## Checking Availability
 

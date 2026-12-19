@@ -21,14 +21,10 @@ impl IncrementalPca {
     /// Create a new [`IncrementalPca`] instance for `n_components` and `n_features`.
     pub fn new(n_components: usize, n_features: usize) -> Result<Self> {
         if n_components == 0 {
-            return Err(Error::InvalidParameter(
-                "n_components must be >= 1".into(),
-            ));
+            return Err(Error::InvalidParameter("n_components must be >= 1".into()));
         }
         if n_features == 0 {
-            return Err(Error::InvalidParameter(
-                "n_features must be >= 1".into(),
-            ));
+            return Err(Error::InvalidParameter("n_features must be >= 1".into()));
         }
         let k = n_components.min(n_features);
         Ok(Self {
@@ -158,11 +154,7 @@ impl IncrementalPca {
             1.0
         };
         let total_var: f64 = self.m2.iter().sum::<f64>() / dof;
-        let inv_total = if total_var > 0.0 {
-            1.0 / total_var
-        } else {
-            0.0
-        };
+        let inv_total = if total_var > 0.0 { 1.0 / total_var } else { 0.0 };
         for c in 0..self.n_components {
             let sv = self.singular_values[c] as f64;
             let ev = (sv * sv) / dof;

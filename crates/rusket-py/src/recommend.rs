@@ -1,26 +1,20 @@
 //! PyO3 bindings for `rusket::recommend`.
 
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::data::CsrView;
 use rusket::math::scoring::top_k_for_vector;
 use rusket::recommend::{
-    Als, AlsConfig, AlsModel, AlsSolver, Bpr, Ease, EaseModel, Fm, FmModel, FunkSvd, KnnMode,
-    KnnModel, LightGcn, Nmf, SvdModel, SvdPp, SvdPpModel, fused_gram_top_k, tfidf_cosine_dense,
+    Als, AlsConfig, AlsModel, AlsSolver, Bpr, Ease, EaseModel, Fm, FmModel, FunkSvd, KnnMode, KnnModel, LightGcn, Nmf,
+    SvdModel, SvdPp, SvdPpModel, fused_gram_top_k, tfidf_cosine_dense,
 };
 
 use crate::errors::{IntoPyResult, slice1, slice2};
 
-fn mat2<'py>(
-    py: Python<'py>,
-    data: Vec<f32>,
-    rows: usize,
-    cols: usize,
-) -> PyResult<Bound<'py, PyArray2<f32>>> {
+fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
     data.into_pyarray(py)
         .reshape([rows, cols])
         .map_err(|e| PyValueError::new_err(e.to_string()))
@@ -194,9 +188,7 @@ pub fn als_recommend_users<'py>(
     let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
     let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
     let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib);
-    let (ids, scores) = py
-        .detach(|| model.recommend_users(item_id, n))
-        .into_py_result()?;
+    let (ids, scores) = py.detach(|| model.recommend_users(item_id, n)).into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
 
@@ -241,9 +233,7 @@ pub fn als_recalculate_user<'py>(
         item_pop_weights: ipw,
         ..AlsConfig::default()
     };
-    let out = py
-        .detach(|| model.recalculate_user(ix, vals, &cfg))
-        .into_py_result()?;
+    let out = py.detach(|| model.recalculate_user(ix, vals, &cfg)).into_py_result()?;
     Ok(out.into_pyarray(py))
 }
 
@@ -270,8 +260,14 @@ pub fn als_recommend_all<'py>(
     let itf = slice2(&item_factors, "item_factors")?;
     let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
     let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    let excl_ip = exclude_indptr.as_ref().map(|a| slice1(a, "exclude_indptr")).transpose()?;
-    let excl_ix = exclude_indices.as_ref().map(|a| slice1(a, "exclude_indices")).transpose()?;
+    let excl_ip = exclude_indptr
+        .as_ref()
+        .map(|a| slice1(a, "exclude_indptr"))
+        .transpose()?;
+    let excl_ix = exclude_indices
+        .as_ref()
+        .map(|a| slice1(a, "exclude_indices"))
+        .transpose()?;
     let mut excl_ones = Vec::new();
     let excl_view = match (excl_ip, excl_ix) {
         (Some(ip), Some(ix)) => {
@@ -759,9 +755,7 @@ pub fn svd_recommend_users<'py>(
         n_items,
         factors: k,
     };
-    let (ids, scores) = py
-        .detach(|| model.recommend_users(item_id, n))
-        .into_py_result()?;
+    let (ids, scores) = py.detach(|| model.recommend_users(item_id, n)).into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
 
@@ -1093,9 +1087,7 @@ pub fn fm_predict<'py>(
         n_features,
         factors,
     };
-    let preds = py
-        .detach(|| model.predict_proba(&view))
-        .into_py_result()?;
+    let preds = py.detach(|| model.predict_proba(&view)).into_py_result()?;
     Ok(preds.into_pyarray(py))
 }
 

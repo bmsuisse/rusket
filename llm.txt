@@ -23,7 +23,7 @@ Mine frequent itemsets using the specified algorithm.
 This module-level function relies on the Object-Oriented APIs.
 
 ```python
-from rusket.mine import mine
+from rusket.miners.mine import mine
 
 mine(df: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, method: 'str' = 'fpgrowth', verbose: 'int' = 0, column_names: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
@@ -37,7 +37,7 @@ Find frequent itemsets using the optimal algorithm (Eclat or FP-growth).
 This module-level function relies on the Object-Oriented APIs.
 
 ```python
-from rusket.fpgrowth import fpgrowth
+from rusket.miners.fpgrowth import fpgrowth
 
 fpgrowth(df: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, method: 'str' = 'fpgrowth', verbose: 'int' = 0, column_names: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
@@ -51,7 +51,7 @@ Find frequent itemsets using the Eclat algorithm.
 This module-level function relies on the Object-Oriented APIs.
 
 ```python
-from rusket.eclat import eclat
+from rusket.miners.eclat import eclat
 
 eclat(df: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, column_names: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
@@ -61,7 +61,7 @@ eclat(df: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', min_support: 'float'
 ### `association_rules`
 
 ```python
-from rusket.association_rules import association_rules
+from rusket.miners.association_rules import association_rules
 
 association_rules(df: 'pd.DataFrame | Any', num_itemsets: 'int | None' = None, df_orig: 'pd.DataFrame | None' = None, null_values: 'bool' = False, metric: 'str' = 'confidence', min_threshold: 'float' = 0.8, support_only: 'bool' = False, return_metrics: 'list[str]' = ['antecedent support', 'consequent support', 'support', 'confidence', 'lift', 'representativity', 'leverage', 'conviction', 'zhangs_metric', 'jaccard', 'certainty', 'kulczynski']) -> 'pd.DataFrame'
 ```
@@ -77,7 +77,7 @@ Currently, this assumes sequences where each event consists of a single item
 (e.g., a sequence of page views or a sequence of individual products bought over time).
 
 ```python
-from rusket.prefixspan import prefixspan
+from rusket.miners.prefixspan import prefixspan
 
 prefixspan(sequences: 'list[list[int]]', min_support: 'int | float', max_len: 'int | None' = None) -> 'pd.DataFrame'
 ```
@@ -106,7 +106,7 @@ This function discovers combinations of items that generate a high total utility
 (e.g., profit) across all transactions, even if they aren't the most frequent.
 
 ```python
-from rusket.hupm import hupm
+from rusket.miners.hupm import hupm
 
 hupm(transactions: 'list[list[int]]', utilities: 'list[list[float]]', min_utility: 'float', max_len: 'int | None' = None) -> 'pd.DataFrame'
 ```
@@ -136,7 +136,7 @@ Accepts Pandas, Polars, or PySpark DataFrames. Data is grouped by `user_col`,
 ordered by `time_col`, and `item_col` values are collected into sequences.
 
 ```python
-from rusket.prefixspan import sequences_from_event_log
+from rusket.miners.prefixspan import sequences_from_event_log
 
 sequences_from_event_log(df: 'Any', user_col: 'str', time_col: 'str', item_col: 'str') -> 'tuple[list[list[int]], dict[int, Any]]'
 ```
@@ -166,7 +166,7 @@ Converts a Pandas or Polars DataFrame into the required list-of-lists format
 and runs the High-Utility Pattern Mining (HUPM) algorithm.
 
 ```python
-from rusket.hupm import mine_hupm
+from rusket.miners.hupm import mine_hupm
 
 mine_hupm(data: 'Any', transaction_col: 'str', item_col: 'str', utility_col: 'str', min_utility: 'float', max_len: 'int | None' = None) -> 'pd.DataFrame'
 ```
@@ -197,7 +197,7 @@ Stream directly from a DuckDB query via Arrow RecordBatches.
 This is extremely memory efficient, bypassing Pandas entirely.
 
 ```python
-from rusket.streaming import mine_duckdb
+from rusket.miners.streaming import mine_duckdb
 
 mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, chunk_size: 'int' = 1000000) -> 'pd.DataFrame'
 ```
@@ -208,13 +208,30 @@ mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 
 
 Stream natively from a PySpark DataFrame on Databricks via Arrow.
 
-Uses `toLocalIterator()` to fetch Arrow chunks incrementally directly
-to the driver node, avoiding massive memory spikes.
+Uses ``toArrow()`` when available and falls back to batched
+``toLocalIterator()`` chunks.
 
 ```python
-from rusket.streaming import mine_spark
+from rusket.miners.streaming import mine_spark
 
-mine_spark(spark_df: 'Any', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None) -> 'pd.DataFrame'
+mine_spark(spark_df: 'Any', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, batch_size: 'int' = 100000) -> 'pd.DataFrame'
+```
+
+---
+
+### `from_ratings`
+
+Convert long-format user/item/rating data to a matrix.
+
+When ``rating_col`` is ``None``, behaves like :func:`from_transactions`
+and returns a boolean one-hot matrix. When ``rating_col`` is specified,
+returns a float32 user-by-item matrix populated with the rating values
+(summing duplicate user-item entries).
+
+```python
+from rusket.miners.transactions import from_ratings
+
+from_ratings(data: 'DataFrame | Sequence[Sequence[str | int]] | Any', user_col: 'str | None' = None, item_col: 'str | None' = None, rating_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'Any'
 ```
 
 ---
@@ -231,7 +248,7 @@ The return type mirrors the input type:
 - ``list[list[...]]``      → **Pandas** ``DataFrame``
 
 ```python
-from rusket.transactions import from_transactions
+from rusket.miners.transactions import from_transactions
 
 from_transactions(data: 'DataFrame | Sequence[Sequence[str | int]] | Any', transaction_col: 'str | None' = None, item_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'Any'
 ```
@@ -278,7 +295,7 @@ For billion-row datasets, this processes data in chunks of ``chunk_size``
 rows, keeping peak memory to one chunk + the running CSR.
 
 ```python
-from rusket.transactions import from_transactions_csr
+from rusket.miners.transactions import from_transactions_csr
 
 from_transactions_csr(data: 'DataFrame | str | Any', transaction_col: 'str | None' = None, item_col: 'str | None' = None, chunk_size: 'int' = 10000000) -> 'tuple[Any, list[str]]'
 ```
@@ -314,7 +331,7 @@ from_transactions_csr(data: 'DataFrame | str | Any', transaction_col: 'str | Non
 Shorthand for ``from_transactions(df, transaction_col, item_col)``.
 
 ```python
-from rusket.transactions import from_pandas
+from rusket.miners.transactions import from_pandas
 
 from_pandas(df: 'pd.DataFrame', transaction_col: 'str | None' = None, item_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'pd.DataFrame'
 ```
@@ -326,7 +343,7 @@ from_pandas(df: 'pd.DataFrame', transaction_col: 'str | None' = None, item_col: 
 Shorthand for ``from_transactions(df, transaction_col, item_col)``.
 
 ```python
-from rusket.transactions import from_polars
+from rusket.miners.transactions import from_polars
 
 from_polars(df: 'pl.DataFrame', transaction_col: 'str | None' = None, item_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'pl.DataFrame'
 ```
@@ -338,7 +355,7 @@ from_polars(df: 'pl.DataFrame', transaction_col: 'str | None' = None, item_col: 
 Shorthand for ``from_transactions(df, transaction_col, item_col)``.
 
 ```python
-from rusket.transactions import from_spark
+from rusket.miners.transactions import from_spark
 
 from_spark(df: 'SparkDataFrame', transaction_col: 'str | None' = None, item_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'SparkDataFrame'
 ```
@@ -354,7 +371,7 @@ input table must have at least two columns: one for the transaction identifier a
 one for the item.  The returned table has boolean columns (one per unique item).
 
 ```python
-from rusket.transactions import from_arrow
+from rusket.miners.transactions import from_arrow
 
 from_arrow(table: 'pa.Table', transaction_col: 'str | None' = None, item_col: 'str | None' = None, min_item_count: 'int' = 1, verbose: 'int' = 0) -> 'pa.Table'
 ```
@@ -391,7 +408,7 @@ indices and the recommended item indices can be compared with the
 ground truth.
 
 ```python
-from rusket.evaluation import evaluate
+from rusket.evaluation.metrics import evaluate
 
 evaluate(model: 'Any', test_interactions: 'Any', k: 'int' = 10, metrics: 'list[MetricName] | None' = None) -> 'dict[str, float]'
 ```
@@ -413,14 +430,72 @@ evaluate(model: 'Any', test_interactions: 'Any', k: 'int' = 10, metrics: 'list[M
 
 ---
 
+### `coverage_at_k`
+
+Compute the catalog coverage at k.
+
+Coverage is the proportion of the total item catalog that is recommended
+to at least one user in the top-k list.
+
+```python
+from rusket.evaluation.metrics import coverage_at_k
+
+coverage_at_k(all_pred: 'list[list[int]]', n_unique_items: 'int') -> 'float'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| all_pred | list of list of int | The top-k recommended item indices for each user. |
+| n_unique_items | int | The total number of unique items in the catalog. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| float |  | The coverage at k (between 0.0 and 1.0). |
+
+---
+
+### `novelty_at_k`
+
+Compute the mean novelty at k.
+
+Novelty is calculated as the mean self-information of the recommended items.
+Items that are rarely interacted with in the training set have higher self-information
+(-log2(p)), indicating higher novelty.
+
+```python
+from rusket.evaluation.metrics import novelty_at_k
+
+novelty_at_k(all_pred: 'list[list[int]]', item_popularity: 'dict[int, int]', total_users: 'int') -> 'float'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| all_pred | list of list of int | The top-k recommended item indices for each user. |
+| item_popularity | dict[int, int] | A mapping from item index to its frequency in the training set. |
+| total_users | int | The total number of users in the training set (used to compute item probability p). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| float |  | The mean novelty of the recommendations. |
+
+---
+
 ### `train_test_split`
 
 Split interactions into random train and test sets.
 
 ```python
-from rusket.model_selection import train_test_split
+from rusket.evaluation.splitting import train_test_split
 
-train_test_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', test_size: 'float' = 0.2, random_state: 'int | None' = None) -> 'tuple[pd.DataFrame, pd.DataFrame]'
+train_test_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', test_size: 'float' = 0.2, seed: 'int' = 42, random_state: 'int | None' = None) -> 'tuple[pd.DataFrame, pd.DataFrame]'
 ```
 
 **Parameters**
@@ -430,8 +505,9 @@ train_test_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', test_size
 | df | pd.DataFrame | The interaction dataframe. |
 | user_col | str | Name of the user column. |
 | item_col | str | Name of the item column. |
-| test_size | float, default=0.2 | Percentage of data to put in the test set. |
-| random_state | int, optional | Set random seed (currently not used by Rust backend, but reserved for future). |
+| test_size | float, default=0.2 | Percentage of data to put in the test set (must satisfy ``0 < test_size < 1``). |
+| seed | int, default=42 | Random seed passed to the Rust backend. |
+| random_state | int, optional | Deprecated alias for ``seed``. If provided, overrides ``seed``. |
 
 **Returns**
 
@@ -449,9 +525,9 @@ If a timestamp column is provided, the latest interaction is left out.
 If no timestamp is provided, a random interaction is chosen.
 
 ```python
-from rusket.model_selection import leave_one_out_split
+from rusket.evaluation.splitting import leave_one_out_split
 
-leave_one_out_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', timestamp_col: 'str | None' = None) -> 'tuple[pd.DataFrame, pd.DataFrame]'
+leave_one_out_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', timestamp_col: 'str | None' = None, seed: 'int' = 42) -> 'tuple[pd.DataFrame, pd.DataFrame]'
 ```
 
 **Parameters**
@@ -462,6 +538,7 @@ leave_one_out_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', timest
 | user_col | str | Name of the user column (must be numeric encoded to i32 ideally, or pandas int). |
 | item_col | str | Name of the item column. |
 | timestamp_col | str, optional | Name of the timestamp or ordering column. |
+| seed | int, default=42 | Random seed passed to the Rust backend when ``timestamp_col`` is None. |
 
 **Returns**
 
@@ -471,12 +548,234 @@ leave_one_out_split(df: 'pd.DataFrame', user_col: 'str', item_col: 'str', timest
 
 ---
 
+### `chronological_split`
+
+Split interactions chronologically.
+
+Sorts the dataframe by timestamp and assigns the first ``1 - test_size``
+fraction to the training set and the remainder to the test set.
+
+```python
+from rusket.evaluation.splitting import chronological_split
+
+chronological_split(df: 'pd.DataFrame', timestamp_col: 'str', test_size: 'float' = 0.2) -> 'tuple[pd.DataFrame, pd.DataFrame]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| df | pd.DataFrame | The interaction dataframe. |
+| timestamp_col | str | Name of the timestamp column. |
+| test_size | float, default=0.2 | The proportion of the dataset to include in the test split. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[pd.DataFrame, pd.DataFrame] |  | train_df, test_df |
+
+---
+
+### `user_stratified_split`
+
+Split interactions stratifying by user.
+
+Assigns a fraction of each user's interactions to the test set, ensuring
+that at least ``min_train_items`` remain in the train set. Users with fewer
+than ``min_train_items`` interactions will have all their interactions
+in the training set.
+
+```python
+from rusket.evaluation.splitting import user_stratified_split
+
+user_stratified_split(df: 'pd.DataFrame', user_col: 'str', test_size: 'float' = 0.2, min_train_items: 'int' = 1, random_state: 'int | None' = None) -> 'tuple[pd.DataFrame, pd.DataFrame]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| df | pd.DataFrame | The interaction dataframe. |
+| user_col | str | Name of the user column. |
+| test_size | float, default=0.2 | The proportion of each user's interactions to include in the test split. |
+| min_train_items | int, default=1 | Minimum number of interactions a user must have in the training set. |
+| random_state | int or None, default=None | Controls the shuffling applied before the split. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[pd.DataFrame, pd.DataFrame] |  | train_df, test_df |
+
+---
+
+### `cross_validate`
+
+K-fold grid-search cross-validation for implicit recommenders.
+
+Searches over every combination in *param_grid*, evaluating each one
+with *n_folds*-fold cross-validation.  The configuration that
+maximises the *metric* (averaged over folds) is returned as the best.
+
+For **ALS** and **eALS** models the entire train→recommend→evaluate
+loop runs natively in Rust with rayon parallelism across parameter
+configurations — typically an order-of-magnitude faster than the
+Python path used for other model classes.
+
+```python
+from rusket.evaluation.model_selection import cross_validate
+
+cross_validate(model_class: 'type', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, param_grid: 'dict[str, list[Any]] | None' = None, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', metrics: 'list[str] | None' = None, callbacks: 'list[Any] | None' = None, refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42) -> 'CrossValidationResult'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| model_class | type | The recommender class (e.g. ``ALS``, ``eALS``, ``BPR``). |
+| df | pd.DataFrame | The full interaction dataframe. |
+| user_col | str | Name of the user column. |
+| item_col | str | Name of the item column. |
+| rating_col | str or None, default=None | Name of the rating/confidence column (pass ``None`` for binary). |
+| param_grid | dict[str, list[Any]] or None | Hyperparameter grid.  Keys are constructor kwargs, values are lists of values to try.  Example::  {"factors": [32, 64], "alpha": [10, 40], "regularization": [0.01, 0.1]}  If ``None`` or empty, a single run with the class defaults is performed (useful for getting baseline metrics). |
+| n_folds | int, default=3 | Number of cross-validation folds. |
+| k | int, default=10 | Cutoff for ranking metrics (precision@k, ndcg@k, …). |
+| metric | str, default="precision" | Primary metric to maximise.  One of ``"precision"``, ``"recall"``, ``"ndcg"``, ``"hr"``. |
+| metrics | list[str] or None | All metrics to compute per fold.  Defaults to ``["precision", "recall", "ndcg", "hr"]``. |
+| callbacks | list[PruningCallback] or None | List of callbacks to run during training. Useful for early stopping (e.g., pruning trials in Optuna). |
+| refit_best | bool, default=False | If ``True``, retrain the best configuration on the entire dataset and store it in :attr:`CrossValidationResult.best_model`. |
+| verbose | bool, default=True | Print progress to stdout. |
+| seed | int, default=42 | Random seed for shuffling the folds. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| CrossValidationResult |  | Object containing best params, best score, full per-config results, and optionally a refitted model. |
+
+**Examples**
+
+```python
+>>> import rusket
+>>> result = rusket.cross_validate(
+...     rusket.ALS,
+...     df,
+...     user_col="user_id",
+...     item_col="item_id",
+...     param_grid={"factors": [32, 64], "alpha": [10, 40]},
+...     n_folds=3,
+...     metric="precision",
+... )
+>>> print(result.best_params)
+>>> print(result.best_score)
+```
+
+---
+
+### `optuna_optimize`
+
+Bayesian hyperparameter optimisation using `Optuna <https://optuna.org>`_.
+
+Uses Optuna's TPE (Tree-structured Parzen Estimator) sampler to
+intelligently explore the hyperparameter space.  For **ALS** / **eALS**
+models, each trial runs the Rust-native cross-validation backend,
+making each evaluation extremely fast.
+
+```python
+from rusket.evaluation.optuna import optuna_optimize
+
+optuna_optimize(model_class: 'type', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, search_space: 'list[OptunaSearchSpace] | None' = None, n_trials: 'int' = 50, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42, study: 'Any' = None, mlflow_tracking: 'bool' = False, enable_pruning: 'bool' = False, callbacks: 'list[Any] | None' = None, **study_kwargs: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| model_class | type | The recommender class (e.g. ``ALS``, ``eALS``, ``BPR``). |
+| df | pd.DataFrame | The full interaction dataframe. |
+| user_col | str | Name of the user column. |
+| item_col | str | Name of the item column. |
+| rating_col | str or None, default=None | Name of the rating/confidence column (pass ``None`` for binary). |
+| search_space | list[OptunaSearchSpace] or None | The search space.  If ``None``, a sensible default for ALS is used::  [ OptunaSearchSpace.int("factors", 16, 256, log=True), OptunaSearchSpace.float("alpha", 1.0, 100.0, log=True), OptunaSearchSpace.float("regularization", 1e-4, 1.0, log=True), OptunaSearchSpace.int("iterations", 5, 50), OptunaSearchSpace.categorical("use_eals", [True, False]), OptunaSearchSpace.categorical("popularity_weighting", ["none", "sqrt", "log", "linear"]), OptunaSearchSpace.categorical("use_biases", [True, False]), OptunaSearchSpace.int("anderson_m", 0, 5), ] |
+| n_trials | int, default=50 | Number of Optuna trials. |
+| n_folds | int, default=3 | Number of cross-validation folds. |
+| k | int, default=10 | Cutoff for ranking metrics. |
+| metric | str, default="precision" | Primary metric to maximise. |
+| refit_best | bool, default=False | If ``True``, retrain the best configuration on the full dataset. |
+| verbose | bool, default=True | Print progress. |
+| seed | int, default=42 | Random seed. |
+| study | optuna.Study or None | An existing Optuna study to resume.  If ``None``, a new one is created. |
+| mlflow_tracking | bool, default=False | If ``True``, log every trial's parameters and metrics to MLflow using ``optuna_integration.MLflowCallback``.  Requires the ``mlflow`` and ``optuna-integration`` packages. |
+| enable_pruning | bool, default=False | If ``True``, raises `optuna.TrialPruned` if intermediate evaluation score is deemed unpromising, saving evaluation time. |
+| callbacks | list[Any] or None | Extra Optuna callbacks passed to ``study.optimize()``. |
+| **study_kwargs |  | Extra kwargs passed to ``optuna.create_study()`` (e.g. ``sampler``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| CrossValidationResult |  | Same result type as :func:`cross_validate`. |
+
+**Examples**
+
+```python
+>>> import rusket
+>>> result = rusket.optuna_optimize(
+...     rusket.ALS,
+...     df,
+...     user_col="user_id",
+...     item_col="item_id",
+...     n_trials=30,
+...     metric="ndcg",
+... )
+>>> print(result.best_params)
+>>> print(result.best_score)
+
+With MLflow tracking::
+
+    result = rusket.optuna_optimize(
+        rusket.ALS, df,
+        user_col="user_id", item_col="item_id",
+        n_trials=50, mlflow_tracking=True,
+    )
+```
+
+---
+
+### `load_model`
+
+Load a previously saved model from disk.
+
+Automatically determines the correct model class and instantiates it.
+Supports both portable ``.rusket`` directories and legacy pickle files.
+
+```python
+from rusket.model._persistence import load_model
+
+load_model(path: 'str | Path') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| path | str or Path | File or ``.rusket`` directory path to load from. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| BaseModel |  | The restored model. |
+
+---
+
 ### `pca`
 
 Project data into `n_components` dimensions using PCA.
 
 ```python
-from rusket.pca import pca
+from rusket.viz.pca import pca
 
 pca(x: 'npt.NDArray[Any]', n_components: 'int' = 2, svd_solver: 'str' = 'auto') -> 'ProjectedSpace'
 ```
@@ -496,7 +795,7 @@ pca(x: 'npt.NDArray[Any]', n_components: 'int' = 2, svd_solver: 'str' = 'auto') 
 Project data into exactly 2 dimensions using PCA.
 
 ```python
-from rusket.pca import pca2
+from rusket.viz.pca import pca2
 
 pca2(x: 'npt.NDArray[Any]', svd_solver: 'str' = 'auto') -> 'ProjectedSpace'
 ```
@@ -508,9 +807,108 @@ pca2(x: 'npt.NDArray[Any]', svd_solver: 'str' = 'auto') -> 'ProjectedSpace'
 Project data into exactly 3 dimensions using PCA.
 
 ```python
-from rusket.pca import pca3
+from rusket.viz.pca import pca3
 
 pca3(x: 'npt.NDArray[Any]', svd_solver: 'str' = 'auto') -> 'ProjectedSpace'
+```
+
+---
+
+### `pacmap`
+
+Project data using PaCMAP.
+
+```python
+from rusket.viz.pacmap import pacmap
+
+pacmap(x: 'npt.NDArray[Any]', n_components: 'int' = 2, **kwargs: 'Any') -> 'ProjectedSpace'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| x | array-like of shape (n_samples, n_features) |  |
+| n_components | int, default=2 |  |
+| **kwargs |  | Forwarded to ``PaCMAP()``. |
+
+---
+
+### `pacmap2`
+
+Project data into exactly 2 dimensions using PaCMAP.
+
+```python
+from rusket.viz.pacmap import pacmap2
+
+pacmap2(x: 'npt.NDArray[Any]', **kwargs: 'Any') -> 'ProjectedSpace'
+```
+
+---
+
+### `pacmap3`
+
+Project data into exactly 3 dimensions using PaCMAP.
+
+```python
+from rusket.viz.pacmap import pacmap3
+
+pacmap3(x: 'npt.NDArray[Any]', **kwargs: 'Any') -> 'ProjectedSpace'
+```
+
+---
+
+### `check_cuda_available`
+
+Check if a CUDA backend is available without raising.
+
+```python
+from rusket.integrations.cuda import check_cuda_available
+
+check_cuda_available() -> 'bool'
+```
+
+---
+
+### `enable_cuda`
+
+Enable CUDA acceleration globally for all rusket models.
+
+After calling this, every model created without an explicit ``use_cuda``
+argument will default to CUDA.  Individual models can still override
+with ``use_cuda=False``.
+
+```python
+from rusket._internal._config import enable_cuda
+
+enable_cuda() -> 'None'
+```
+
+---
+
+### `disable_cuda`
+
+Disable CUDA acceleration globally (the default).
+
+```python
+from rusket._internal._config import disable_cuda
+
+disable_cuda() -> 'None'
+```
+
+---
+
+### `is_cuda_enabled`
+
+Return ``True`` if CUDA acceleration is globally enabled.
+
+Resolves any still-pending autodetect probe first, so this reports the
+true current state rather than the state before autodetection ran.
+
+```python
+from rusket._internal._config import is_cuda_enabled
+
+is_cuda_enabled() -> 'bool'
 ```
 
 ---
@@ -526,7 +924,7 @@ FP-Growth frequent itemset miner.
 This class wraps the fast, core Rust FP-Growth implementation.
 
 ```python
-from rusket.fpgrowth import FPGrowth
+from rusket.miners.fpgrowth import FPGrowth
 
 FPGrowth(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
 ```
@@ -536,7 +934,7 @@ FPGrowth(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'li
 Execute the FP-growth algorithm on the stored data.
 
 ```python
-from rusket.fpgrowth import FPGrowth.mine
+from rusket.miners.fpgrowth import FPGrowth.mine
 
 FPGrowth.mine(**kwargs: 'Any') -> 'pd.DataFrame'
 ```
@@ -559,7 +957,7 @@ Eclat is typically faster than FP-growth on dense datasets due to
 efficient vertical bitset intersection logic.
 
 ```python
-from rusket.eclat import Eclat
+from rusket.miners.eclat import Eclat
 
 Eclat(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
 ```
@@ -569,9 +967,116 @@ Eclat(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[
 Execute the Eclat algorithm on the stored data.
 
 ```python
-from rusket.eclat import Eclat.mine
+from rusket.miners.eclat import Eclat.mine
 
 Eclat.mine(**kwargs: 'Any') -> 'pd.DataFrame'
+```
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pandas.DataFrame |  | DataFrame with two columns: - `support`: the support score. - `itemsets`: list of items (indices or column names). |
+
+---
+
+---
+
+### `FIN`
+
+FIN (Fast Itemset per Nodeset) frequent itemset miner.
+
+This class wraps the fast core Rust FIN implementation.
+
+```python
+from rusket.miners.fin import FIN
+
+FIN(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
+```
+
+#### `FIN.mine`
+
+Execute the FIN algorithm on the stored data.
+
+```python
+from rusket.miners.fin import FIN.mine
+
+FIN.mine(**kwargs: 'Any') -> 'pd.DataFrame'
+```
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pandas.DataFrame |  | DataFrame with two columns: - `support`: the support score. - `itemsets`: list of items (indices or column names). |
+
+---
+
+---
+
+### `NegFIN`
+
+NegFIN algorithm for frequent itemset mining.
+
+NegFIN is highly optimized for very dense datasets. It operates natively
+on bit-vectors (Bitsets) allowing for linear time exact intersection through
+hardware-native bitwise operations, and introduces Parent Equivalence Pruning (PEP)
+to mathematically prune redundant search spaces.
+
+```python
+from rusket.miners.negfin import NegFIN
+
+NegFIN(data: 'pd.DataFrame | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
+```
+
+#### `NegFIN.mine`
+
+Mine frequent itemsets using the NegFIN algorithm.
+
+```python
+from rusket.miners.negfin import NegFIN.mine
+
+NegFIN.mine(**kwargs: 'Any') -> 'pd.DataFrame'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| **kwargs | Any | min_support: The minimum support threshold (default: self.kwargs.get("min_support", 0.5)) use_colnames: Use item names instead of IDs in the output (default: self.kwargs.get("use_colnames", True)) max_len: The maximum length of the itemsets (default: self.kwargs.get("max_len", None)) |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pd.DataFrame |  | DataFrame with columns 'support' and 'itemsets'. |
+
+---
+
+---
+
+### `LCM`
+
+LCM (Linear Closed Itemset Miner) frequent itemset miner.
+
+This class wraps the fast core Rust LCM implementation using Prefix-Preserving Closure Extension.
+It produces only *closed* frequent itemsets, offering massive memory savings
+and faster execution out-of-the-box compared to classic algorithms on dense datasets.
+
+```python
+from rusket.miners.lcm import LCM
+
+LCM(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
+```
+
+#### `LCM.mine`
+
+Execute the LCM algorithm on the stored data to find closed itemsets.
+
+```python
+from rusket.miners.lcm import LCM.mine
+
+LCM.mine(**kwargs: 'Any') -> 'pd.DataFrame'
 ```
 
 **Returns**
@@ -591,7 +1096,7 @@ Sequential Pattern Mining (PrefixSpan) model.
 This class discovers frequent sequences of items across multiple users/sessions.
 
 ```python
-from rusket.prefixspan import PrefixSpan
+from rusket.miners.prefixspan import PrefixSpan
 
 PrefixSpan(data: 'list[list[int]]', min_support: 'int | float', max_len: 'int | None' = None, item_mapping: 'dict[int, Any] | None' = None)
 ```
@@ -601,7 +1106,7 @@ PrefixSpan(data: 'list[list[int]]', min_support: 'int | float', max_len: 'int | 
 Mine sequential patterns using PrefixSpan.
 
 ```python
-from rusket.prefixspan import PrefixSpan.mine
+from rusket.miners.prefixspan import PrefixSpan.mine
 
 PrefixSpan.mine(**kwargs: 'Any') -> 'pd.DataFrame'
 ```
@@ -624,7 +1129,7 @@ This class discovers combinations of items that generate a high total utility
 (e.g., profit) across all transactions, even if they aren't the most frequent.
 
 ```python
-from rusket.hupm import HUPM
+from rusket.miners.hupm import HUPM
 
 HUPM(transactions: 'list[list[int]]', utilities: 'list[list[float]]', min_utility: 'float', max_len: 'int | None' = None)
 ```
@@ -634,7 +1139,7 @@ HUPM(transactions: 'list[list[int]]', utilities: 'list[list[float]]', min_utilit
 Mine high-utility itemsets.
 
 ```python
-from rusket.hupm import HUPM.mine
+from rusket.miners.hupm import HUPM.mine
 
 HUPM.mine(**kwargs: 'Any') -> 'pd.DataFrame'
 ```
@@ -658,7 +1163,7 @@ time.  Rust accumulates per-transaction item lists in a
 ``HashMap<i64, Vec<i32>>``.  Peak **Python** memory = one chunk.
 
 ```python
-from rusket.streaming import FPMiner
+from rusket.miners.streaming import FPMiner
 
 FPMiner(n_items: 'int', max_ram_mb: 'int | None' = -1, hint_n_transactions: 'int | None' = None) -> 'None'
 ```
@@ -691,9 +1196,24 @@ Feed a PyArrow RecordBatch directly into the miner.
 Zero-copy extraction is used if types match (Int64/Int32).
 
 ```python
-from rusket.streaming import FPMiner.add_arrow_batch
+from rusket.miners.streaming import FPMiner.add_arrow_batch
 
 FPMiner.add_arrow_batch(batch: 'Any', txn_col: 'str', item_col: 'str') -> 'FPMiner'
+```
+
+---
+
+#### `FPMiner.add_arrow_stream`
+
+Feed an Arrow Table, RecordBatchReader, or PyCapsule stream directly into Rust.
+
+Handles null values cleanly in Rust by skipping rows where either
+``txn_col`` or ``item_col`` is null.
+
+```python
+from rusket.miners.streaming import FPMiner.add_arrow_stream
+
+FPMiner.add_arrow_stream(table_or_reader: 'Any', txn_col: 'str', item_col: 'str') -> 'FPMiner'
 ```
 
 ---
@@ -703,7 +1223,7 @@ FPMiner.add_arrow_batch(batch: 'Any', txn_col: 'str', item_col: 'str') -> 'FPMin
 Feed a chunk of (transaction_id, item_id) pairs.
 
 ```python
-from rusket.streaming import FPMiner.add_chunk
+from rusket.miners.streaming import FPMiner.add_chunk
 
 FPMiner.add_chunk(txn_ids: 'np.ndarray', item_ids: 'np.ndarray') -> 'FPMiner'
 ```
@@ -728,7 +1248,7 @@ FPMiner.add_chunk(txn_ids: 'np.ndarray', item_ids: 'np.ndarray') -> 'FPMiner'
 Sklearn-compatible alias for ``mine()``. Runs the mining algorithm.
 
 ```python
-from rusket.streaming import FPMiner.fit
+from rusket.miners.streaming import FPMiner.fit
 
 FPMiner.fit(**kwargs: 'Any') -> 'FPMiner'
 ```
@@ -746,9 +1266,9 @@ FPMiner.fit(**kwargs: 'Any') -> 'FPMiner'
 Mine frequent itemsets from all accumulated transactions.
 
 ```python
-from rusket.streaming import FPMiner.mine
+from rusket.miners.streaming import FPMiner.mine
 
-FPMiner.mine(min_support: 'float' = 0.5, max_len: 'int | None' = None, use_colnames: 'bool' = True, column_names: 'list[str] | None' = None, method: "typing.Literal['fpgrowth', 'eclat']" = 'fpgrowth', verbose: 'int' = 0) -> 'pd.DataFrame'
+FPMiner.mine(min_support: 'float' = 0.5, max_len: 'int | None' = None, use_colnames: 'bool' = True, column_names: 'list[str] | None' = None, method: "typing.Literal['fpgrowth', 'eclat', 'fin', 'negfin', 'lcm']" = 'fpgrowth', verbose: 'int' = 0) -> 'pd.DataFrame'
 ```
 
 **Parameters**
@@ -759,7 +1279,7 @@ FPMiner.mine(min_support: 'float' = 0.5, max_len: 'int | None' = None, use_colna
 | max_len | int \| None | Maximum itemset length. |
 | use_colnames | bool | If ``True``, itemsets contain column names instead of indices. |
 | column_names | list[str] \| None | Column names to use when ``use_colnames=True``. |
-| method | "fpgrowth" \| "eclat" | Mining algorithm to use. |
+| method | "fpgrowth" \| "eclat" \| "fin" \| "negfin" \| "lcm" | Mining algorithm to use. |
 | verbose | int | Level of verbosity: >0 prints progress logs and times. |
 
 **Returns**
@@ -775,7 +1295,7 @@ FPMiner.mine(min_support: 'float' = 0.5, max_len: 'int | None' = None, use_colna
 Return the last mined result, or run ``fit()`` first.
 
 ```python
-from rusket.streaming import FPMiner.predict
+from rusket.miners.streaming import FPMiner.predict
 
 FPMiner.predict(**kwargs: 'Any') -> 'pd.DataFrame'
 ```
@@ -793,7 +1313,7 @@ FPMiner.predict(**kwargs: 'Any') -> 'pd.DataFrame'
 Free all accumulated data.
 
 ```python
-from rusket.streaming import FPMiner.reset
+from rusket.miners.streaming import FPMiner.reset
 
 FPMiner.reset() -> 'None'
 ```
@@ -802,82 +1322,16 @@ FPMiner.reset() -> 'None'
 
 ---
 
-### `FIN`
-
-FIN (Fast Itemset per Nodeset) frequent itemset miner.
-
-This class wraps the fast core Rust FIN implementation.
-
-```python
-from rusket.fin import FIN
-
-FIN(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
-```
-
-#### `FIN.mine`
-
-Execute the FIN algorithm on the stored data.
-
-```python
-from rusket.fin import FIN.mine
-
-FIN.mine(**kwargs: 'Any') -> 'pd.DataFrame'
-```
-
-**Returns**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| pandas.DataFrame |  | DataFrame with two columns: - `support`: the support score. - `itemsets`: list of items (indices or column names). |
-
----
-
----
-
-### `LCM`
-
-LCM (Linear Closed Itemset Miner) frequent itemset miner.
-
-This class wraps the fast core Rust LCM implementation using Prefix-Preserving Closure Extension.
-It produces only *closed* frequent itemsets, offering massive memory savings
-and faster execution out-of-the-box compared to classic algorithms on dense datasets.
-
-```python
-from rusket.lcm import LCM
-
-LCM(data: 'pd.DataFrame | pl.DataFrame | np.ndarray | Any', item_names: 'list[str] | None' = None, min_support: 'float' = 0.5, null_values: 'bool' = False, use_colnames: 'bool' = True, max_len: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any')
-```
-
-#### `LCM.mine`
-
-Execute the LCM algorithm on the stored data to find closed itemsets.
-
-```python
-from rusket.lcm import LCM.mine
-
-LCM.mine(**kwargs: 'Any') -> 'pd.DataFrame'
-```
-
-**Returns**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| pandas.DataFrame |  | DataFrame with two columns: - `support`: the support score. - `itemsets`: list of items (indices or column names). |
-
----
-
----
-
 ## `RuleMinerMixin` — Shared Miner Interface
 
-`FPGrowth`, `Eclat`, `FIN`, `LCM`, and `HUPM` all inherit these methods from `RuleMinerMixin`.  You do not construct `RuleMinerMixin` directly.
+`FPGrowth`, `Eclat`, `FIN`, `NegFIN`, `LCM`, and `HUPM` all inherit these methods from `RuleMinerMixin`.  You do not construct `RuleMinerMixin` directly.
 
 ### `RuleMinerMixin.association_rules`
 
 Generate association rules from the mined frequent itemsets.
 
 ```python
-from rusket.model import RuleMinerMixin.association_rules
+from rusket.model._mixins import RuleMinerMixin.association_rules
 
 RuleMinerMixin.association_rules(metric: 'str' = 'confidence', min_threshold: 'float' = 0.8, return_metrics: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
@@ -903,7 +1357,7 @@ RuleMinerMixin.association_rules(metric: 'str' = 'confidence', min_threshold: 'f
 Deprecated: use :meth:`recommend_for_cart` instead.
 
 ```python
-from rusket.model import RuleMinerMixin.recommend_items
+from rusket.model._mixins import RuleMinerMixin.recommend_items
 
 RuleMinerMixin.recommend_items(items: 'list[Any]', n: 'int' = 5) -> 'list[Any]'
 ```
@@ -915,7 +1369,7 @@ RuleMinerMixin.recommend_items(items: 'list[Any]', n: 'int' = 5) -> 'list[Any]'
 Clear the cached association rules (call after re-mining).
 
 ```python
-from rusket.model import RuleMinerMixin._invalidate_rules_cache
+from rusket.model._mixins import RuleMinerMixin._invalidate_rules_cache
 
 RuleMinerMixin._invalidate_rules_cache() -> 'None'
 ```
@@ -924,12 +1378,28 @@ RuleMinerMixin._invalidate_rules_cache() -> 'None'
 
 ## Recommenders
 
+### `BaseModel`
+
+Abstract base class for all rusket algorithms.
+
+Provides unified data ingestion methods (from_transactions, from_pandas, etc.)
+for any downstream Miner or Recommender, plus persistence
+(``save``/``load``, mixed in from :class:`PersistenceMixin`).
+
+```python
+from rusket.model._base import BaseModel
+
+BaseModel(*args, **kwargs)
+```
+
+---
+
 ### `ALS`
 
 Implicit ALS collaborative filtering model.
 
 ```python
-from rusket.als import ALS
+from rusket.recommenders.als import ALS
 
 ALS(factors: 'int' = 64, regularization: 'float' = 0.01, alpha: 'float' = 40.0, iterations: 'int' = 15, seed: 'int' = 42, verbose: 'int' = 0, cg_iters: 'int | None' = None, use_cholesky: 'bool' = False, use_eals: 'bool' = False, eals_iters: 'int' = 1, anderson_m: 'int' = 0, popularity_weighting: 'str' = 'none', use_biases: 'bool' = False, alpha_view: 'float' = 10.0, view_target: 'float' = 0.5, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
@@ -943,12 +1413,12 @@ ALS(factors: 'int' = 64, regularization: 'float' = 0.01, alpha: 'float' = 40.0, 
 | alpha | float | Confidence scaling: ``confidence = 1 + alpha * r``. |
 | iterations | int | Number of ALS outer iterations. |
 | seed | int | Random seed. |
-| cg_iters | int, optional | Conjugate Gradient iterations per user/item solve (ignored when ``use_cholesky=True``). Defaults to **5**. Each outer iteration warm-starts CG from the previous iteration's factors, so only a few inner steps are needed to track the moving solution. Measured on 3.8M real interactions (38k users x 47k items, factors=256, 15 outer iterations), NDCG@10 by `cg_iters`: 3 → .0696, 5 → .0721, 8 → .0717, 15 → .0716 — i.e. converged by 5 and flat after it; the same holds at factors 32/64/128. Raising it only costs time. |
+| cg_iters | int, optional | Conjugate Gradient iterations per user/item solve (ignored when ``use_cholesky=True``). Defaults to ``5``.  Each outer iteration warm-starts CG from the previous iteration's factors, so only a few inner steps are needed to track the moving solution. Measured on 3.8M real interactions (38k users x 47k items, factors=256, 15 outer iterations), NDCG@10 by ``cg_iters``: 3 -> .0696, 5 -> .0721, 8 -> .0717, 15 -> .0716, i.e. converged by 5 and flat after it; the same holds at factors 32/64/128. Raising it only costs time. |
 | use_cholesky | bool | Use a direct Cholesky solve instead of iterative CG. Exact solution; faster when users have many interactions relative to ``factors``. |
 | use_eals | bool | Use element-wise ALS (eALS). Usually faster than Cholesky/CG and less memory intensive. |
 | eals_iters | int | Number of inner iterations for eALS (default 1). |
 | anderson_m | int | History window for **Anderson Acceleration** of the outer ALS loop (default 0 = disabled).  Recommended value: **5**.  ALS is a fixed-point iteration ``(U,V) → F(U,V)``.  Anderson mixing extrapolates over the last ``m`` residuals to reach the fixed point faster, typically reducing the number of outer iterations by 30–50 % at identical recommendation quality::  # Baseline: 15 iterations model = ALS(iterations=15, cg_iters=3)  # Anderson-accelerated: 10 iterations, ~2.5× faster, same quality model = ALS(iterations=10, cg_iters=3, anderson_m=5)  Memory overhead: ``m`` copies of the full ``(U ∥ V)`` matrix (~57 MB per copy at 25M ratings, k=64). |
-| popularity_weighting | str | Weighting scheme for missing data in **eALS**. Options: ``"none"`` (uniform, default), ``"sqrt"``, ``"log"``, ``"linear"``. Only used when ``use_eals=True``. |
+| popularity_weighting | str | Weighting scheme for missing data in **eALS**. Items that are frequently interacted-with provide stronger negative signals when *not* chosen. Options: ``"none"`` (uniform, default), ``"sqrt"``, ``"log"``, ``"linear"``. Only used when ``use_eals=True``. |
 | use_biases | bool | If True, learn global bias (μ), user biases (b_u), and item biases (b_i) so that prediction becomes ``μ + b_u + b_i + w_u · h_i``. |
 | alpha_view | float | Confidence scaling for **view** interactions in VALS mode. Pass ``view_matrix`` to ``fit()`` to enable. Default 10.0. |
 | view_target | float | Target value for view interactions (between 0.0 and 1.0). Purchases always target 1.0. Default 0.5. |
@@ -969,56 +1439,14 @@ Fold in a new user without retraining the entire model matrix:
 >>> # `latent_factors` is a 1D array of length `factors=8`
 ```
 
-#### `ALS.from_factors`
-
-Build a scoring-only ALS from factor matrices computed elsewhere.
-
-Training and scoring are often separate jobs: one fits the model and persists the
-factors (a Delta table, a feature store, a parquet file), another loads them later
-to score. Without this, that second job has no way to reach `batch_recommend` and
-ends up re-implementing the blocked top-N in Python.
-
-The returned model supports scoring (`batch_recommend`, `recommend_items`,
-`similar_items`) but not `fit` — there is no interaction matrix behind it, so pass
-`exclude=` to `batch_recommend` if items need suppressing.
-
-```python
-from rusket.als import ALS
-
-ALS.from_factors(user_factors: 'Any', item_factors: 'Any', *, user_labels: 'Any' = None, item_labels: 'Any' = None, global_bias: 'float' = 0.0, user_biases: 'Any' = None, item_biases: 'Any' = None) -> 'ALS'
-```
-
-**Parameters**
-
-| Parameter | Type | Description |
-| --- | --- | --- |
-| user_factors, item_factors | array-like | `(n_users, factors)` and `(n_items, factors)`, row-major. |
-| user_labels, item_labels | array-like, optional | External ids, so results come back in the caller's id space instead of internal indices. |
-| global_bias, user_biases, item_biases | optional | Bias terms, if the original model was fitted with them. |
-
-**Examples**
-
-```python
->>> import numpy as np
->>> from rusket import ALS
->>> user_factors = np.random.rand(3, 8).astype("float32")
->>> item_factors = np.random.rand(5, 8).astype("float32")
->>> customer_sks = ["c1", "c2", "c3"]
->>> article_sks = ["a1", "a2", "a3", "a4", "a5"]
->>> model = ALS.from_factors(user_factors, item_factors, user_labels=customer_sks, item_labels=article_sks)
->>> recs = model.batch_recommend(n=2, format="pandas")
-```
-
----
-
 #### `ALS.batch_recommend`
 
 Top-N items for all users efficiently computed in parallel.
 
 ```python
-from rusket.als import ALS
+from rusket.recommenders.als import ALS.batch_recommend
 
-ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 'polars', exclude: 'Any' = None) -> 'Any'
+ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: "Literal['pandas', 'polars', 'spark']" = 'polars', exclude: 'Any' = None) -> 'Any'
 ```
 
 **Parameters**
@@ -1028,7 +1456,7 @@ ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 
 | n | int, default=10 | The number of items to recommend per user. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with during training. |
 | format | str, default="polars" | The DataFrame format to return. One of "pandas", "polars", or "spark". |
-| exclude | sparse matrix, optional | Explicit `(n_users, n_items)` mask of items to exclude per user, in internal index space. Use this when the set to suppress is not the training matrix — e.g. scoring cross-sell potential against "everything this customer has ever bought or been quoted", which is a wider set than what the model was fitted on. Takes precedence over `exclude_seen`. |
+| exclude | sparse matrix, optional | Explicit ``(n_users, n_items)`` mask of items to exclude per user, in internal index space. Use this when the set to suppress is not the training matrix -- e.g. scoring cross-sell potential against "everything this customer has ever bought or been quoted", which is a wider set than what the model was fitted on. Takes precedence over ``exclude_seen``. |
 
 **Returns**
 
@@ -1036,13 +1464,31 @@ ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 
 | --- | --- | --- |
 | DataFrame |  | A DataFrame with columns `user_id`, `item_id`, and `score`. |
 
-**Examples**
+---
+
+#### `ALS.build_ann_index`
+
+Build an Approximate Nearest Neighbor index from item factors.
 
 ```python
->>> # Suppress every item a customer has ever bought OR been quoted, not just
->>> # what the model saw during training:
->>> recs = als.batch_recommend(n=20, exclude=already_bought_or_quoted, format="pandas")
+from rusket.recommenders.als import ALS.build_ann_index
+
+ALS.build_ann_index(backend: 'str' = 'native', index_type: 'str' = 'hnsw', **kwargs: 'Any') -> 'Any'
 ```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| backend | str | ``"native"`` uses the built-in Rust random-projection forest (:class:`~rusket.ApproximateNearestNeighbors`). ``"faiss"`` uses FAISS (requires ``pip install faiss-cpu``). |
+| index_type | str | For ``"faiss"`` backend: ``"flat"``, ``"hnsw"``, ``"ivfflat"``, ``"ivfpq"``. Ignored for ``"native"`` backend. |
+| **kwargs |  | Additional arguments passed to the index builder. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| index |  | A fitted ANN index with a ``query()`` / ``kneighbors()`` method. |
 
 ---
 
@@ -1051,9 +1497,9 @@ ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 
 Fit the model to the user-item interaction matrix.
 
 ```python
-from rusket.als import ALS.fit
+from rusket.recommenders.als import ALS.fit
 
-ALS.fit(interactions: 'Any' = None) -> 'ALS'
+ALS.fit(interactions: 'Any' = None, *, view_matrix: 'Any' = None) -> 'ALS'
 ```
 
 **Parameters**
@@ -1061,6 +1507,7 @@ ALS.fit(interactions: 'Any' = None) -> 'ALS'
 | Parameter | Type | Description |
 | --- | --- | --- |
 | interactions | sparse matrix or numpy array, optional | If None, uses the matrix prepared by ``from_transactions()``. |
+| view_matrix | sparse matrix or numpy array, optional | Optional view/browse interaction matrix (same shape as ``interactions``). When provided, enables **VALS** mode: views are treated as weaker positive signals with confidence ``alpha_view`` targeting ``view_target``. |
 
 **Raises**
 
@@ -1076,7 +1523,7 @@ ALS.fit(interactions: 'Any' = None) -> 'ALS'
 Calculate the latent factors for a new or existing user given their interacted items.
 
 ```python
-from rusket.als import ALS.recalculate_user
+from rusket.recommenders.als import ALS.recalculate_user
 
 ALS.recalculate_user(user_items: 'Any') -> 'np.ndarray'
 ```
@@ -1107,7 +1554,7 @@ ALS.recalculate_user(user_items: 'Any') -> 'np.ndarray'
 Top-N items for a user. Set exclude_seen=False to include already-seen items.
 
 ```python
-from rusket.als import ALS.recommend_items
+from rusket.recommenders.als import ALS.recommend_items
 
 ALS.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
@@ -1119,7 +1566,7 @@ ALS.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) 
 Top-N users for an item.
 
 ```python
-from rusket.als import ALS.recommend_users
+from rusket.recommenders.als import ALS.recommend_users
 
 ALS.recommend_users(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 ```
@@ -1138,7 +1585,7 @@ is often faster and less memory-intensive for implicit datasets while yielding
 comparable or better recommendation quality.
 
 ```python
-from rusket.als import eALS
+from rusket.recommenders.als import eALS
 
 eALS(*args: 'Any', use_eals: 'bool' = True, **kwargs: 'Any') -> 'None'
 ```
@@ -1166,9 +1613,9 @@ It works by drawing positive items the user interacted with, and negative items
 they haven't, and adjusting latent factors to ensure the positive item scores higher.
 
 ```python
-from rusket.bpr import BPR
+from rusket.recommenders.bpr import BPR
 
-BPR(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 150, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+BPR(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 150, seed: 'int' = 42, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1180,13 +1627,14 @@ BPR(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float' 
 | regularization | float | L2 regularization weight (default: 0.01). |
 | iterations | int | Number of passes over the entire interaction dataset (default: 150). |
 | seed | int | Random seed for Hogwild! SGD sampling (default: 42). |
+| use_cuda | bool | If True, use CUDA acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no CUDA backend found. Default False. |
 
 #### `BPR.fit`
 
 Fit the BPR model to the user-item interaction matrix.
 
 ```python
-from rusket.bpr import BPR.fit
+from rusket.recommenders.bpr import BPR.fit
 
 BPR.fit(interactions: 'Any' = None) -> 'BPR'
 ```
@@ -1211,7 +1659,7 @@ BPR.fit(interactions: 'Any' = None) -> 'BPR'
 Top-N items for a user.
 
 ```python
-from rusket.bpr import BPR.recommend_items
+from rusket.recommenders.bpr import BPR.recommend_items
 
 BPR.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
@@ -1229,9 +1677,9 @@ Inputs should be formatted as a scipy sparse CSR matrix where features are binar
 Each row is a sample consisting of User, Item, and Context features.
 
 ```python
-from rusket.fm import FM
+from rusket.recommenders.fm import FM
 
-FM(factors: 'int' = 8, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 100, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+FM(factors: 'int' = 8, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 100, seed: 'int' = 42, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1244,13 +1692,14 @@ FM(factors: 'int' = 8, learning_rate: 'float' = 0.05, regularization: 'float' = 
 | iterations | int | Number of training epochs (default: 100). |
 | seed | int | Random seed for SGD sampling (default: 42). |
 | verbose | bool | Whether to print training progress (default: False). |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `FM.fit`
 
 Fit the FM model to Context-aware Data.
 
 ```python
-from rusket.fm import FM.fit
+from rusket.recommenders.fm import FM.fit
 
 FM.fit(X: 'Any', y: 'Any') -> 'FM'
 ```
@@ -1269,7 +1718,7 @@ FM.fit(X: 'Any', y: 'Any') -> 'FM'
 Alias for :meth:`predict_proba`.
 
 ```python
-from rusket.fm import FM.predict
+from rusket.recommenders.fm import FM.predict
 
 FM.predict(X: 'Any') -> 'Any'
 ```
@@ -1281,7 +1730,7 @@ FM.predict(X: 'Any') -> 'Any'
 Predict the probability (CTR) of interactions.
 
 ```python
-from rusket.fm import FM.predict_proba
+from rusket.recommenders.fm import FM.predict_proba
 
 FM.predict_proba(X: 'Any') -> 'Any'
 ```
@@ -1307,7 +1756,7 @@ FM.predict_proba(X: 'Any') -> 'Any'
 Hybrid recommender combining ALS collaborative filtering, semantic similarities, and association rules.
 
 ```python
-from rusket.recommend import Recommender
+from rusket.recommenders.recommend import Recommender
 
 Recommender(model: 'Any | None' = None, rules_df: 'pd.DataFrame | None' = None, item_embeddings: 'np.ndarray | None' = None)
 ```
@@ -1317,7 +1766,7 @@ Recommender(model: 'Any | None' = None, rules_df: 'pd.DataFrame | None' = None, 
 Batch-rank the next best products for every user in *user_history_df*.
 
 ```python
-from rusket.recommend import Recommender.predict_next_chunk
+from rusket.recommenders.recommend import Recommender.predict_next_chunk
 
 Recommender.predict_next_chunk(user_history_df: 'pd.DataFrame', user_col: 'str' = 'user_id', k: 'int' = 5) -> 'pd.DataFrame'
 ```
@@ -1329,7 +1778,7 @@ Recommender.predict_next_chunk(user_history_df: 'pd.DataFrame', user_col: 'str' 
 Suggest items to add to an active cart using association rules.
 
 ```python
-from rusket.recommend import Recommender.recommend_for_cart
+from rusket.recommenders.recommend import Recommender.recommend_for_cart
 
 Recommender.recommend_for_cart(cart_items: 'list[int]', n: 'int' = 5) -> 'list[int]'
 ```
@@ -1341,7 +1790,7 @@ Recommender.recommend_for_cart(cart_items: 'list[int]', n: 'int' = 5) -> 'list[i
 Top-N recommendations for a user via Hybrid ALS + Semantic.
 
 ```python
-from rusket.recommend import Recommender.recommend_for_user
+from rusket.recommenders.recommend import Recommender.recommend_for_user
 
 Recommender.recommend_for_user(user_id: 'int', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -1364,7 +1813,7 @@ Recommender.recommend_for_user(user_id: 'int', n: 'int' = 5, alpha: 'float' = 0.
 Hybrid recommender combining ALS collaborative filtering, semantic similarities, and association rules.
 
 ```python
-from rusket.recommend import NextBestAction
+from rusket.recommenders.recommend import NextBestAction
 
 NextBestAction(model: 'Any | None' = None, rules_df: 'pd.DataFrame | None' = None, item_embeddings: 'np.ndarray | None' = None)
 ```
@@ -1374,7 +1823,7 @@ NextBestAction(model: 'Any | None' = None, rules_df: 'pd.DataFrame | None' = Non
 Batch-rank the next best products for every user in *user_history_df*.
 
 ```python
-from rusket.recommend import NextBestAction.predict_next_chunk
+from rusket.recommenders.recommend import NextBestAction.predict_next_chunk
 
 NextBestAction.predict_next_chunk(user_history_df: 'pd.DataFrame', user_col: 'str' = 'user_id', k: 'int' = 5) -> 'pd.DataFrame'
 ```
@@ -1386,7 +1835,7 @@ NextBestAction.predict_next_chunk(user_history_df: 'pd.DataFrame', user_col: 'st
 Suggest items to add to an active cart using association rules.
 
 ```python
-from rusket.recommend import NextBestAction.recommend_for_cart
+from rusket.recommenders.recommend import NextBestAction.recommend_for_cart
 
 NextBestAction.recommend_for_cart(cart_items: 'list[int]', n: 'int' = 5) -> 'list[int]'
 ```
@@ -1398,7 +1847,7 @@ NextBestAction.recommend_for_cart(cart_items: 'list[int]', n: 'int' = 5) -> 'lis
 Top-N recommendations for a user via Hybrid ALS + Semantic.
 
 ```python
-from rusket.recommend import NextBestAction.recommend_for_user
+from rusket.recommenders.recommend import NextBestAction.recommend_for_user
 
 NextBestAction.recommend_for_user(user_id: 'int', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -1426,9 +1875,9 @@ often achieves state-of-the-art recommendation quality and very fast
 inference, particularly on datasets with strong item-item correlations.
 
 ```python
-from rusket.ease import EASE
+from rusket.recommenders.ease import EASE
 
-EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1436,15 +1885,16 @@ EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, **kwargs: 'Any') -> 'N
 | Parameter | Type | Description |
 | --- | --- | --- |
 | regularization | float | L2 regularization weight (lambda). Higher values encourage smaller weights and reduce overfitting. Default is 500.0. |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `EASE.fit`
 
-Fit the model to the user-item interaction matrix.
+Fit the model to the user-item interaction matrix (Rust-accelerated).
 
 ```python
-from rusket.ease import EASE.fit
+from rusket.recommenders.ease import EASE.fit
 
-EASE.fit(interactions: 'Any' = None) -> 'EASE'
+EASE.fit(interactions: 'Any' = None, max_memory_gb: 'float' = 8.0) -> 'EASE'
 ```
 
 **Parameters**
@@ -1452,6 +1902,7 @@ EASE.fit(interactions: 'Any' = None) -> 'EASE'
 | Parameter | Type | Description |
 | --- | --- | --- |
 | interactions | sparse matrix or numpy array, optional | If None, uses the matrix prepared by ``from_transactions()``. |
+| max_memory_gb | float | Safety cap on the estimated *peak transient* memory (GiB) EASE will need during the Cholesky solve, checked before any large allocation happens. EASE is inherently O(n_items^2) in memory: estimated peak bytes ~= 16 * n_items**2 (two dense n_items x n_items f64 matrices briefly alive at once inside the Rust solver). The default of 8 GiB caps this at ~22,000 items, which is safe on a typical dev machine and covers most catalogs. Raise this explicitly (e.g. to ~40 GiB) if you have a larger machine and truly need to fit EASE on a bigger catalog (the real 46,560-item production catalog needs ~32 GiB); on catalogs of that size, consider ItemKNN or ALS instead, which don't require a dense n_items^2 matrix. |
 
 ---
 
@@ -1460,10 +1911,532 @@ EASE.fit(interactions: 'Any' = None) -> 'EASE'
 Top-N items for a user. Set exclude_seen=False to include already-seen items.
 
 ```python
-from rusket.ease import EASE.recommend_items
+from rusket.recommenders.ease import EASE.recommend_items
 
 EASE.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
+
+---
+
+---
+
+### `RP3Beta`
+
+RP3beta graph-based implicit collaborative filtering recommender.
+
+Computes the 3-step bipartite random walk transition probabilities
+``P_ui = A_ui / d_u`` and ``P_iu = A_ui / d_i``, then builds the
+popularity-debiased sparse item-item similarity matrix:
+
+.. math::
+
+    W_{ij} = \frac{(P_{iu}^T P_{ui})_{ij}^{\alpha}}{d_j^{\beta}}, \quad i \neq j
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta
+
+RP3Beta(alpha: 'float' = 0.85, beta: 'float' = 0.4, top_k: 'int' = 100, normalize_similarity: 'bool' = False, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| alpha | float, default=0.85 | Exponent applied to the 3-step random walk transition probabilities. |
+| beta | float, default=0.4 | Popularity debiasing exponent applied to destination item degrees. |
+| top_k | int, default=100 | Maximum number of neighbors retained per item row. |
+| normalize_similarity | bool, default=False | If True, L1-normalize each row of the similarity matrix after top-K pruning. |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `RP3Beta.fit`
+
+Fit the RP3beta similarity graph on the user-item interaction matrix.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.fit
+
+RP3Beta.fit(interactions: 'Any' = None) -> 'RP3Beta'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse matrix or numpy.ndarray, optional | Interaction matrix of shape ``(n_users, n_items)``. If None, uses the matrix prepared by :meth:`from_transactions`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| RP3Beta |  | The fitted recommender instance. |
+
+---
+
+#### `RP3Beta.recommend_batch`
+
+Recommend top-N items for a batch of users.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.recommend_batch
+
+RP3Beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_ids | array-like of int | Sequence of zero-based user indices. |
+| n | int, default=10 | Number of recommendations per user. |
+| exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+
+---
+
+#### `RP3Beta.recommend_items`
+
+Recommend top-N items for a single user.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.recommend_items
+
+RP3Beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `RP3Beta.similar_items`
+
+Return the top-N most similar items to ``item_id``.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.similar_items
+
+RP3Beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+---
+
+### `ELSA`
+
+Scalable Linear Shallow Autoencoder (ELSA) for collaborative filtering.
+
+Implements Vančura et al. (RecSys 2022), learning unit-row-normalized item
+embeddings :math:`A \in \mathbb{R}^{|\mathcal{I}| \times k}` such that
+the zero-diagonal similarity matrix is :math:`W = A A^T - I`.
+
+Memory and inference scale as :math:`O(|\mathcal{I}| \cdot k)` rather than
+:math:`O(|\mathcal{I}|^2)`.
+
+```python
+from rusket.recommenders.elsa import ELSA
+
+ELSA(factors: 'int' = 64, iterations: 'int' = 5, learning_rate: 'float' = 0.01, batch_size: 'int' = 1024, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | int, default=64 | Latent embedding rank ``k``. |
+| iterations | int, default=5 | Number of training epochs over all users. |
+| learning_rate | float, default=0.01 | Adam optimizer learning rate. |
+| batch_size | int, default=1024 | Mini-batch size (number of users per optimization step). |
+| seed | int, default=42 | Deterministic PRNG seed for initialization and batch shuffling. |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `ELSA.fit`
+
+Fit the ELSA model on the user-item interaction matrix.
+
+```python
+from rusket.recommenders.elsa import ELSA.fit
+
+ELSA.fit(interactions: 'Any' = None) -> 'ELSA'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse matrix or numpy.ndarray, optional | Interaction matrix of shape ``(n_users, n_items)``. If None, uses the matrix prepared by :meth:`from_transactions`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ELSA |  | The fitted recommender instance. |
+
+---
+
+#### `ELSA.recommend_batch`
+
+Recommend top-N items for a batch of users.
+
+```python
+from rusket.recommenders.elsa import ELSA.recommend_batch
+
+ELSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_ids | array-like of int | Sequence of zero-based user indices. |
+| n | int, default=10 | Number of recommendations per user. |
+| exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+
+---
+
+#### `ELSA.recommend_items`
+
+Recommend top-N items for a single user.
+
+```python
+from rusket.recommenders.elsa import ELSA.recommend_items
+
+ELSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `ELSA.similar_items`
+
+Return the top-N most similar items to ``item_id``.
+
+```python
+from rusket.recommenders.elsa import ELSA.similar_items
+
+ELSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+---
+
+### `SANSA`
+
+Scalable Approximations of Negative-weight Shallow Autoencoders (SANSA).
+
+Implements Spišák et al. (RecSys 2023), approximating the closed-form EASE
+precision matrix :math:`P = (X^T X + \lambda I)^{-1} \approx M^T M` with a
+sparse Incomplete Cholesky factorization followed by iterative sparse
+triangular refinement.
+
+```python
+from rusket.recommenders.sansa import SANSA
+
+SANSA(l2: 'float' = 100.0, density: 'float' = 0.01, target_nnz_per_row: 'int' = 64, refinement_steps: 'int' = 2, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| l2 | float, default=100.0 | L2 regularization strength ``lambda > 0``. |
+| density | float, default=0.01 | Target density fraction in ``(0, 1]`` for sparse factor retention. |
+| target_nnz_per_row | int, default=64 | Hard upper bound on non-zeros kept per factor row. |
+| refinement_steps | int, default=2 | Number of Neumann refinement steps for :math:`M \approx L^{-1}`. |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `SANSA.fit`
+
+Fit the SANSA sparse factored autoencoder on the interaction matrix.
+
+```python
+from rusket.recommenders.sansa import SANSA.fit
+
+SANSA.fit(interactions: 'Any' = None) -> 'SANSA'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse matrix or numpy.ndarray, optional | Interaction matrix of shape ``(n_users, n_items)``. If None, uses the matrix prepared by :meth:`from_transactions`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| SANSA |  | The fitted recommender instance. |
+
+---
+
+#### `SANSA.recommend_batch`
+
+Recommend top-N items for a batch of users.
+
+```python
+from rusket.recommenders.sansa import SANSA.recommend_batch
+
+SANSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_ids | array-like of int | Sequence of zero-based user indices. |
+| n | int, default=10 | Number of recommendations per user. |
+| exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+
+---
+
+#### `SANSA.recommend_items`
+
+Recommend top-N items for a single user.
+
+```python
+from rusket.recommenders.sansa import SANSA.recommend_items
+
+SANSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `SANSA.similar_items`
+
+Return the top-N most similar items to ``item_id``.
+
+```python
+from rusket.recommenders.sansa import SANSA.similar_items
+
+SANSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+---
+
+### `GFCF`
+
+Graph Signal Processing Collaborative Filtering (GF-CF).
+
+Implements Shen et al. (CIKM 2021), combining an exact sparse 2-hop linear
+graph filter on the degree-normalized bipartite adjacency
+:math:`A_{\text{norm}} = D_U^{-1/2} R D_I^{-1/2}` with an ideal low-pass
+spectral filter computed via QR-stabilized randomized SVD:
+
+.. math::
+
+    F = \alpha (A_{\text{norm}}^T A_{\text{norm}}) + (1 - \alpha) (V_k V_k^T)
+
+```python
+from rusket.recommenders.gfcf import GFCF
+
+GFCF(factors: 'int' = 64, alpha: 'float' = 0.5, n_iter: 'int' = 2, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | int, default=64 | Number of right singular vectors ``k`` retained for the low-pass filter. |
+| alpha | float, default=0.5 | Mixing weight in ``[0, 1]`` between the 2-hop linear filter and the low-pass spectral filter. |
+| n_iter | int, default=2 | Number of QR-stabilized power iterations in randomized SVD. |
+| seed | int, default=42 | Deterministic PRNG seed for the random Gaussian sketch. |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `GFCF.fit`
+
+Fit the GF-CF graph filter model on the user-item interaction matrix.
+
+```python
+from rusket.recommenders.gfcf import GFCF.fit
+
+GFCF.fit(interactions: 'Any' = None) -> 'GFCF'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse matrix or numpy.ndarray, optional | Interaction matrix of shape ``(n_users, n_items)``. If None, uses the matrix prepared by :meth:`from_transactions`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| GFCF |  | The fitted recommender instance. |
+
+---
+
+#### `GFCF.recommend_batch`
+
+Recommend top-N items for a batch of users.
+
+```python
+from rusket.recommenders.gfcf import GFCF.recommend_batch
+
+GFCF.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_ids | array-like of int | Sequence of zero-based user indices. |
+| n | int, default=10 | Number of recommendations per user. |
+| exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+
+---
+
+#### `GFCF.recommend_items`
+
+Recommend top-N items for a single user.
+
+```python
+from rusket.recommenders.gfcf import GFCF.recommend_items
+
+GFCF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `GFCF.similar_items`
+
+Return the top-N most similar items to ``item_id``.
+
+```python
+from rusket.recommenders.gfcf import GFCF.similar_items
+
+GFCF.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
 
 ---
 
@@ -1477,9 +2450,9 @@ Computes an item-item similarity matrix and only retains the top-K neighbors
 per item. Similarity methods include BM25, TF-IDF, Cosine, or unweighted Count.
 
 ```python
-from rusket.item_knn import ItemKNN
+from rusket.recommenders.item_knn import ItemKNN
 
-ItemKNN(method: "Literal['bm25', 'tfidf', 'cosine', 'count']" = 'bm25', k: 'int' = 20, bm25_k1: 'float' = 1.2, bm25_b: 'float' = 0.75, verbose: 'int' = 0, **kwargs: 'Any')
+ItemKNN(method: "Literal['bm25', 'tfidf', 'cosine', 'count']" = 'bm25', k: 'int' = 20, bm25_k1: 'float' = 1.2, bm25_b: 'float' = 0.75, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any')
 ```
 
 #### `ItemKNN.fit`
@@ -1487,7 +2460,7 @@ ItemKNN(method: "Literal['bm25', 'tfidf', 'cosine', 'count']" = 'bm25', k: 'int'
 Fit the ItemKNN model.
 
 ```python
-from rusket.item_knn import ItemKNN.fit
+from rusket.recommenders.item_knn import ItemKNN.fit
 
 ItemKNN.fit(interactions: 'Any' = None) -> 'ItemKNN'
 ```
@@ -1511,9 +2484,85 @@ ItemKNN.fit(interactions: 'Any' = None) -> 'ItemKNN'
 Top-N items for a user.
 
 ```python
-from rusket.item_knn import ItemKNN.recommend_items
+from rusket.recommenders.item_knn import ItemKNN.recommend_items
 
 ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | The user ID to generate recommendations for. |
+| n | int, default=10 | Number of items to return. |
+| exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+---
+
+### `UserKNN`
+
+User-Based K-Nearest Neighbors Recommender.
+
+Computes a user-user similarity matrix and recommends items that similar
+users have interacted with. Similarity methods include BM25, TF-IDF,
+Cosine, or unweighted Count.
+
+```python
+from rusket.recommenders.user_knn import UserKNN
+
+UserKNN(method: "Literal['bm25', 'tfidf', 'cosine', 'count']" = 'cosine', k: 'int' = 20, bm25_k1: 'float' = 1.2, bm25_b: 'float' = 0.75, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any')
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| method | {'bm25', 'tfidf', 'cosine', 'count'}, default='cosine' | Weighting scheme applied to the interaction matrix before computing user-user similarity. |
+| k | int, default=20 | Number of nearest neighbors to retain per user. |
+| bm25_k1 | float, default=1.2 | BM25 term-frequency saturation parameter (only used when method='bm25'). |
+| bm25_b | float, default=0.75 | BM25 length-normalization parameter (only used when method='bm25'). |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `UserKNN.fit`
+
+Fit the UserKNN model.
+
+```python
+from rusket.recommenders.user_knn import UserKNN.fit
+
+UserKNN.fit(interactions: 'Any' = None) -> 'UserKNN'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse.csr_matrix, optional | A sparse matrix of shape (n_users, n_items). If None, uses the matrix prepared by ``from_transactions()``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| UserKNN |  | The fitted model. |
+
+---
+
+#### `UserKNN.recommend_items`
+
+Top-N items for a user based on similar users.
+
+```python
+from rusket.recommenders.user_knn import UserKNN.recommend_items
+
+UserKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -1543,9 +2592,9 @@ FPMC combines Matrix Factorization (modeling user preferences) and Markov Chains
 where both personal taste and sequential behavior matter (e.g., next-basket delivery).
 
 ```python
-from rusket.fpmc import FPMC
+from rusket.sequential.fpmc import FPMC
 
-FPMC(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 150, seed: 'int' = 42, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+FPMC(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float' = 0.01, iterations: 'int' = 150, seed: 'int' = 42, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1558,13 +2607,14 @@ FPMC(factors: 'int' = 64, learning_rate: 'float' = 0.05, regularization: 'float'
 | iterations | int | Number of passes over the transitions (default: 150). |
 | seed | int | Random seed for sampling (default: 42). |
 | verbose | bool | Whether to print training progress (default: False). |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `FPMC.fit`
 
 Fit the FPMC model to a list of sequential interactions.
 
 ```python
-from rusket.fpmc import FPMC.fit
+from rusket.sequential.fpmc import FPMC.fit
 
 FPMC.fit(sequences: 'list[list[int]] | None' = None, timestamps: 'list[list[int]] | None' = None, n_items: 'int | None' = None) -> 'FPMC'
 ```
@@ -1584,7 +2634,7 @@ FPMC.fit(sequences: 'list[list[int]] | None' = None, timestamps: 'list[list[int]
 Top-N sequential items for a user.
 
 ```python
-from rusket.fpmc import FPMC.recommend_items
+from rusket.sequential.fpmc import FPMC.recommend_items
 
 FPMC.recommend_items(user_id: 'int', timestamp: 'int | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
@@ -1601,9 +2651,9 @@ Biased matrix factorization trained with SGD:
     r̂_ui = μ + b_u + b_i + p_u · q_i
 
 ```python
-from rusket.svd import SVD
+from rusket.recommenders.svd import SVD
 
-SVD(factors: 'int' = 64, learning_rate: 'float' = 0.005, regularization: 'float' = 0.02, iterations: 'int' = 20, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+SVD(factors: 'int' = 64, learning_rate: 'float' = 0.005, regularization: 'float' = 0.02, iterations: 'int' = 20, seed: 'int' = 42, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1616,13 +2666,14 @@ SVD(factors: 'int' = 64, learning_rate: 'float' = 0.005, regularization: 'float'
 | iterations | int | Number of SGD epochs. |
 | seed | int | Random seed for reproducibility. |
 | verbose | int | Verbosity level (0 = silent, 1+ = progress). |
+| use_cuda | bool | If True, use CUDA acceleration (CuPy or PyTorch) for recommendation scoring. Falls back to CPU if no CUDA backend found. Default False. |
 
 #### `SVD.batch_recommend`
 
 Top-N items for all users efficiently computed in parallel.
 
 ```python
-from rusket.svd import SVD.batch_recommend
+from rusket.recommenders.svd import SVD.batch_recommend
 
 SVD.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 'polars') -> 'Any'
 ```
@@ -1648,7 +2699,7 @@ SVD.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 
 Fit the model to the user-item interaction matrix.
 
 ```python
-from rusket.svd import SVD.fit
+from rusket.recommenders.svd import SVD.fit
 
 SVD.fit(interactions: 'Any' = None) -> 'SVD'
 ```
@@ -1672,7 +2723,7 @@ SVD.fit(interactions: 'Any' = None) -> 'SVD'
 Predict the rating for a user-item pair.
 
 ```python
-from rusket.svd import SVD.predict
+from rusket.recommenders.svd import SVD.predict
 
 SVD.predict(user_id: 'int', item_id: 'int') -> 'float'
 ```
@@ -1697,7 +2748,7 @@ SVD.predict(user_id: 'int', item_id: 'int') -> 'float'
 Top-N items for a user.
 
 ```python
-from rusket.svd import SVD.recommend_items
+from rusket.recommenders.svd import SVD.recommend_items
 
 SVD.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
 ```
@@ -1723,7 +2774,7 @@ SVD.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) 
 Top-N users for an item.
 
 ```python
-from rusket.svd import SVD.recommend_users
+from rusket.recommenders.svd import SVD.recommend_users
 
 SVD.recommend_users(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 ```
@@ -1742,9 +2793,9 @@ over the user–item bipartite graph without non-linear transformations.
 Typical training time on ml-100k: < 0.5s/epoch.
 
 ```python
-from rusket.lightgcn import LightGCN
+from rusket.recommenders.lightgcn import LightGCN
 
-LightGCN(factors: 'int' = 64, k_layers: 'int' = 3, learning_rate: 'float' = 0.001, lambda_: 'float' = 0.0001, ssl_ratio: 'float' = 0.0, ssl_temp: 'float' = 0.2, ssl_weight: 'float' = 0.1, iterations: 'int' = 20, seed: 'int | None' = None, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+LightGCN(factors: 'int' = 64, k_layers: 'int' = 3, learning_rate: 'float' = 0.001, lambda_: 'float' = 0.0001, ssl_ratio: 'float' = 0.0, ssl_temp: 'float' = 0.2, ssl_weight: 'float' = 0.1, iterations: 'int' = 20, seed: 'int | None' = None, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1758,13 +2809,14 @@ LightGCN(factors: 'int' = 64, k_layers: 'int' = 3, learning_rate: 'float' = 0.00
 | iterations | int | Number of training epochs. |
 | seed | int or None | Seed for reproducible training. |
 | verbose | int | Print training progress. |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `LightGCN.fit`
 
 Fit the model to a user-item interaction matrix.
 
 ```python
-from rusket.lightgcn import LightGCN.fit
+from rusket.recommenders.lightgcn import LightGCN.fit
 
 LightGCN.fit(interactions: 'Any' = None) -> 'LightGCN'
 ```
@@ -1788,7 +2840,7 @@ LightGCN.fit(interactions: 'Any' = None) -> 'LightGCN'
 Top-N items for a user.
 
 ```python
-from rusket.lightgcn import LightGCN.recommend_items
+from rusket.recommenders.lightgcn import LightGCN.recommend_items
 
 LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -1820,9 +2872,9 @@ the next item. Significantly outperforms Markov-chain methods like FPMC
 on long sequences.
 
 ```python
-from rusket.sasrec import SASRec
+from rusket.sequential.sasrec import SASRec
 
-SASRec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, learning_rate: 'float' = 0.0005, lambda_: 'float' = 0.0001, iterations: 'int' = 20, seed: 'int | None' = None, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+SASRec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, learning_rate: 'float' = 0.0005, lambda_: 'float' = 0.0001, iterations: 'int' = 20, seed: 'int | None' = None, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float' = 0.0001, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1831,19 +2883,25 @@ SASRec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, learning_r
 | --- | --- | --- |
 | factors | int | Embedding dimensionality. |
 | n_layers | int | Number of Transformer blocks. |
+| n_heads | int, default=1 | Number of attention heads (must divide ``factors``). |
 | max_seq | int | Maximum input sequence length (older items are dropped). |
-| learning_rate | float | SGD learning rate (decays during training). |
-| lambda\_ | float | L2 regularization. |
+| dropout | float, default=0.0 | Dropout probability applied inside Transformer blocks. |
+| learning_rate | float | AdamW learning rate (decays during training). |
+| lambda\_ | float | Legacy L2 regularization coefficient. |
+| weight_decay | float, default=1e-4 | Decoupled AdamW weight decay coefficient. |
+| n_negatives | int, default=16 | Number of negative samples per positive position for gBCE loss. |
+| gbce_t | float, default=0.75 | gBCE calibration parameter in ``[0.0, 1.0]``. |
 | iterations | int | Number of training epochs. |
 | seed | int or None | Seed for reproducibility. |
 | time_aware | bool | If true, incorporates timestamp deltas into sequential modeling. |
 | max_time_steps | int | Maximum number of time bins (e.g. days) to consider for time-awareness. |
 | verbose | int | Print epoch progress. |
+| use_cuda | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `SASRec.fit`
 
 ```python
-from rusket.sasrec import SASRec.fit
+from rusket.sequential.sasrec import SASRec.fit
 
 SASRec.fit(sequences: 'list[list[int]] | None' = None, timestamps: 'list[list[int]] | None' = None) -> 'SASRec'
 ```
@@ -1855,7 +2913,7 @@ SASRec.fit(sequences: 'list[list[int]] | None' = None, timestamps: 'list[list[in
 Top-N items for a user or an ad-hoc sequence.
 
 ```python
-from rusket.sasrec import SASRec.recommend_items
+from rusket.sequential.sasrec import SASRec.recommend_items
 
 SASRec.recommend_items(user_id: 'int | list[int]', timestamps: 'list[int] | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -1879,6 +2937,92 @@ SASRec.recommend_items(user_id: 'int | list[int]', timestamps: 'list[int] | None
 
 ---
 
+### `BERT4Rec`
+
+BERT4Rec: Sequential Recommendation with Bidirectional Attention.
+
+Unlike SASRec, which uses causal (left-to-right) attention, BERT4Rec uses
+bidirectional attention to learn sequence representations, trained via a Cloze
+(Masked Item Prediction) objective.
+
+```python
+from rusket.sequential.bert4rec import BERT4Rec
+
+BERT4Rec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, mask_prob: 'float' = 0.2, learning_rate: 'float' = 0.001, lambda_: 'float' = 0.0001, iterations: 'int' = 20, seed: 'int | None' = None, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float' = 0.0001, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | int | Embedding dimensionality (latent factors). |
+| n_layers | int | Number of transformer blocks. |
+| n_heads | int, default=1 | Number of attention heads (must divide ``factors``). |
+| max_seq | int | Maximum sequence length to consider. |
+| dropout | float, default=0.0 | Dropout probability applied inside Transformer blocks. |
+| mask_prob | float, default=0.2 | Probability of masking an item during the Cloze task training. |
+| learning_rate | float | AdamW learning rate. |
+| lambda\_ | float | Legacy L2 regularization coefficient. |
+| weight_decay | float, default=1e-4 | Decoupled AdamW weight decay coefficient. |
+| n_negatives | int, default=16 | Number of negative samples per masked position for gBCE loss. |
+| gbce_t | float, default=0.75 | gBCE calibration parameter in ``[0.0, 1.0]``. |
+| iterations | int | Number of training epochs. |
+| seed | int or None | Seed for reproducible training. |
+| verbose | int | Print training progress. |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
+
+#### `BERT4Rec.fit`
+
+Fit the model to a list of item sequences.
+
+```python
+from rusket.sequential.bert4rec import BERT4Rec.fit
+
+BERT4Rec.fit(sequences: 'Sequence[Sequence[Any]] | None' = None) -> 'BERT4Rec'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| sequences | list of list of items, optional | Each inner list represents a user's chronological interaction history. If None, uses data prepared by ``from_transactions()``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| BERT4Rec |  | The fitted model. |
+
+---
+
+#### `BERT4Rec.recommend_items`
+
+Top-N next-item recommendations for a user ID or interaction sequence.
+
+```python
+from rusket.sequential.bert4rec import BERT4Rec.recommend_items
+
+BERT4Rec.recommend_items(sequence_or_user: 'Sequence[Any] | int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| sequence_or_user | Sequence[Any] \| int | Either a user ID (0 to ``len(sequences) - 1`` from :meth:`fit`) or a sequence representing the user's recent interaction history. |
+| n | int, default=10 | Number of recommendations. |
+| exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+---
+
 ### `PopularityRecommender`
 
 Recommend items by global popularity (interaction count).
@@ -1888,7 +3032,7 @@ of interactions it received.  Useful as a sanity-check baseline when
 evaluating more sophisticated models.
 
 ```python
-from rusket.popularity import PopularityRecommender
+from rusket.recommenders.popularity import PopularityRecommender
 
 PopularityRecommender(verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
@@ -1904,7 +3048,7 @@ PopularityRecommender(verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 Fit the model by counting interactions per item.
 
 ```python
-from rusket.popularity import PopularityRecommender.fit
+from rusket.recommenders.popularity import PopularityRecommender.fit
 
 PopularityRecommender.fit(interactions: 'Any' = None) -> 'PopularityRecommender'
 ```
@@ -1928,7 +3072,7 @@ PopularityRecommender.fit(interactions: 'Any' = None) -> 'PopularityRecommender'
 Return the *n* most popular items for a user.
 
 ```python
-from rusket.popularity import PopularityRecommender.recommend_items
+from rusket.recommenders.popularity import PopularityRecommender.recommend_items
 
 PopularityRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -1959,7 +3103,7 @@ Recommends items similar to a given item based on textual features
 (descriptions, tags, genres, etc.).
 
 ```python
-from rusket.content_based import ContentBased
+from rusket.recommenders.content_based import ContentBased
 
 ContentBased(max_features: 'int' = 5000, ngram_range: 'tuple[int, int]' = (1, 2), **kwargs: 'Any') -> 'None'
 ```
@@ -1973,10 +3117,10 @@ ContentBased(max_features: 'int' = 5000, ngram_range: 'tuple[int, int]' = (1, 2)
 
 #### `ContentBased.fit`
 
-Compute TF-IDF vectors and the pairwise cosine similarity matrix.
+Compute TF-IDF vectors and the pairwise cosine similarity matrix (Rust-accelerated).
 
 ```python
-from rusket.content_based import ContentBased.fit
+from rusket.recommenders.content_based import ContentBased.fit
 
 ContentBased.fit() -> 'ContentBased'
 ```
@@ -1994,7 +3138,7 @@ ContentBased.fit() -> 'ContentBased'
 Find the *n* most similar items to a given item.
 
 ```python
-from rusket.content_based import ContentBased.recommend_similar
+from rusket.recommenders.content_based import ContentBased.recommend_similar
 
 ContentBased.recommend_similar(item: 'Any', n: 'int' = 10) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -2024,7 +3168,7 @@ Blends the output of several pre-fitted models by combining their
 ``recommend_items`` scores with configurable weights.
 
 ```python
-from rusket.hybrid import HybridRecommender
+from rusket.recommenders.hybrid import HybridRecommender
 
 HybridRecommender(models_and_weights: 'list[tuple[Any, float]]') -> 'None'
 ```
@@ -2040,7 +3184,7 @@ HybridRecommender(models_and_weights: 'list[tuple[Any, float]]') -> 'None'
 No-op — constituent models must be pre-fitted.
 
 ```python
-from rusket.hybrid import HybridRecommender.fit
+from rusket.recommenders.hybrid import HybridRecommender.fit
 
 HybridRecommender.fit() -> 'HybridRecommender'
 ```
@@ -2056,7 +3200,7 @@ scores into a shared score vector, applies the weight, and returns the
 top-*n* from the blended result.
 
 ```python
-from rusket.hybrid import HybridRecommender.recommend_items
+from rusket.recommenders.hybrid import HybridRecommender.recommend_items
 
 HybridRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -2079,6 +3223,74 @@ HybridRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: '
 
 ---
 
+### `RuleBasedRecommender`
+
+A recommender that injects explicit business rules or curated lists.
+
+Rules can be defined as a mapping from item to a list of associated items,
+or as a pandas DataFrame containing antecedent, consequent, and optionally score.
+
+This class integrates perfectly with ``HybridRecommender``, allowing you to
+blend business logic with algorithmic models like ALS or BPR.
+
+```python
+from rusket.recommenders.rules import RuleBasedRecommender
+
+RuleBasedRecommender(rules: 'dict[Any, list[Any]] | pd.DataFrame', antecedent_col: 'str' = 'antecedent', consequent_col: 'str' = 'consequent', score_col: 'str | None' = 'score', default_score: 'float' = 1.0, verbose: 'int' = 0, **kwargs: 'Any')
+```
+
+#### `RuleBasedRecommender.fit`
+
+Builds the item-to-item recommendation matrix based on the provided explicit rules.
+
+```python
+from rusket.recommenders.rules import RuleBasedRecommender.fit
+
+RuleBasedRecommender.fit(interactions: 'Any' = None) -> 'RuleBasedRecommender'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse.csr_matrix, optional | A sparse matrix of shape (n_users, n_items). If None, uses the matrix prepared by ``from_transactions()``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| RuleBasedRecommender |  | The fitted model. |
+
+---
+
+#### `RuleBasedRecommender.recommend_items`
+
+Top-N items for a user based on explicit rules.
+
+```python
+from rusket.recommenders.rules import RuleBasedRecommender.recommend_items
+
+RuleBasedRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | The user ID to generate recommendations for. |
+| n | int, default=10 | Number of items to return. |
+| exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+---
+
 ### `NMF`
 
 Non-negative Matrix Factorization for collaborative filtering.
@@ -2089,9 +3301,9 @@ matrices **W** (users × factors) and **H** (factors × items) such that
 without a projection step.
 
 ```python
-from rusket.nmf import NMF
+from rusket.recommenders.nmf import NMF
 
-NMF(factors: 'int' = 64, iterations: 'int' = 100, regularization: 'float' = 0.01, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+NMF(factors: 'int' = 64, iterations: 'int' = 100, regularization: 'float' = 0.01, seed: 'int' = 42, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -2103,13 +3315,14 @@ NMF(factors: 'int' = 64, iterations: 'int' = 100, regularization: 'float' = 0.01
 | regularization | float, default=0.01 | L2 regularisation penalty applied to both W and H. |
 | seed | int, default=42 | Random seed for initialisation. |
 | verbose | int, default=0 | Verbosity level. |
+| use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
 #### `NMF.fit`
 
-Fit via multiplicative update rules.
+Fit via multiplicative update rules (Rust-accelerated).
 
 ```python
-from rusket.nmf import NMF.fit
+from rusket.recommenders.nmf import NMF.fit
 
 NMF.fit(interactions: 'Any' = None) -> 'NMF'
 ```
@@ -2133,7 +3346,7 @@ NMF.fit(interactions: 'Any' = None) -> 'NMF'
 Top-N items for a user via W @ H^T.
 
 ```python
-from rusket.nmf import NMF.recommend_items
+from rusket.recommenders.nmf import NMF.recommend_items
 
 NMF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -2158,6 +3371,21 @@ NMF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) 
 
 ## Analytics & Utilities
 
+### `Table`
+
+In-memory Arrow table exposed via `__arrow_c_stream__` and `__arrow_c_schema__`.
+
+Works with Pandas 3.0+, Polars, PyArrow, DuckDB, and any Arrow PyCapsule consumer
+with zero required Python dependencies.
+
+```python
+from rusket._rusket import Table
+
+Table(*args, **kwargs)
+```
+
+---
+
 ### `score_potential`
 
 Cross-selling potential scores — shape ``(n_users, n_items)`` or ``(n_users, len(target_categories))``.
@@ -2165,7 +3393,7 @@ Cross-selling potential scores — shape ``(n_users, n_items)`` or ``(n_users, l
 Items the user has already interacted with are masked to ``-inf``.
 
 ```python
-from rusket.recommend import score_potential
+from rusket.recommenders.recommend import score_potential
 
 score_potential(user_history: 'list[list[int]]', model: 'Any', target_categories: 'list[int] | None' = None) -> 'np.ndarray'
 ```
@@ -2180,7 +3408,7 @@ Computes cosine similarity between the specified item's latent vector
 and all other item vectors in the ``item_factors`` matrix.
 
 ```python
-from rusket.similarity import similar_items
+from rusket._internal.similarity import similar_items
 
 similar_items(model: 'SupportsItemFactors', item_id: 'int', n: 'int' = 5) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -2209,7 +3437,7 @@ Items with high individual support but low co-occurrence (lift < 1.0)
 likely cannibalize each other.
 
 ```python
-from rusket.analytics import find_substitutes
+from rusket._internal.analytics import find_substitutes
 
 find_substitutes(rules_df: 'pd.DataFrame', max_lift: 'float' = 0.8) -> 'pd.DataFrame'
 ```
@@ -2234,7 +3462,7 @@ find_substitutes(rules_df: 'pd.DataFrame', max_lift: 'float' = 0.8) -> 'pd.DataF
 Customer saturation by unique items/categories bought, split into deciles.
 
 ```python
-from rusket.analytics import customer_saturation
+from rusket._internal.analytics import customer_saturation
 
 customer_saturation(df: 'pd.DataFrame', user_col: 'str', category_col: 'str | None' = None, item_col: 'str | None' = None) -> 'pd.DataFrame'
 ```
@@ -2258,13 +3486,13 @@ customer_saturation(df: 'pd.DataFrame', user_col: 'str', category_col: 'str | No
 
 ### `export_item_factors`
 
-Exports latent item factors as a DataFrame for Vector DBs.
+Exports latent item factors as a DataFrame or Arrow table for Vector DBs.
 
 This format is ideal for ingesting into FAISS, Pinecone, or Qdrant for
 Retrieval-Augmented Generation (RAG) and semantic search.
 
 ```python
-from rusket.export import export_item_factors
+from rusket.export.factors import export_item_factors
 
 export_item_factors(model: 'SupportsItemFactors', include_labels: 'bool' = True, normalize: 'bool' = False, format: 'str' = 'pandas') -> 'Any'
 ```
@@ -2276,13 +3504,13 @@ export_item_factors(model: 'SupportsItemFactors', include_labels: 'bool' = True,
 | model | SupportsItemFactors | A fitted model instance with an ``item_factors`` property. |
 | include_labels | bool, default=True | Whether to include the string item labels (if available from the model's fitting method). |
 | normalize | bool, default=False | Whether to L2-normalize the factors before export. |
-| format | str, default="pandas" | The DataFrame format to return. One of "pandas", "polars", or "spark". |
+| format | str, default="pandas" | The output format to return. One of ``"pandas"``, ``"polars"``, ``"arrow"``, or ``"spark"``. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| Any |  | A DataFrame where each row is an item with columns ``item_id``, optionally ``item_label``, and ``vector`` (a dense 1-D numpy array of the item's latent factors). |
+| Any |  | A DataFrame (or ``pyarrow.Table``) where each row is an item with columns ``item_id``, optionally ``item_label``, and ``vector``. |
 
 **Examples**
 
@@ -2295,6 +3523,512 @@ export_item_factors(model: 'SupportsItemFactors', include_labels: 'bool' = True,
 
 ---
 
+### `export_user_factors`
+
+Exports latent user factors as a DataFrame or Arrow table.
+
+```python
+from rusket.export.factors import export_user_factors
+
+export_user_factors(model: 'SupportsUserFactors', include_labels: 'bool' = True, normalize: 'bool' = False, format: 'str' = 'pandas') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| model | SupportsUserFactors | A fitted model instance with a ``user_factors`` property. |
+| include_labels | bool, default=True | Whether to include the string user labels (if available). |
+| normalize | bool, default=False | Whether to L2-normalize the factors before export. |
+| format | str, default="pandas" | The output format to return. One of ``"pandas"``, ``"polars"``, ``"arrow"``, or ``"spark"``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| Any |  | A DataFrame (or ``pyarrow.Table``) where each row is a user with columns ``user_id``, optionally ``user_label``, and ``vector``. |
+
+---
+
+### `export_vectors`
+
+Upload factor vectors to a vector database.
+
+The backend is **auto-detected** from the ``client`` object type.
+
+```python
+from rusket.export.vector_export import export_vectors
+
+export_vectors(factors: 'np.ndarray', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = True, **kwargs: 'Any') -> 'int'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | ndarray of shape (n, d) | The latent factor matrix (e.g. ``model.item_factors``). |
+| client |  | An initialized vector DB client or database connection:  - ``qdrant_client.QdrantClient`` - ``meilisearch.Client`` - ``psycopg2.connection`` or ``psycopg.Connection`` (pgvector) - ``chromadb.Client`` / ``chromadb.PersistentClient`` - ``pinecone.Index`` - ``weaviate.Client`` / ``weaviate.WeaviateClient`` - ``pymilvus.Collection`` - ``elasticsearch.Elasticsearch`` / ``opensearchpy.OpenSearch`` - ``pymongo.database.Database`` (MongoDB Atlas) - ``lancedb.DBConnection`` - ``typesense.Client`` |
+| collection_name | str | Target collection/index/table name. |
+| ids | list or ndarray, optional | Point/document IDs. Defaults to ``range(n)``. |
+| payloads | list[dict], optional | Optional metadata per vector (e.g. item names, categories). |
+| batch_size | int | Upload batch size. |
+| recreate | bool | If True, drop and recreate the collection/table. |
+| **kwargs |  | Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| int |  | Number of vectors uploaded. |
+
+**Examples**
+
+```python
+pgvector (PostgreSQL)::
+
+    import psycopg2
+    conn = psycopg2.connect("dbname=mydb")
+    rusket.export_vectors(model.item_factors, conn, "item_embeddings")
+
+Qdrant::
+
+    from qdrant_client import QdrantClient
+    rusket.export_vectors(model.item_factors, QdrantClient("localhost"))
+
+ChromaDB::
+
+    import chromadb
+    client = chromadb.PersistentClient("./chroma_db")
+    rusket.export_vectors(model.item_factors, client, "items")
+```
+
+---
+
+### `export_multi_vectors`
+
+Upload multiple named vector spaces to a vector database.
+
+Instead of fusing embeddings client-side, this exports each embedding
+space as a separate named vector, allowing the database to handle
+fusion / re-ranking at query time.
+
+```python
+from rusket.export.vector_export import export_multi_vectors
+
+export_multi_vectors(named_vectors: 'dict[str, np.ndarray]', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = True, **kwargs: 'Any') -> 'int'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| named_vectors | dict[str, ndarray] | Mapping of vector space name → (n, d) embedding matrix. Example: ``{"cf": cf_factors, "semantic": text_vectors}``. All matrices must have the same number of rows. |
+| client |  | An initialized vector DB client.  Only backends that natively support multiple vectors per point are accepted:  - ``qdrant_client.QdrantClient`` (named vectors) - ``meilisearch.Client`` (multiple embedders) - ``weaviate.WeaviateClient`` (named vectors, v4) |
+| collection_name | str | Target collection / index name. |
+| ids | list or ndarray, optional | Point / document IDs.  Defaults to ``range(n)``. |
+| payloads | list[dict], optional | Optional metadata per vector. |
+| batch_size | int | Upload batch size. |
+| recreate | bool | If True, drop and recreate the collection. |
+| **kwargs |  | Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| int |  | Number of points uploaded. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| ValueError |  | If *named_vectors* is empty or matrices have mismatched row counts. |
+| NotImplementedError |  | If the detected backend does not support multi-vector storage. |
+
+**Examples**
+
+```python
+Qdrant named vectors::
+
+    from qdrant_client import QdrantClient
+    rusket.export_multi_vectors(
+        {"cf": model.item_factors, "semantic": text_vectors},
+        QdrantClient("localhost"),
+        "hybrid_items",
+    )
+
+Meilisearch multi-embedder::
+
+    import meilisearch
+    rusket.export_multi_vectors(
+        {"cf": model.item_factors, "semantic": text_vectors},
+        meilisearch.Client("http://localhost:7700"),
+        "items",
+    )
+```
+
+---
+
+### `HybridEmbeddingIndex`
+
+Fuse CF and semantic embeddings, then query via cosine similarity or ANN.
+
+```python
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex
+
+HybridEmbeddingIndex(cf_embeddings: 'npt.NDArray[np.float32]', semantic_embeddings: 'npt.NDArray[np.float32]', strategy: 'str' = 'weighted_concat', alpha: 'float' = 0.5, projection_dim: 'int | None' = None) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| cf_embeddings | ndarray of shape (n_items, d_cf) | Collaborative-filtering item factors (e.g. ``model.item_factors``). |
+| semantic_embeddings | ndarray of shape (n_items, d_sem) | Text / content embeddings. |
+| strategy | str, default="weighted_concat" | Fusion strategy: ``"concat"``, ``"weighted_concat"``, ``"projection"``. |
+| alpha | float, default=0.5 | Weight for CF embeddings when using ``"weighted_concat"``. |
+| projection_dim | int \| None, default=None | Target dimensionality for ``"projection"`` strategy. |
+
+#### `HybridEmbeddingIndex.build_ann_index`
+
+Build an ANN index over the fused embeddings.
+
+```python
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex.build_ann_index
+
+HybridEmbeddingIndex.build_ann_index(backend: 'str' = 'native', index_type: 'str' = 'hnsw', **kwargs: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| backend | str, default="native" | ``"native"`` uses the built-in Rust random-projection forest (:class:`~rusket.ApproximateNearestNeighbors`). ``"faiss"`` uses a FAISS index (requires ``faiss-cpu`` or ``faiss-gpu``). |
+| index_type | str, default="hnsw" | FAISS index type (only used when ``backend="faiss"``). |
+| **kwargs |  | Extra arguments forwarded to the index constructor. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| index |  | A fitted ANN index with a ``query()`` / ``kneighbors()`` method. |
+
+---
+
+#### `HybridEmbeddingIndex.export_vectors`
+
+Export embeddings to a vector database.
+
+```python
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex.export_vectors
+
+HybridEmbeddingIndex.export_vectors(client: 'Any', *, mode: "Literal['fused', 'multi']" = 'fused', **kwargs: 'Any') -> 'int'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| client | Any | A vector DB client (Qdrant, pgvector, ChromaDB, Pinecone, …). |
+| mode | {"fused", "multi"}, default="fused" | - ``"fused"`` — export the single fused embedding matrix (default, backward-compatible). - ``"multi"`` — export CF and semantic embeddings as **separate named vectors** so the database handles fusion at query time.  Requires a backend that supports multi-vector storage (Qdrant, Meilisearch, Weaviate). |
+| **kwargs |  | Extra arguments forwarded to the export function. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| int |  | Number of vectors exported. |
+
+**Examples**
+
+```python
+Fused (single vector, any backend)::
+
+    hybrid.export_vectors(qdrant_client, collection_name="items")
+
+Multi-vector (DB-side fusion)::
+
+    hybrid.export_vectors(qdrant_client, mode="multi",
+                          collection_name="items")
+```
+
+---
+
+#### `HybridEmbeddingIndex.query`
+
+Find the *n* most similar items to ``item_id`` via cosine similarity.
+
+```python
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex.query
+
+HybridEmbeddingIndex.query(item_id: 'int', n: 'int' = 10) -> 'tuple[npt.NDArray[np.intp], npt.NDArray[np.float32]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Internal item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[ndarray, ndarray] |  | ``(item_ids, cosine_scores)`` sorted by descending similarity. The query item itself is excluded. |
+
+---
+
+#### `HybridEmbeddingIndex.query_vector`
+
+Find the *n* closest items to an arbitrary vector.
+
+```python
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex.query_vector
+
+HybridEmbeddingIndex.query_vector(vector: 'npt.NDArray[np.float32]', n: 'int' = 10) -> 'tuple[npt.NDArray[np.intp], npt.NDArray[np.float32]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| vector | ndarray of shape (d_fused,) | A query vector in the fused embedding space. |
+| n | int, default=10 | Number of results to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[ndarray, ndarray] |  | ``(item_ids, cosine_scores)`` sorted by descending similarity. |
+
+---
+
+---
+
+### `fuse_embeddings`
+
+Fuse collaborative-filtering and semantic embedding matrices.
+
+```python
+from rusket.export.hybrid_embedding import fuse_embeddings
+
+fuse_embeddings(cf_embeddings: 'npt.NDArray[np.float32]', semantic_embeddings: 'npt.NDArray[np.float32]', strategy: 'str' = 'weighted_concat', alpha: 'float' = 0.5, projection_dim: 'int | None' = None) -> 'npt.NDArray[np.float32]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| cf_embeddings | ndarray of shape (n_items, d_cf) | Collaborative-filtering item factors (e.g. ``model.item_factors``). |
+| semantic_embeddings | ndarray of shape (n_items, d_sem) | Text / content embeddings (e.g. from sentence-transformers). |
+| strategy | str, default="weighted_concat" | One of ``"concat"``, ``"weighted_concat"``, ``"projection"``. |
+| alpha | float, default=0.5 | Weight for CF embeddings in ``"weighted_concat"`` strategy. ``1.0`` = pure CF, ``0.0`` = pure semantic. |
+| projection_dim | int \| None, default=None | Target dimensionality for the ``"projection"`` strategy. Defaults to ``min(d_cf + d_sem, 64)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ndarray of shape (n_items, d_fused) |  | The fused embedding matrix. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| ValueError |  | If strategy is unknown or inputs have mismatched row counts. |
+
+---
+
+### `ApproximateNearestNeighbors`
+
+Approximate Nearest Neighbors using Random Projection Forests.
+
+Wraps the native Rust implementation of Random Projection Forests for fast
+approximate nearest neighbor search. Builds multiple trees and queries them
+in parallel to achieve high recall with low latency.
+
+```python
+from rusket.export.ann import ApproximateNearestNeighbors
+
+ApproximateNearestNeighbors(n_trees: 'int' = 10, leaf_size: 'int' = 30, seed: 'int' = 42, metric: 'str' = 'euclidean') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n_trees | int, default=10 | Number of random projection trees to build. More trees increase recall at the cost of memory and build time. |
+| leaf_size | int, default=30 | Maximum number of points in a leaf node. |
+| seed | int, default=42 | Random seed for reproducibility. |
+| metric | {"euclidean", "cosine", "inner_product"}, default="euclidean" | Distance or similarity metric used by the underlying Rust index. |
+
+#### `ApproximateNearestNeighbors.fit`
+
+Build the index on the data matrix ``X``.
+
+```python
+from rusket.export.ann import ApproximateNearestNeighbors.fit
+
+ApproximateNearestNeighbors.fit(X: 'np.ndarray') -> 'ApproximateNearestNeighbors'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | ndarray of shape (n_samples, n_features) | Training points. Data is not copied if it is already C-contiguous ``float32``; otherwise a copy is made. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| self | ApproximateNearestNeighbors | The fitted index instance. |
+
+---
+
+#### `ApproximateNearestNeighbors.kneighbors`
+
+Find the K-nearest neighbors of query points in ``X``.
+
+```python
+from rusket.export.ann import ApproximateNearestNeighbors.kneighbors
+
+ApproximateNearestNeighbors.kneighbors(X: 'np.ndarray', n_neighbors: 'int', search_k: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | ndarray of shape (n_queries, n_features) | Query points. |
+| n_neighbors | int | Number of neighbors to return per query point. |
+| search_k | int \| None, default=None | Maximum number of nodes to search across all trees. Higher values yield better recall at the cost of search time. If ``None``, defaults to ``n_neighbors * n_trees * 2``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| indices | ndarray of shape (n_queries, n_neighbors) | Indices of the nearest neighbors. |
+| distances | ndarray of shape (n_queries, n_neighbors) | Distances to the nearest neighbors under the configured metric. |
+
+---
+
+---
+
+### `FAISSIndex`
+
+Wrapper around a FAISS index for sub-millisecond top-K retrieval.
+
+```python
+from rusket.export.faiss_ann import FAISSIndex
+
+FAISSIndex(index_type: 'str' = 'hnsw', hnsw_m: 'int' = 32, hnsw_ef_construction: 'int' = 200, hnsw_ef_search: 'int' = 128, nlist: 'int' = 100, nprobe: 'int' = 10, pq_m: 'int' = 8, normalize: 'bool' = False) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| index_type | str | Index type to build. One of:  - ``"flat"`` — exact brute-force (baseline, no approximation) - ``"hnsw"`` — Hierarchical Navigable Small Worlds (recommended) - ``"ivfflat"`` — Inverted File with flat quantizer - ``"ivfpq"`` — Inverted File with Product Quantization (smallest memory) |
+| hnsw_m | int | Number of neighbors per HNSW layer (default 32). Higher = better recall but slower build. |
+| hnsw_ef_construction | int | Search depth during construction (default 200). |
+| hnsw_ef_search | int | Search depth during query (default 128). Higher = better recall. |
+| nlist | int | Number of Voronoi cells for IVF indexes (default 100). |
+| nprobe | int | Number of cells to search for IVF indexes (default 10). |
+| pq_m | int | Number of sub-quantizers for IVF-PQ (default 8). |
+
+#### `FAISSIndex.build`
+
+Build the FAISS index from a factor matrix.
+
+```python
+from rusket.export.faiss_ann import FAISSIndex.build
+
+FAISSIndex.build(factors: 'np.ndarray') -> 'FAISSIndex'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | ndarray of shape (n, d) | The latent factor matrix (e.g. ``model.item_factors``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| self |  |  |
+
+---
+
+#### `FAISSIndex.query`
+
+Find the top-K nearest items for each query vector.
+
+```python
+from rusket.export.faiss_ann import FAISSIndex.query
+
+FAISSIndex.query(vectors: 'np.ndarray', k: 'int' = 10) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| vectors | ndarray of shape (n_queries, d) or (d,) | Query vector(s). For ALS, this is typically ``model.user_factors[uid]``. |
+| k | int | Number of nearest neighbors to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ids | ndarray of shape (n_queries, k) | Indices of the nearest items. |
+| scores | ndarray of shape (n_queries, k) | Inner-product scores (higher = more similar). |
+
+---
+
+#### `FAISSIndex.save`
+
+Save the index to disk.
+
+```python
+from rusket.export.faiss_ann import FAISSIndex.save
+
+FAISSIndex.save(path: 'str') -> 'None'
+```
+
+---
+
+---
+
+### `build_faiss_index`
+
+Build a FAISS index from a latent factor matrix.
+
+Convenience function — equivalent to ``FAISSIndex(index_type, **kwargs).build(factors)``.
+
+```python
+from rusket.export.faiss_ann import build_faiss_index
+
+build_faiss_index(factors: 'np.ndarray', index_type: 'str' = 'hnsw', **kwargs: 'Any') -> 'FAISSIndex'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | ndarray of shape (n, d) | Latent factor matrix. |
+| index_type | str | One of ``"flat"``, ``"hnsw"``, ``"ivfflat"``, ``"ivfpq"``. |
+| **kwargs |  | Passed to :class:`FAISSIndex`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| FAISSIndex |  |  |
+
+---
+
 ### `PCA`
 
 Principal Component Analysis (PCA).
@@ -2303,7 +4037,7 @@ Linear dimensionality reduction using Singular Value Decomposition
 of the centred data, computed entirely in Rust via the ``faer`` crate.
 
 ```python
-from rusket.pca import PCA
+from rusket.viz.pca import PCA
 
 PCA(n_components: 'int' = 2, svd_solver: 'str' = 'auto') -> 'None'
 ```
@@ -2342,7 +4076,7 @@ PCA(n_components=3)
 Fit PCA on the data matrix ``X``.
 
 ```python
-from rusket.pca import PCA.fit
+from rusket.viz.pca import PCA.fit
 
 PCA.fit(X: 'npt.NDArray[Any]') -> 'PCA'
 ```
@@ -2366,7 +4100,7 @@ PCA.fit(X: 'npt.NDArray[Any]') -> 'PCA'
 Fit the model with ``X`` and apply dimensionality reduction.
 
 ```python
-from rusket.pca import PCA.fit_transform
+from rusket.viz.pca import PCA.fit_transform
 
 PCA.fit_transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
 ```
@@ -2390,9 +4124,264 @@ PCA.fit_transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
 Apply dimensionality reduction to ``X``.
 
 ```python
-from rusket.pca import PCA.transform
+from rusket.viz.pca import PCA.transform
 
 PCA.transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| X_new | ndarray of shape (n_samples, n_components) |  |
+
+---
+
+---
+
+### `IncrementalPCA`
+
+Incremental Principal Component Analysis (IPCA).
+
+Linear dimensionality reduction using Singular Value Decomposition of the
+data, keeping only the most significant singular vectors to project the
+data to a lower dimensional space. The input data is centered but not scaled
+for each feature before applying the SVD.
+
+Depends on a custom fast Rust implementation for online SVD aggregation,
+enabling out-of-core scaling for extremely large datasets.
+
+```python
+from rusket.viz.incremental_pca import IncrementalPCA
+
+IncrementalPCA(n_components: 'int', batch_size: 'int | None' = None) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n_components | int | Number of components to keep. |
+| batch_size | int or None, default=None | The number of samples to use for each batch. Only used when calling ``fit``. If ``None``, defaults to ``max(5 * n_features, 1024)``. |
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| components_ | np.ndarray | Principal axes in feature space, shape ``(n_components, n_features)``. |
+| singular_values_ | np.ndarray | Singular values corresponding to each of the selected components. |
+| mean_ | np.ndarray | Per-feature empirical mean estimated from the training set. |
+| explained_variance_ | np.ndarray | The amount of variance explained by each of the selected components. |
+| explained_variance_ratio_ | np.ndarray | Percentage of variance explained by each of the selected components. |
+| n_samples_seen_ | int | The number of samples processed by the estimator. |
+
+#### `IncrementalPCA.fit`
+
+Fit the model with ``X``, using minibatches of size ``batch_size``.
+
+```python
+from rusket.viz.incremental_pca import IncrementalPCA.fit
+
+IncrementalPCA.fit(X: 'npt.NDArray[Any]', y: 'Any' = None) -> 'IncrementalPCA'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) | Training data. |
+| y | Any, default=None | Ignored. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| self | IncrementalPCA | Returns the instance itself. |
+
+---
+
+#### `IncrementalPCA.fit_transform`
+
+Fit the model with ``X`` and apply dimensionality reduction on ``X``.
+
+```python
+from rusket.viz.incremental_pca import IncrementalPCA.fit_transform
+
+IncrementalPCA.fit_transform(X: 'npt.NDArray[Any]', y: 'Any' = None) -> 'npt.NDArray[np.float32]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) | Training data. |
+| y | Any, default=None | Ignored. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| X_new | np.ndarray of shape (n_samples, n_components) | Projected data. |
+
+---
+
+#### `IncrementalPCA.partial_fit`
+
+Incremental fit with ``X``. All of ``X`` is processed as a single batch.
+
+```python
+from rusket.viz.incremental_pca import IncrementalPCA.partial_fit
+
+IncrementalPCA.partial_fit(X: 'npt.NDArray[Any]', y: 'Any' = None) -> 'IncrementalPCA'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) | Training data batch. |
+| y | Any, default=None | Ignored. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| self | IncrementalPCA | Returns the instance itself. |
+
+---
+
+#### `IncrementalPCA.transform`
+
+Apply dimensionality reduction to ``X``.
+
+```python
+from rusket.viz.incremental_pca import IncrementalPCA.transform
+
+IncrementalPCA.transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) | New data to project. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| X_new | np.ndarray of shape (n_samples, n_components) | Projected data. |
+
+---
+
+---
+
+### `PaCMAP`
+
+Pairwise Controlled Manifold Approximation Projection (PaCMAP).
+
+Non-linear dimensionality reduction that preserves both local and
+global structure via a tri-component loss with dynamic phase-based
+weighting.  Uses PCA initialisation and Adam optimiser internally.
+
+```python
+from rusket.viz.pacmap import PaCMAP
+
+PaCMAP(n_components: 'int' = 2, n_neighbors: 'int' = 10, MN_ratio: 'float' = 0.5, FP_ratio: 'float' = 2.0, num_iters: 'int' = 450, lr: 'float' = 1.0, seed: 'int' = 42, verbose: 'int' = 0) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n_components | int, default=2 | Number of output dimensions. |
+| n_neighbors | int, default=10 | Number of nearest neighbours used for the near-pair graph. |
+| MN_ratio | float, default=0.5 | Ratio of mid-near pairs to the number of data points. |
+| FP_ratio | float, default=2.0 | Ratio of further (repulsive) pairs to the number of data points. |
+| num_iters | int, default=450 | Total optimisation iterations (3-phase schedule). |
+| lr | float, default=1.0 | Adam learning rate. |
+| seed | int, default=42 | Seed for reproducibility. |
+| verbose | int, default=0 | Verbosity level. |
+
+**Examples**
+
+```python
+>>> import numpy as np
+>>> import rusket
+>>> X = np.random.default_rng(42).standard_normal((200, 50)).astype(np.float32)
+>>> embedding = rusket.PaCMAP(n_components=2).fit_transform(X)
+>>> embedding.shape
+(200, 2)
+```
+
+#### `PaCMAP.fit`
+
+Fit PaCMAP on the data matrix *X*.
+
+```python
+from rusket.viz.pacmap import PaCMAP.fit
+
+PaCMAP.fit(X: 'npt.NDArray[Any]') -> 'PaCMAP'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) | Training data. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| self |  |  |
+
+---
+
+#### `PaCMAP.fit_transform`
+
+Fit PaCMAP and return the low-dimensional embedding.
+
+```python
+from rusket.viz.pacmap import PaCMAP.fit_transform
+
+PaCMAP.fit_transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| X | array-like of shape (n_samples, n_features) |  |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| X_new | ndarray of shape (n_samples, n_components) |  |
+
+---
+
+#### `PaCMAP.transform`
+
+Return the embedding computed during ``fit()``.
+
+.. note::
+
+    PaCMAP is a transductive method — ``transform`` returns the
+    embedding that was computed during ``fit``, similar to t-SNE.
+    If *X* differs from the training data, a ``ValueError`` is raised.
+
+```python
+from rusket.viz.pacmap import PaCMAP.transform
+
+PaCMAP.transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
 ```
 
 **Parameters**
@@ -2420,9 +4409,9 @@ funnel, following the architecture used by production recommendation systems
 at Twitter/X, YouTube, and Spotify.
 
 ```python
-from rusket.pipeline import Pipeline
+from rusket.evaluation.pipeline import Pipeline
 
-Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None, rules: 'Any | list[Any] | None' = None, filter: 'Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None' = None, merge_strategy: "Literal['max', 'mean', 'sum']" = 'max') -> 'None'
+Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None, rules: 'Any | list[Any] | None' = None, filter: 'Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None' = None, merge_strategy: "Literal['max', 'mean', 'sum', 'rrf']" = 'max') -> 'None'
 ```
 
 **Parameters**
@@ -2433,7 +4422,7 @@ Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None,
 | rerank | model, optional | An ``ImplicitRecommender`` used to re-score the merged candidate set. Typically a heavier model (e.g. BPR or LightGCN) that produces higher-quality rankings on a smaller candidate pool. |
 | rules | model or list, optional | One or more ``RuleBasedRecommender`` instances.  Rules are evaluated for the user's history and injected into the candidate set *after* re-ranking, with an artificially boosted score (e.g., +1,000,000) to ensure they always surface at the very top of the final recommendations. |
 | filter | callable, optional | A function ``(item_ids, scores) -> (filtered_ids, filtered_scores)`` applied at the very end.  Use for block lists, category restrictions, recency filters, NSFW removal, etc. |
-| merge_strategy | {'max', 'mean', 'sum'}, default='max' | How to combine scores when multiple retrievers return the same item. |
+| merge_strategy | {'max', 'mean', 'sum', 'rrf'}, default='max' | How to combine scores when multiple retrievers return the same item. ``'rrf'`` uses Reciprocal Rank Fusion with ``k=60``. |
 
 **Examples**
 
@@ -2455,7 +4444,7 @@ Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None,
 Run the full pipeline for a single user.
 
 ```python
-from rusket.pipeline import Pipeline.recommend
+from rusket.evaluation.pipeline import Pipeline.recommend
 
 Pipeline.recommend(user_id: 'int | Any', n: 'int' = 10, exclude_seen: 'bool' = True, retrieve_k: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
@@ -2486,7 +4475,7 @@ Uses the **Rust-accelerated** fast path when all models expose
 Falls back to the Python per-user loop otherwise.
 
 ```python
-from rusket.pipeline import Pipeline.recommend_batch
+from rusket.evaluation.pipeline import Pipeline.recommend_batch
 
 Pipeline.recommend_batch(user_ids: 'list[int | Any] | np.ndarray | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True, retrieve_k: 'int | None' = None, format: 'str' = 'pandas') -> 'Any'
 ```
@@ -2528,7 +4517,7 @@ This is extremely useful for running community detection algorithms
 or for visualising cross-selling patterns as a force-directed graph.
 
 ```python
-from rusket.viz import rusket.viz.to_networkx
+from rusket.viz.plots import rusket.viz.to_networkx
 
 rusket.viz.to_networkx(rules_df: 'pd.DataFrame', source_col: 'str' = 'antecedents', target_col: 'str' = 'consequents', edge_attr: 'str' = 'lift') -> 'networkx.DiGraph'
 ```
@@ -2580,7 +4569,7 @@ It assumes the input PySpark DataFrame is formatted like a dense
 boolean matrix (One-Hot Encoded) per group, where rows are transactions.
 
 ```python
-from rusket.spark import rusket.spark.mine_grouped
+from rusket.integrations.spark import rusket.spark.mine_grouped
 
 rusket.spark.mine_grouped(df: 'Any', group_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, method: 'str' = 'fpgrowth', use_colnames: 'bool' = True) -> 'Any'
 ```
@@ -2612,7 +4601,7 @@ This takes the frequent itemsets DataFrame (output of `mine_grouped`)
 and applies `association_rules` uniformly across the groups.
 
 ```python
-from rusket.spark import rusket.spark.rules_grouped
+from rusket.integrations.spark import rusket.spark.rules_grouped
 
 rusket.spark.rules_grouped(df: 'Any', group_col: 'str', num_itemsets: 'dict[Any, int] | int', metric: 'str' = 'confidence', min_threshold: 'float' = 0.8) -> 'Any'
 ```
@@ -2643,7 +4632,7 @@ This function groups a PySpark DataFrame by `group_col` and applies
 `PrefixSpan.from_transactions` to each group concurrently across the cluster.
 
 ```python
-from rusket.spark import rusket.spark.prefixspan_grouped
+from rusket.integrations.spark import rusket.spark.prefixspan_grouped
 
 rusket.spark.prefixspan_grouped(df: 'Any', group_col: 'str', user_col: 'str', time_col: 'str', item_col: 'str', min_support: 'int' = 1, max_len: 'int | None' = None) -> 'Any'
 ```
@@ -2676,7 +4665,7 @@ This function groups a PySpark DataFrame by `group_col` and applies
 `HUPM.from_transactions` to each group concurrently across the cluster.
 
 ```python
-from rusket.spark import rusket.spark.hupm_grouped
+from rusket.integrations.spark import rusket.spark.hupm_grouped
 
 rusket.spark.hupm_grouped(df: 'Any', group_col: 'str', transaction_col: 'str', item_col: 'str', utility_col: 'str', min_utility: 'float', max_len: 'int | None' = None) -> 'Any'
 ```
@@ -2709,7 +4698,7 @@ This function uses `mapInArrow` to process partitions of users concurrently,
 applying a pre-fitted `Recommender` (or `ALS`) to each chunk.
 
 ```python
-from rusket.spark import rusket.spark.recommend_batches
+from rusket.integrations.spark import rusket.spark.recommend_batches
 
 rusket.spark.recommend_batches(df: 'Any', model: 'Any', user_col: 'str' = 'user_id', k: 'int' = 5) -> 'Any'
 ```
@@ -2736,7 +4725,7 @@ rusket.spark.recommend_batches(df: 'Any', model: 'Any', user_col: 'str' = 'user_
 Convert a Pandas or Polars DataFrame into a PySpark DataFrame.
 
 ```python
-from rusket.spark import rusket.spark.to_spark
+from rusket.integrations.spark import rusket.spark.to_spark
 
 rusket.spark.to_spark(spark_session: 'Any', df: 'Any') -> 'Any'
 ```
@@ -3563,185 +5552,166 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 # Architecture
 
-How rusket relies on Rust, PyO3, and Rayon for zero-copy, zero-allocation Python bindings.
+`rusket` is built as a **2-crate Cargo workspace** separating the pure-Rust algorithmic core from the thin Python/PyO3 bindings:
 
-rusket is structured as a thin Python layer over a Rust core, compiled as a native extension module via [PyO3](https://pyo3.rs) and [maturin](https://github.com/PyO3/maturin).
+- **`crates/rusket`** — pure-Rust library (`no` Python, `no` PyO3, `no` global allocator). Published independently to [crates.io](https://crates.io/crates/rusket). Feature flags let downstream Rust consumers compile only the algorithm families they need.
+- **`crates/rusket-py`** — thin PyO3 + maturin extension module (`rusket._rusket`). Handles Python GIL release, Arrow PyCapsule zero-copy ingestion, `mimalloc` allocator setup (`fast-allocator` feature), and Python exception mapping.
+- **`rusket/`** — lightweight Python package with PEP 562 lazy imports (`import rusket` stays fast and has zero required runtime dependencies).
 
-## Class hierarchy & API conventions
+---
 
-rusket has two class families: **Miners** (frequent pattern discovery) and **Recommenders** (collaborative filtering). All share common API patterns.
+## Workspace layout
 
-### Base classes
-
+```text
+rusket/
+├── Cargo.toml                  # 2-crate Cargo workspace (edition 2024, MSRV 1.85)
+├── pyproject.toml              # maturin build config pointing at crates/rusket-py
+├── crates/
+│   ├── rusket/                 # Pure-Rust core crate (published to crates.io)
+│   │   ├── Cargo.toml          # Feature flags: mining, recommend, sequential, evaluation, embed, parallel, serde, safetensors, arrow, full
+│   │   ├── README.md           # crates.io README
+│   │   └── src/
+│   │       ├── lib.rs          # Crate root (#![warn(missing_docs)], #![deny(rustdoc::broken_intra_doc_links)])
+│   │       ├── data/           # CsrMatrix, CsrView, DenseView, Transactions, Sequences
+│   │       ├── math/           # SIMD dot/norm/dist, RNG, activations, scoring helpers
+│   │       ├── mining/         # FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM/EFIM, PrefixSpan, Rules, StreamingMiner
+│   │       ├── recommend/      # ALS (CG/Cholesky/eALS/Anderson), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased
+│   │       ├── sequential/     # FPMC, SASRec/gSASRec, BERT4Rec (full Rust backprop transformer)
+│   │       ├── evaluation/     # Ranking metrics, splits, cross-validation, multi-stage Pipeline
+│   │       ├── embed/          # PCA, IncrementalPCA, PaCMAP, NN-Descent, ANN index (HNSW/random-projection)
+│   │       ├── io/             # Portable .rusket safetensors + manifest.json serialization
+│   │       └── arrow/          # Zero-copy Arrow array ingestion (feature = "arrow")
+│   └── rusket-py/              # PyO3 cdylib extension module (rusket._rusket)
+│       ├── Cargo.toml
+│       └── src/                # Thin Python bindings & PyCapsule bridge
+├── rusket/                     # Python public API (PEP 562 lazy imports)
+│   ├── __init__.py             # Public exports & lazy loader
+│   ├── _rusket.pyi             # Type stubs for the Rust extension
+│   ├── _internal/              # Validation, config, similarity, analytics helpers
+│   ├── miners/                 # FPGrowth, Eclat, FIN, NegFIN, LCM, HUPM, PrefixSpan, FPMiner
+│   ├── recommenders/           # ALS, eALS, BPR, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, SVD, LightGCN, FM, NMF, ContentBased, Hybrid, Rules
+│   ├── sequential/             # FPMC, SASRec, BERT4Rec
+│   ├── evaluation/             # evaluate, splits, cross_validate, optuna_optimize, Pipeline
+│   ├── export/                 # .rusket/pickle export, ANN/FAISS, hybrid embeddings, vector DBs, MLflow
+│   ├── integrations/           # PySpark (applyInArrow), CUDA/GPU scoring backends
+│   ├── model/                  # BaseModel, Miner, ImplicitRecommender, SequentialRecommender, persistence
+│   └── viz/                    # PCA, IncrementalPCA, PaCMAP, NetworkX graph export
+├── docs/                       # Zensical Markdown documentation
+├── examples/                   # Numbered runnable Python examples (01–15)
+├── benchmarks/                 # Benchmark suite (vs mlxtend, implicit, LibRecommender, PySpark)
+└── tests/                      # pytest + hypothesis suite
 ```
+
+---
+
+## Data Flow & Arrow PyCapsule Zero-Copy Bridge
+
+```mermaid
+flowchart TD
+    A["Python Caller<br/>(Pandas 3.0+, Polars, PyArrow, DuckDB, PySpark, NumPy, SciPy CSR)"] --> B{"Input Bridge"}
+    B -->|Arrow PyCapsule| C["rusket._rusket Table<br/>(Zero-copy arrow-rs views)"]
+    B -->|Dense NumPy / Polars| D["DenseView&lt;u8&gt;<br/>(C-contiguous buffer)"]
+    B -->|Sparse SciPy / Pandas| E["CsrView&lt;i32/f32&gt;<br/>(indptr, indices, data)"]
+    C --> F["crates/rusket<br/>(Pure-Rust engine, GIL released)"]
+    D --> F
+    E --> F
+    F --> G["Rayon parallel kernels + SIMD"]
+    G --> H["Results / Embeddings / Top-K<br/>(Arrow / NumPy / Pandas / Polars)"]
+```
+
+- **Arrow PyCapsule interop:** Any dataframe or record batch implementing `__arrow_c_stream__` or `__arrow_c_array__` (Pandas 3.0+, Polars, PyArrow, DuckDB, PySpark Arrow batches) can cross the Python–Rust boundary with zero copying via `rusket.Table` / `arrow-rs`.
+- **Direct CSR fast path:** Passing a `scipy.sparse.csr_matrix` (or building `CsrMatrix` directly in Rust) skips dense allocation and DataFrame conversion entirely.
+- **GIL release:** All compute-intensive mining, training, and batch scoring loops execute in Rust with the Python GIL released, scaling across CPU cores with Rayon.
+
+---
+
+## Portable `.rusket` Model Format (Safetensors)
+
+Models saved via the portable `.rusket` directory format (`feature = "safetensors"` in Rust) store:
+
+- `manifest.json` — format version, producer version, canonical model type, dimensions, bias flags, and metadata.
+- `tensors.safetensors` — raw little-endian `f32` factor and bias tensors (zero-copy `bytemuck` casting).
+
+This format is **byte-identical between Rust and Python**, enabling:
+- **Zero-pickle security** for production deployments.
+- **Cross-language interchange** (train in Python, serve in pure Rust, or vice versa).
+- **Memory-mapped serving** directly from `safetensors`.
+
+---
+
+## Algorithm Suite
+
+### Pattern Mining (`mining`)
+| Algorithm | Description |
+|---|---|
+| **FP-Growth** | Arena-allocated FP-Tree with Rayon parallel conditional mining |
+| **Eclat** | Vertical `Vec<u64>` bitsets with hardware `popcnt` & early-exit scratch buffers |
+| **FIN / NegFIN** | Node-list / N-list intersection mining for dense transaction datasets |
+| **LCM** | Linear-time Closed itemset Mining |
+| **HUPM (EFIM)** | High-Utility Pattern Mining for profit-weighted baskets |
+| **PrefixSpan** | Sequential pattern mining over ordered event logs |
+| **StreamingMiner / FPMiner** | Out-of-core chunked accumulator for billion-row event logs |
+| **Association Rules** | 12 metrics (support, confidence, lift, conviction, Zhang's, Jaccard, Kulczynski, etc.) |
+
+### Recommenders (`recommend` & `sequential`)
+| Category | Algorithms |
+|---|---|
+| **Matrix Factorization** | **ALS** (CG, Cholesky, eALS, Anderson acceleration), **BPR**, **FunkSVD**, **SVD++**, **NMF** |
+| **SOTA Linear / Graph** | **EASE**, **RP3Beta** (3-step bipartite random walk), **ELSA** (scalable linear autoencoder), **SANSA** (sparse incomplete Cholesky autoencoder), **GFCF** (graph filter collaborative filtering) |
+| **Neighborhood & Graph** | **ItemKNN**, **UserKNN** (BM25, TF-IDF, Cosine, Count), **LightGCN** (with InfoNCE SSL) |
+| **Context & Hybrid** | **FM** (Factorization Machines), **ContentBased** (TF-IDF cosine), **HybridRecommender**, **RuleBasedRecommender**, **PopularityRecommender** |
+| **Sequential (real Rust backprop)** | **FPMC**, **SASRec / gSASRec**, **BERT4Rec** (causal/bidirectional self-attention transformer with full backprop in Rust) |
+
+### Embeddings & Retrieval (`embed`)
+- **PCA** (exact, covariance, randomized) and **IncrementalPCA**
+- **PaCMAP** (Pairwise Controlled Manifold Approximation and Projection)
+- **NN-Descent** approximate k-NN graph construction
+- **ANN Index** (native Rust HNSW / random-projection forest, zero dependencies) plus optional **FAISS** wrapper
+
+---
+
+## Class Hierarchy & API Conventions (Python)
+
+```text
 BaseModel (ABC)
-├── Miner ─── FPGrowth, Eclat, FIN, LCM, FPGrowth (+ RuleMinerMixin)
+├── Miner ─── FPGrowth, Eclat, FIN, NegFIN, LCM (+ RuleMinerMixin)
 │             PrefixSpan, HUPM (specialized miners)
-├── ImplicitRecommender ─── ALS, BPR, EASE, ItemKNN, SVD, LightGCN
-├── SequentialRecommender ─── FPMC, SASRec
+├── ImplicitRecommender ─── ALS, eALS, BPR, EASE, RP3Beta, ELSA, SANSA, GFCF,
+│                           ItemKNN, UserKNN, SVD, LightGCN, NMF
+├── SequentialRecommender ─── FPMC, SASRec, BERT4Rec
 └── FM (standalone, uses explicit feature matrices)
 ```
 
-### Common conventions
-
 | Convention | Rule |
 |---|---|
-| `from_transactions(data, transaction_col, item_col, verbose, **kwargs)` | Class method on every class. **Does NOT auto-fit.** Call `.fit()` explicitly on recommenders. |
-| `from_pandas()`, `from_polars()`, `from_spark()` | Aliases delegating to `from_transactions()` |
-| `fit(**args)` | Sklearn-compatible. Required after `from_transactions()` for recommenders. |
-| `predict(**args)` | Sklearn-compatible alias for `recommend_items()` (recommenders) or `mine()` (miners). |
-| `verbose: int` | `0` = silent, `1`+ = progress logs |
-| `seed: int` | Random-seed parameter (never `random_state`) |
-| `fitted: bool` | Attribute set to `True` after `.fit()` |
-| `__repr__` | Every class has a `__repr__` showing key hyperparameters |
-| Docstrings | NumPy-style (`Parameters`, `Returns`, `Raises`) |
-
-### Miner interface
-
-```python
-miner = FPGrowth.from_transactions(df, transaction_col="tid", item_col="item")
-freq  = miner.mine()                        # → pd.DataFrame (support, itemsets)
-rules = miner.association_rules()            # → pd.DataFrame (metrics)
-recs  = miner.recommend_for_cart(items, n=5) # → list[Any]
-```
-
-### Recommender interface
-
-```python
-# from_transactions() configures the model but does NOT fit
-model = ALS.from_transactions(df, user_col="user", item_col="item", factors=64).fit()
-ids, scores = model.recommend_items(user_id=0, n=10, exclude_seen=True)
-```
-
-| Method | Available on |
-|---|---|
-| `fit(interactions=None)` | All recommenders — accepts sparse matrix or uses data from `from_transactions()` |
-| `predict(user_id, item_id)` | SVD (rating prediction); others: alias for `recommend_items()` |
-| `recommend_items(user_id, n, exclude_seen)` | All recommenders |
-| `recommend_users(item_id, n)` | ALS, SVD (others raise `NotImplementedError`) |
-| `batch_recommend(n, exclude_seen, format)` | ALS, SVD — ALS additionally accepts `exclude` (explicit per-user exclusion mask, wider than `exclude_seen`) |
-| `user_factors` / `item_factors` | ALS, BPR, SVD, LightGCN |
-| `from_factors(user_factors, item_factors, ...)` | ALS only — builds a scoring-only model (no `fit()`) from factors computed elsewhere |
-
-### Sequential recommenders (FPMC, SASRec)
-
-Work on ordered sequences. SASRec also accepts ad-hoc sequences:
-
-```python
-model = SASRec.from_transactions(df, user_col="user", item_col="item", timestamp_col="ts").fit()
-ids, scores = model.recommend_items([1, 2, 3], n=10)
-```
+| `from_transactions(data, ...)` | Class method on miners and recommenders. **Does NOT auto-fit recommenders** — always chain `.fit()`. |
+| `from_pandas()` / `from_polars()` / `from_spark()` / `from_arrow()` | Typed convenience wrappers delegating to `from_transactions()` |
+| `verbose: int` | `0` = silent, `1+` = progress logs |
+| `seed: int` | Deterministic RNG seed (never `random_state`) |
+| `fitted: bool` | Set to `True` after `.fit()` or `.mine()` |
+| `export_item_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
+| `timestamp_col` | Ordered timestamp column for `SequentialRecommender` (`FPMC`, `SASRec`, `BERT4Rec`) |
 
 ---
 
-## Repository layout
-
-```
-rusket/
-├── src/                          # Rust (PyO3)
-│   ├── lib.rs                    # Module root — exports to Python
-│   ├── fpgrowth.rs               # FP-Tree + FP-Growth algorithm
-│   ├── association_rules.rs      # Rule generation + 12 metrics
-│   └── common.rs                 # Shared helpers
-├── python/
-│   ├── rusket/                  # Primary Python package (pyproject.toml name)
-│   │   ├── __init__.py
-│   │   ├── fpgrowth.py           # Dispatch + numpy conversion
-│   │   ├── association_rules.py  # Label mapping + Rust call
-│   │   └── _validation.py        # Input validation helpers
-│   └── fpgrowth_pyo3/            # Legacy compat package
-│       └── ...
-└── tests/
-    ├── conftest.py
-    ├── test_fpbase.py            # Shared base test classes
-    ├── test_fpgrowth.py          # FP-Growth tests
-    ├── test_association_rules.py # Association rules tests
-    └── test_benchmark.py         # Performance benchmarks
-```
-
----
-
-## Data flow
-
-```mermaid
-graph TD
-    classDef python fill:#4B8BBE,stroke:#306998,stroke-width:2px,color:white;
-    classDef rust fill:#DEA584,stroke:#000,stroke-width:2px,color:black;
-    classDef data fill:#FFD43B,stroke:#306998,stroke-width:2px,color:black;
-
-    A["Python Caller<br/>rusket.mine(df)"]:::python --> B{"Input Data Type"}:::python
-
-    B -->|Dense Pandas| C["C-Contiguous Array<br/>(uint8)"]:::data
-    B -->|Sparse Pandas| D["CSR Matrix<br/>(indptr, indices)"]:::data
-    B -->|Polars| E["Numpy View<br/>(Zero-copy)"]:::data
-
-    C --> F["Rust FFI<br/>fpgrowth_from_dense"]:::rust
-    D --> G["Rust FFI<br/>fpgrowth_from_csr"]:::rust
-    E --> F
-
-    F --> H["Tree Construction<br/>(Single Pass)"]:::rust
-    G --> H
-
-    H --> I["Recursive Mining<br/>(Rayon Parallel)"]:::rust
-    I --> J["Raw Vectors<br/>Vec<(count, Vec<usize>)>"]:::data
-
-    J --> K["Python Transformation<br/>Build pd.DataFrame"]:::python
-```
-
----
-
-## FP-Growth algorithm
-
-The Rust implementation follows the classic Han et al. (2000) FP-Growth algorithm:
-
-1. **Header table scan** — count item frequencies; prune items below `min_count`.
-2. **FP-Tree construction** — single-pass over transactions; compress into a prefix-tree structure.
-3. **Recursive mining** — for each frequent item, extract the conditional pattern base, build a conditional FP-Tree, and mine it recursively.
-4. **Output** — each leaf path materialises as one frequent itemset `(count, items)`.
-
-### Dispatch paths
-
-| Path | Rust function | Input shape | Notes |
-|---|---|---|---|
-| Dense pandas | `fpgrowth_from_dense` | `[n_rows × n_cols]` uint8 | Contiguous C array |
-| Sparse pandas | `fpgrowth_from_csr` | CSR `indptr + indices` | Zero-copy scipy CSR |
-| Polars | `fpgrowth_from_dense` | same as dense | Arrow → NumPy view |
-
----
-
-## Association rules
-
-Rule generation is vectorised in Rust:
-
-1. For each frequent itemset of length ≥ 2, enumerate all non-empty antecedent / consequent splits.
-2. Look up antecedent and consequent supports from a pre-built hash map.
-3. Compute all 12 metrics in a single pass; filter by `(metric, min_threshold)`.
-4. Return raw integer index lists to Python; Python maps back to column names / tuples.
-
----
-
-## Building from source
+## Building from Source
 
 ```bash
-# Prerequisites: Rust 1.83+, Python 3.10+, uv
+# Prerequisites: Rust 1.85+, Python 3.10+, uv
 rustup update
 uv sync
 
-# Debug build (fast compile, slower runtime)
-uv run maturin develop
+# Fast pure-Rust check (default crate in workspace)
+cargo check
+cargo test
 
-# Release build (optimised)
+# Build PyO3 extension into .venv (release mode)
 uv run maturin develop --release
 
-# Type checking
-uv run basedpyright
-
-# Tests
+# Python tests, lint, and type checking
 uv run pytest tests/ -x -q
-
-# Cargo lint
-cargo check
-cargo clippy
+uv run ruff check rusket/ tests/ examples/
+uv run basedpyright
 ```
 
 
@@ -3842,13 +5812,15 @@ suggestions = model.recommend_items(basket_contents, n=3)
 ## Billion-Scale Streaming
 
 ```python
+import pyarrow.parquet as pq
 from rusket import FPMiner
 
 miner = FPMiner(n_items=500_000)
 
-for chunk in pd.read_parquet("sales_fact.parquet", chunksize=10_000_000):
-    txn  = chunk["receipt_id"].to_numpy(dtype="int64")
-    item = chunk["product_idx"].to_numpy(dtype="int32")
+parquet_file = pq.ParquetFile("sales_fact.parquet")
+for batch in parquet_file.iter_batches(batch_size=10_000_000, columns=["receipt_id", "product_idx"]):
+    txn = batch.column("receipt_id").to_numpy(zero_copy_only=False).astype("int64", copy=False)
+    item = batch.column("product_idx").to_numpy(zero_copy_only=False).astype("int32", copy=False)
     miner.add_chunk(txn, item)
 
 freq  = miner.mine(min_support=0.001, max_len=3)

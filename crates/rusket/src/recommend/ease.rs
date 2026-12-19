@@ -26,9 +26,7 @@ pub struct Ease {
 
 impl Default for Ease {
     fn default() -> Self {
-        Self {
-            regularization: 500.0,
-        }
+        Self { regularization: 500.0 }
     }
 }
 
@@ -50,9 +48,7 @@ impl Ease {
     /// factor an `n_users x n_users` matrix instead of `n_items x n_items`.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<EaseModel> {
         if !self.regularization.is_finite() || self.regularization <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and > 0".into()));
         }
         let n_users = interactions.n_rows();
         let n_items = interactions.n_cols();
@@ -124,18 +120,13 @@ fn chol_solve_inplace(mat: &mut Mat<f64>, rhs: &mut Mat<f64>) -> Result<()> {
     #[cfg(not(feature = "parallel"))]
     let par = Par::Seq;
 
-    let req = cholesky_in_place_scratch::<f64>(n, par, Default::default())
-        .or(solve_in_place_scratch::<f64>(n, m, par));
+    let req = cholesky_in_place_scratch::<f64>(n, par, Default::default()).or(solve_in_place_scratch::<f64>(n, m, par));
     let mut mem = MemBuffer::new(req);
     let stack = MemStack::new(&mut mem);
 
-    cholesky_in_place(mat.as_mut(), Default::default(), par, stack, Default::default()).map_err(
-        |_| {
-            Error::NumericalFailure(
-                "EASE Cholesky factorization failed: matrix is not positive definite".into(),
-            )
-        },
-    )?;
+    cholesky_in_place(mat.as_mut(), Default::default(), par, stack, Default::default()).map_err(|_| {
+        Error::NumericalFailure("EASE Cholesky factorization failed: matrix is not positive definite".into())
+    })?;
     solve_in_place_with_conj(mat.as_ref(), Conj::No, rhs.as_mut(), par, stack);
     Ok(())
 }
@@ -216,14 +207,7 @@ fn compute_precision_woodbury(interactions: &CsrView<'_>, lam: f64) -> Result<Ma
     for i in 0..n_items {
         p_mat[(i, i)] = inv_lam;
     }
-    matmul(
-        p_mat.as_mut(),
-        Accum::Add,
-        x.transpose(),
-        z.as_ref(),
-        -inv_lam,
-        par,
-    );
+    matmul(p_mat.as_mut(), Accum::Add, x.transpose(), z.as_ref(), -inv_lam, par);
     Ok(p_mat)
 }
 

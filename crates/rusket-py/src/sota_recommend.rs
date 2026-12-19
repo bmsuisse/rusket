@@ -1,6 +1,8 @@
 //! PyO3 bindings for SOTA recommenders: `RP3Beta`, `ELSA`, `SANSA`, and `GFCF`.
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::data::{CsrMatrix, CsrView};
@@ -189,7 +191,11 @@ pub fn rp3beta_recommend_items<'py>(
     )
     .into_py_result()?;
     let (u_idx, u_val) = fit_view.row(user_id).into_py_result()?;
-    let exc = exclude_row(slice1(&exc_indptr, "exc_indptr")?, slice1(&exc_indices, "exc_indices")?, user_id);
+    let exc = exclude_row(
+        slice1(&exc_indptr, "exc_indptr")?,
+        slice1(&exc_indices, "exc_indices")?,
+        user_id,
+    );
     let (ids, scores) = py
         .detach(|| model.recommend_items(u_idx, u_val, n, exc))
         .into_py_result()?;
@@ -327,7 +333,11 @@ pub fn elsa_recommend_items<'py>(
     )
     .into_py_result()?;
     let (u_idx, u_val) = fit_view.row(user_id).into_py_result()?;
-    let exc = exclude_row(slice1(&exc_indptr, "exc_indptr")?, slice1(&exc_indices, "exc_indices")?, user_id);
+    let exc = exclude_row(
+        slice1(&exc_indptr, "exc_indptr")?,
+        slice1(&exc_indices, "exc_indices")?,
+        user_id,
+    );
     let (ids, scores) = py
         .detach(|| model.recommend_items(u_idx, u_val, n, exc))
         .into_py_result()?;
@@ -503,7 +513,11 @@ pub fn sansa_recommend_items<'py>(
     )
     .into_py_result()?;
     let (u_idx, u_val) = fit_view.row(user_id).into_py_result()?;
-    let exc = exclude_row(slice1(&exc_indptr, "exc_indptr")?, slice1(&exc_indices, "exc_indices")?, user_id);
+    let exc = exclude_row(
+        slice1(&exc_indptr, "exc_indptr")?,
+        slice1(&exc_indices, "exc_indices")?,
+        user_id,
+    );
     let (ids, scores) = py
         .detach(|| model.recommend_items(u_idx, u_val, n, exc))
         .into_py_result()?;
@@ -719,7 +733,11 @@ pub fn gfcf_recommend_items<'py>(
     )
     .into_py_result()?;
     let (u_idx, u_val) = fit_view.row(user_id).into_py_result()?;
-    let exc = exclude_row(slice1(&exc_indptr, "exc_indptr")?, slice1(&exc_indices, "exc_indices")?, user_id);
+    let exc = exclude_row(
+        slice1(&exc_indptr, "exc_indptr")?,
+        slice1(&exc_indices, "exc_indices")?,
+        user_id,
+    );
     let (ids, scores) = py
         .detach(|| model.recommend_items(u_idx, u_val, n, exc))
         .into_py_result()?;

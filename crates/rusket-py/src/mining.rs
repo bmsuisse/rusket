@@ -6,8 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::data::Transactions;
 use rusket::mining::{
-    AssociationRules, Eclat, Efim, Fin, FpGrowth, FrequentItemsets, Lcm, NegFin, PrefixSpan,
-    StreamingMiner,
+    AssociationRules, Eclat, Efim, Fin, FpGrowth, FrequentItemsets, Lcm, NegFin, PrefixSpan, StreamingMiner,
 };
 
 use crate::arrow_ffi::{import_stream, read_int_column};
@@ -64,12 +63,7 @@ pub fn fpgrowth_from_dense<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_dense_py(data)?;
     let fi = py
-        .detach(|| {
-            FpGrowth::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| FpGrowth::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -94,12 +88,7 @@ pub fn fpgrowth_from_csr<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
     let fi = py
-        .detach(|| {
-            FpGrowth::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| FpGrowth::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -122,12 +111,7 @@ pub fn eclat_from_dense<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_dense_py(data)?;
     let fi = py
-        .detach(|| {
-            Eclat::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Eclat::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -152,12 +136,7 @@ pub fn eclat_from_csr<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
     let fi = py
-        .detach(|| {
-            Eclat::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Eclat::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -180,12 +159,7 @@ pub fn fin_from_dense<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_dense_py(data)?;
     let fi = py
-        .detach(|| {
-            Fin::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Fin::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -210,12 +184,7 @@ pub fn fin_from_csr<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
     let fi = py
-        .detach(|| {
-            Fin::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Fin::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -238,12 +207,7 @@ pub fn negfin_from_dense<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_dense_py(data)?;
     let fi = py
-        .detach(|| {
-            NegFin::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| NegFin::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -268,12 +232,7 @@ pub fn negfin_from_csr<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
     let fi = py
-        .detach(|| {
-            NegFin::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| NegFin::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -296,12 +255,7 @@ pub fn lcm_from_dense<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_dense_py(data)?;
     let fi = py
-        .detach(|| {
-            Lcm::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Lcm::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -326,12 +280,7 @@ pub fn lcm_from_csr<'py>(
 ) -> PyResult<FlatMiningOutput<'py>> {
     let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
     let fi = py
-        .detach(|| {
-            Lcm::new()
-                .min_count(min_count)
-                .max_len(max_len)
-                .mine(&txns)
-        })
+        .detach(|| Lcm::new().min_count(min_count).max_len(max_len).mine(&txns))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -421,11 +370,7 @@ pub fn prefixspan_mine_py<'py>(
     let ip = slice1(&indptr, "indptr")?;
     let ix = slice1(&indices, "indices")?;
     let fi = py
-        .detach(|| {
-            PrefixSpan::new(min_count)
-                .max_len(max_len)
-                .mine_csr(ip, ix)
-        })
+        .detach(|| PrefixSpan::new(min_count).max_len(max_len).mine_csr(ip, ix))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
@@ -464,9 +409,7 @@ pub fn hupm_mine_py(
                 .zip(utils_f64.iter())
                 .map(|(it, ut)| (it.as_slice(), ut.as_slice()))
                 .collect();
-            Efim::new(min_utility as f64)
-                .max_len(max_len)
-                .mine(&txns)
+            Efim::new(min_utility as f64).max_len(max_len).mine(&txns)
         })
         .map_err(|e| {
             let msg = e.to_string();
@@ -496,11 +439,7 @@ pub struct FPMiner {
 impl FPMiner {
     #[new]
     #[pyo3(signature = (n_items, max_ram_mb=None, hint_n_transactions=None))]
-    pub fn new(
-        n_items: usize,
-        max_ram_mb: Option<usize>,
-        hint_n_transactions: Option<usize>,
-    ) -> Self {
+    pub fn new(n_items: usize, max_ram_mb: Option<usize>, hint_n_transactions: Option<usize>) -> Self {
         Self {
             inner: StreamingMiner::new(n_items, max_ram_mb, hint_n_transactions),
         }
@@ -518,12 +457,7 @@ impl FPMiner {
 
     /// Ingest any Arrow PyCapsule stream (`__arrow_c_stream__`) directly into the accumulator.
     #[pyo3(signature = (stream_obj, txn_col, item_col))]
-    pub fn add_arrow_stream(
-        &mut self,
-        stream_obj: &Bound<'_, PyAny>,
-        txn_col: &str,
-        item_col: &str,
-    ) -> PyResult<()> {
+    pub fn add_arrow_stream(&mut self, stream_obj: &Bound<'_, PyAny>, txn_col: &str, item_col: &str) -> PyResult<()> {
         let reader = import_stream(stream_obj)?;
         let schema = reader.schema();
         let txn_idx = schema
@@ -579,13 +513,13 @@ impl FPMiner {
         let fi = py
             .detach(|| self.inner.mine_fpgrowth(min_support, max_len))
             .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
+                let msg = e.to_string();
+                if msg.contains("missing support") {
+                    pyo3::exceptions::PyKeyError::new_err(msg)
+                } else {
+                    crate::errors::to_py_err(e)
+                }
+            })?;
         let n_txn = fi.n_transactions as usize;
         let (c, o, i) = flat_to_py(py, fi);
         Ok((n_txn, c, o, i))
@@ -598,9 +532,7 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py
-            .detach(|| self.inner.mine_eclat(min_support, max_len))
-            .map_err(|e| {
+        let fi = py.detach(|| self.inner.mine_eclat(min_support, max_len)).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
                 pyo3::exceptions::PyKeyError::new_err(msg)
@@ -620,9 +552,7 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py
-            .detach(|| self.inner.mine_fin(min_support, max_len))
-            .map_err(|e| {
+        let fi = py.detach(|| self.inner.mine_fin(min_support, max_len)).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
                 pyo3::exceptions::PyKeyError::new_err(msg)
@@ -645,13 +575,13 @@ impl FPMiner {
         let fi = py
             .detach(|| self.inner.mine_negfin(min_support, max_len))
             .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
+                let msg = e.to_string();
+                if msg.contains("missing support") {
+                    pyo3::exceptions::PyKeyError::new_err(msg)
+                } else {
+                    crate::errors::to_py_err(e)
+                }
+            })?;
         let n_txn = fi.n_transactions as usize;
         let (c, o, i) = flat_to_py(py, fi);
         Ok((n_txn, c, o, i))
@@ -664,9 +594,7 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py
-            .detach(|| self.inner.mine_lcm(min_support, max_len))
-            .map_err(|e| {
+        let fi = py.detach(|| self.inner.mine_lcm(min_support, max_len)).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("missing support") {
                 pyo3::exceptions::PyKeyError::new_err(msg)

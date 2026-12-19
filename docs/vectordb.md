@@ -500,7 +500,6 @@ Meilisearch excels at combining **keyword search with vector similarity** in a s
 ```python
 import rusket
 import meilisearch
-from rusket import MeilisearchVectorStore
 
 als = rusket.ALS(factors=64).fit(interactions)
 client = meilisearch.Client("http://localhost:7700", "masterKey")
@@ -513,10 +512,10 @@ index.update_settings({
     "sortableAttributes": ["price", "popularity"],
 })
 
-# Export with rich metadata
-store = MeilisearchVectorStore(client)
-store.upload(
+# Export with rich metadata (backend auto-detected from client)
+rusket.export_vectors(
     als.item_factors,
+    client=client,
     collection_name="products",
     ids=product_ids,
     payloads=[
@@ -705,10 +704,8 @@ cursor.execute("""
 """)
 conn.commit()
 
-# Export embeddings
-from rusket import PgVectorStore
-store = PgVectorStore(conn)
-store.upload(als.item_factors, collection_name="item_embeddings", ids=item_ids)
+# Export embeddings (backend auto-detected from psycopg2 connection)
+rusket.export_vectors(als.item_factors, client=conn, collection_name="item_embeddings", ids=item_ids)
 ```
 
 #### Personalised Recommendations (SQL)

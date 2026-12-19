@@ -75,9 +75,7 @@ impl Nmf {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
 
         let data = interactions.data();
@@ -214,15 +212,7 @@ impl Nmf {
     }
 }
 
-fn spmm_csr_dense(
-    indptr: &[i64],
-    indices: &[i32],
-    data: &[f32],
-    n_rows: usize,
-    b: &[f32],
-    k: usize,
-    out: &mut [f32],
-) {
+fn spmm_csr_dense(indptr: &[i64], indices: &[i32], data: &[f32], n_rows: usize, b: &[f32], k: usize, out: &mut [f32]) {
     out.fill(0.0);
     for r in 0..n_rows {
         let s = indptr[r] as usize;
@@ -302,11 +292,7 @@ impl NmfModel {
     }
 
     /// Batch-recommend top-`n` items for all users.
-    pub fn recommend_all(
-        &self,
-        n: usize,
-        exclude: Option<&CsrView<'_>>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
+    pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
         let (exc_ip, exc_ix) = match exclude {
             Some(csr) => (Some(csr.indptr()), Some(csr.indices())),
             None => (None, None),

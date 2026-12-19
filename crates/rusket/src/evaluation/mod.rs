@@ -6,15 +6,11 @@ pub mod pipeline;
 pub mod splitting;
 
 pub use cross_validate::{
-    build_cv_folds, cross_validate_with, CvConfig, CvConfigResult, CvFold, CvFoldScores, CvMetric,
-    CvResult, FittedFactors, FoldCallback,
+    CvConfig, CvConfigResult, CvFold, CvFoldScores, CvMetric, CvResult, FittedFactors, FoldCallback, build_cv_folds,
+    cross_validate_with,
 };
-pub use metrics::{
-    hit_rate_at_k, metrics_batch, ndcg_at_k, precision_at_k, recall_at_k, BatchMetrics,
-};
-pub use pipeline::{
-    pipeline_batch_recommend, MergeStrategy, PipelineResult, RerankerFactors, RetrieverFactors,
-};
+pub use metrics::{BatchMetrics, hit_rate_at_k, metrics_batch, ndcg_at_k, precision_at_k, recall_at_k};
+pub use pipeline::{MergeStrategy, PipelineResult, RerankerFactors, RetrieverFactors, pipeline_batch_recommend};
 pub use splitting::{leave_one_out, train_test_split};
 
 #[cfg(test)]
@@ -65,7 +61,12 @@ mod tests {
 
         // Leave-one-out preserves full i64 precision beyond f32 mantissa.
         let users = [0, 0, 0, 1];
-        let ts = [1_700_000_000_000_000i64, 1_700_000_000_000_002, 1_700_000_000_000_001, 42];
+        let ts = [
+            1_700_000_000_000_000i64,
+            1_700_000_000_000_002,
+            1_700_000_000_000_001,
+            42,
+        ];
         let loo = leave_one_out(&users, Some(&ts), 0).unwrap();
         assert_eq!(loo, vec![false, true, false, false]);
 
@@ -122,19 +123,21 @@ mod tests {
         assert!((res.scores[0] - expected_rrf).abs() < 1e-6);
         assert!((res.scores[1] - expected_rrf).abs() < 1e-6);
 
-        assert!(pipeline_batch_recommend(
-            &[r1],
-            3,
-            None,
-            2,
-            4,
-            MergeStrategy::Rrf { k: -1.0 },
-            None,
-            None,
-            None,
-            1024,
-        )
-        .is_err());
+        assert!(
+            pipeline_batch_recommend(
+                &[r1],
+                3,
+                None,
+                2,
+                4,
+                MergeStrategy::Rrf { k: -1.0 },
+                None,
+                None,
+                None,
+                1024,
+            )
+            .is_err()
+        );
     }
 
     #[test]

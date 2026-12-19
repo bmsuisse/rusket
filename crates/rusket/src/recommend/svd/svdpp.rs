@@ -89,14 +89,10 @@ impl SvdPp {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
         if !self.regularization.is_finite() || self.regularization < 0.0 {
-            return Err(Error::InvalidParameter(
-                "regularization must be finite and >= 0".into(),
-            ));
+            return Err(Error::InvalidParameter("regularization must be finite and >= 0".into()));
         }
 
         let n_users = ratings.n_rows();
@@ -183,10 +179,7 @@ impl SvdPp {
                         qi_old[f] = item_factors[i_off + f];
                     }
 
-                    let pred = global_mean
-                        + user_biases[u]
-                        + item_biases[i]
-                        + simd::dot(&pu_eff, &qi_old);
+                    let pred = global_mean + user_biases[u] + item_biases[i] + simd::dot(&pu_eff, &qi_old);
                     let err = r - pred;
                     sse += (err as f64) * (err as f64);
 
@@ -386,10 +379,7 @@ impl SvdPpModel {
             for (&i_raw, &r) in hist.iter().zip(vals.iter()) {
                 let i = i_raw as usize;
                 let qi = &self.item_factors[i * k..(i + 1) * k];
-                let pred = self.global_mean
-                    + self.user_biases[u]
-                    + self.item_biases[i]
-                    + simd::dot(&u_vec, qi);
+                let pred = self.global_mean + self.user_biases[u] + self.item_biases[i] + simd::dot(&u_vec, qi);
                 let err = r as f64 - pred as f64;
                 sse += err * err;
             }

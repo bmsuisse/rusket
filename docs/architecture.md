@@ -1,182 +1,163 @@
 # Architecture
 
-How rusket relies on Rust, PyO3, and Rayon for zero-copy, zero-allocation Python bindings.
+`rusket` is built as a **2-crate Cargo workspace** separating the pure-Rust algorithmic core from the thin Python/PyO3 bindings:
 
-rusket is structured as a thin Python layer over a Rust core, compiled as a native extension module via [PyO3](https://pyo3.rs) and [maturin](https://github.com/PyO3/maturin).
+- **`crates/rusket`** — pure-Rust library (`no` Python, `no` PyO3, `no` global allocator). Published independently to [crates.io](https://crates.io/crates/rusket). Feature flags let downstream Rust consumers compile only the algorithm families they need.
+- **`crates/rusket-py`** — thin PyO3 + maturin extension module (`rusket._rusket`). Handles Python GIL release, Arrow PyCapsule zero-copy ingestion, `mimalloc` allocator setup (`fast-allocator` feature), and Python exception mapping.
+- **`rusket/`** — lightweight Python package with PEP 562 lazy imports (`import rusket` stays fast and has zero required runtime dependencies).
 
-## Class hierarchy & API conventions
+---
 
-rusket has two class families: **Miners** (frequent pattern discovery) and **Recommenders** (collaborative filtering). All share common API patterns.
+## Workspace layout
 
-### Base classes
-
+```text
+rusket/
+├── Cargo.toml                  # 2-crate Cargo workspace (edition 2024, MSRV 1.85)
+├── pyproject.toml              # maturin build config pointing at crates/rusket-py
+├── crates/
+│   ├── rusket/                 # Pure-Rust core crate (published to crates.io)
+│   │   ├── Cargo.toml          # Feature flags: mining, recommend, sequential, evaluation, embed, parallel, serde, safetensors, arrow, full
+│   │   ├── README.md           # crates.io README
+│   │   └── src/
+│   │       ├── lib.rs          # Crate root (#![warn(missing_docs)], #![deny(rustdoc::broken_intra_doc_links)])
+│   │       ├── data/           # CsrMatrix, CsrView, DenseView, Transactions, Sequences
+│   │       ├── math/           # SIMD dot/norm/dist, RNG, activations, scoring helpers
+│   │       ├── mining/         # FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM/EFIM, PrefixSpan, Rules, StreamingMiner
+│   │       ├── recommend/      # ALS (CG/Cholesky/eALS/Anderson), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased
+│   │       ├── sequential/     # FPMC, SASRec/gSASRec, BERT4Rec (full Rust backprop transformer)
+│   │       ├── evaluation/     # Ranking metrics, splits, cross-validation, multi-stage Pipeline
+│   │       ├── embed/          # PCA, IncrementalPCA, PaCMAP, NN-Descent, ANN index (HNSW/random-projection)
+│   │       ├── io/             # Portable .rusket safetensors + manifest.json serialization
+│   │       └── arrow/          # Zero-copy Arrow array ingestion (feature = "arrow")
+│   └── rusket-py/              # PyO3 cdylib extension module (rusket._rusket)
+│       ├── Cargo.toml
+│       └── src/                # Thin Python bindings & PyCapsule bridge
+├── rusket/                     # Python public API (PEP 562 lazy imports)
+│   ├── __init__.py             # Public exports & lazy loader
+│   ├── _rusket.pyi             # Type stubs for the Rust extension
+│   ├── _internal/              # Validation, config, similarity, analytics helpers
+│   ├── miners/                 # FPGrowth, Eclat, FIN, NegFIN, LCM, HUPM, PrefixSpan, FPMiner
+│   ├── recommenders/           # ALS, eALS, BPR, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, SVD, LightGCN, FM, NMF, ContentBased, Hybrid, Rules
+│   ├── sequential/             # FPMC, SASRec, BERT4Rec
+│   ├── evaluation/             # evaluate, splits, cross_validate, optuna_optimize, Pipeline
+│   ├── export/                 # .rusket/pickle export, ANN/FAISS, hybrid embeddings, vector DBs, MLflow
+│   ├── integrations/           # PySpark (applyInArrow), CUDA/GPU scoring backends
+│   ├── model/                  # BaseModel, Miner, ImplicitRecommender, SequentialRecommender, persistence
+│   └── viz/                    # PCA, IncrementalPCA, PaCMAP, NetworkX graph export
+├── docs/                       # Zensical Markdown documentation
+├── examples/                   # Numbered runnable Python examples (01–15)
+├── benchmarks/                 # Benchmark suite (vs mlxtend, implicit, LibRecommender, PySpark)
+└── tests/                      # pytest + hypothesis suite
 ```
+
+---
+
+## Data Flow & Arrow PyCapsule Zero-Copy Bridge
+
+```mermaid
+flowchart TD
+    A["Python Caller<br/>(Pandas 3.0+, Polars, PyArrow, DuckDB, PySpark, NumPy, SciPy CSR)"] --> B{"Input Bridge"}
+    B -->|Arrow PyCapsule| C["rusket._rusket Table<br/>(Zero-copy arrow-rs views)"]
+    B -->|Dense NumPy / Polars| D["DenseView&lt;u8&gt;<br/>(C-contiguous buffer)"]
+    B -->|Sparse SciPy / Pandas| E["CsrView&lt;i32/f32&gt;<br/>(indptr, indices, data)"]
+    C --> F["crates/rusket<br/>(Pure-Rust engine, GIL released)"]
+    D --> F
+    E --> F
+    F --> G["Rayon parallel kernels + SIMD"]
+    G --> H["Results / Embeddings / Top-K<br/>(Arrow / NumPy / Pandas / Polars)"]
+```
+
+- **Arrow PyCapsule interop:** Any dataframe or record batch implementing `__arrow_c_stream__` or `__arrow_c_array__` (Pandas 3.0+, Polars, PyArrow, DuckDB, PySpark Arrow batches) can cross the Python–Rust boundary with zero copying via `rusket.Table` / `arrow-rs`.
+- **Direct CSR fast path:** Passing a `scipy.sparse.csr_matrix` (or building `CsrMatrix` directly in Rust) skips dense allocation and DataFrame conversion entirely.
+- **GIL release:** All compute-intensive mining, training, and batch scoring loops execute in Rust with the Python GIL released, scaling across CPU cores with Rayon.
+
+---
+
+## Portable `.rusket` Model Format (Safetensors)
+
+Models saved via the portable `.rusket` directory format (`feature = "safetensors"` in Rust) store:
+
+- `manifest.json` — format version, producer version, canonical model type, dimensions, bias flags, and metadata.
+- `tensors.safetensors` — raw little-endian `f32` factor and bias tensors (zero-copy `bytemuck` casting).
+
+This format is **byte-identical between Rust and Python**, enabling:
+- **Zero-pickle security** for production deployments.
+- **Cross-language interchange** (train in Python, serve in pure Rust, or vice versa).
+- **Memory-mapped serving** directly from `safetensors`.
+
+---
+
+## Algorithm Suite
+
+### Pattern Mining (`mining`)
+| Algorithm | Description |
+|---|---|
+| **FP-Growth** | Arena-allocated FP-Tree with Rayon parallel conditional mining |
+| **Eclat** | Vertical `Vec<u64>` bitsets with hardware `popcnt` & early-exit scratch buffers |
+| **FIN / NegFIN** | Node-list / N-list intersection mining for dense transaction datasets |
+| **LCM** | Linear-time Closed itemset Mining |
+| **HUPM (EFIM)** | High-Utility Pattern Mining for profit-weighted baskets |
+| **PrefixSpan** | Sequential pattern mining over ordered event logs |
+| **StreamingMiner / FPMiner** | Out-of-core chunked accumulator for billion-row event logs |
+| **Association Rules** | 12 metrics (support, confidence, lift, conviction, Zhang's, Jaccard, Kulczynski, etc.) |
+
+### Recommenders (`recommend` & `sequential`)
+| Category | Algorithms |
+|---|---|
+| **Matrix Factorization** | **ALS** (CG, Cholesky, eALS, Anderson acceleration), **BPR**, **FunkSVD**, **SVD++**, **NMF** |
+| **SOTA Linear / Graph** | **EASE**, **RP3Beta** (3-step bipartite random walk), **ELSA** (scalable linear autoencoder), **SANSA** (sparse incomplete Cholesky autoencoder), **GFCF** (graph filter collaborative filtering) |
+| **Neighborhood & Graph** | **ItemKNN**, **UserKNN** (BM25, TF-IDF, Cosine, Count), **LightGCN** (with InfoNCE SSL) |
+| **Context & Hybrid** | **FM** (Factorization Machines), **ContentBased** (TF-IDF cosine), **HybridRecommender**, **RuleBasedRecommender**, **PopularityRecommender** |
+| **Sequential (real Rust backprop)** | **FPMC**, **SASRec / gSASRec**, **BERT4Rec** (causal/bidirectional self-attention transformer with full backprop in Rust) |
+
+### Embeddings & Retrieval (`embed`)
+- **PCA** (exact, covariance, randomized) and **IncrementalPCA**
+- **PaCMAP** (Pairwise Controlled Manifold Approximation and Projection)
+- **NN-Descent** approximate k-NN graph construction
+- **ANN Index** (native Rust HNSW / random-projection forest, zero dependencies) plus optional **FAISS** wrapper
+
+---
+
+## Class Hierarchy & API Conventions (Python)
+
+```text
 BaseModel (ABC)
-├── Miner ─── FPGrowth, Eclat, FIN, LCM, FPGrowth (+ RuleMinerMixin)
+├── Miner ─── FPGrowth, Eclat, FIN, NegFIN, LCM (+ RuleMinerMixin)
 │             PrefixSpan, HUPM (specialized miners)
-├── ImplicitRecommender ─── ALS, BPR, EASE, ItemKNN, SVD, LightGCN
-├── SequentialRecommender ─── FPMC, SASRec
+├── ImplicitRecommender ─── ALS, eALS, BPR, EASE, RP3Beta, ELSA, SANSA, GFCF,
+│                           ItemKNN, UserKNN, SVD, LightGCN, NMF
+├── SequentialRecommender ─── FPMC, SASRec, BERT4Rec
 └── FM (standalone, uses explicit feature matrices)
 ```
 
-### Common conventions
-
 | Convention | Rule |
 |---|---|
-| `from_transactions(data, transaction_col, item_col, verbose, **kwargs)` | Class method on every class. **Does NOT auto-fit.** Call `.fit()` explicitly on recommenders. |
-| `from_pandas()`, `from_polars()`, `from_spark()` | Aliases delegating to `from_transactions()` |
-| `fit(**args)` | Sklearn-compatible. Required after `from_transactions()` for recommenders. |
-| `predict(**args)` | Sklearn-compatible alias for `recommend_items()` (recommenders) or `mine()` (miners). |
-| `verbose: int` | `0` = silent, `1`+ = progress logs |
-| `seed: int` | Random-seed parameter (never `random_state`) |
-| `fitted: bool` | Attribute set to `True` after `.fit()` |
-| `__repr__` | Every class has a `__repr__` showing key hyperparameters |
-| Docstrings | NumPy-style (`Parameters`, `Returns`, `Raises`) |
-
-### Miner interface
-
-```python
-miner = FPGrowth.from_transactions(df, transaction_col="tid", item_col="item")
-freq  = miner.mine()                        # → pd.DataFrame (support, itemsets)
-rules = miner.association_rules()            # → pd.DataFrame (metrics)
-recs  = miner.recommend_for_cart(items, n=5) # → list[Any]
-```
-
-### Recommender interface
-
-```python
-# from_transactions() configures the model but does NOT fit
-model = ALS.from_transactions(df, user_col="user", item_col="item", factors=64).fit()
-ids, scores = model.recommend_items(user_id=0, n=10, exclude_seen=True)
-```
-
-| Method | Available on |
-|---|---|
-| `fit(interactions=None)` | All recommenders — accepts sparse matrix or uses data from `from_transactions()` |
-| `predict(user_id, item_id)` | SVD (rating prediction); others: alias for `recommend_items()` |
-| `recommend_items(user_id, n, exclude_seen)` | All recommenders |
-| `recommend_users(item_id, n)` | ALS, SVD (others raise `NotImplementedError`) |
-| `batch_recommend(n, exclude_seen, format)` | ALS, SVD — ALS additionally accepts `exclude` (explicit per-user exclusion mask, wider than `exclude_seen`) |
-| `user_factors` / `item_factors` | ALS, BPR, SVD, LightGCN |
-| `from_factors(user_factors, item_factors, ...)` | ALS only — builds a scoring-only model (no `fit()`) from factors computed elsewhere |
-
-### Sequential recommenders (FPMC, SASRec)
-
-Work on ordered sequences. SASRec also accepts ad-hoc sequences:
-
-```python
-model = SASRec.from_transactions(df, user_col="user", item_col="item", timestamp_col="ts").fit()
-ids, scores = model.recommend_items([1, 2, 3], n=10)
-```
+| `from_transactions(data, ...)` | Class method on miners and recommenders. **Does NOT auto-fit recommenders** — always chain `.fit()`. |
+| `from_pandas()` / `from_polars()` / `from_spark()` / `from_arrow()` | Typed convenience wrappers delegating to `from_transactions()` |
+| `verbose: int` | `0` = silent, `1+` = progress logs |
+| `seed: int` | Deterministic RNG seed (never `random_state`) |
+| `fitted: bool` | Set to `True` after `.fit()` or `.mine()` |
+| `export_item_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
+| `timestamp_col` | Ordered timestamp column for `SequentialRecommender` (`FPMC`, `SASRec`, `BERT4Rec`) |
 
 ---
 
-## Repository layout
-
-```
-rusket/
-├── src/                          # Rust (PyO3)
-│   ├── lib.rs                    # Module root — exports to Python
-│   ├── fpgrowth.rs               # FP-Tree + FP-Growth algorithm
-│   ├── association_rules.rs      # Rule generation + 12 metrics
-│   └── common.rs                 # Shared helpers
-├── python/
-│   ├── rusket/                  # Primary Python package (pyproject.toml name)
-│   │   ├── __init__.py
-│   │   ├── fpgrowth.py           # Dispatch + numpy conversion
-│   │   ├── association_rules.py  # Label mapping + Rust call
-│   │   └── _validation.py        # Input validation helpers
-│   └── fpgrowth_pyo3/            # Legacy compat package
-│       └── ...
-└── tests/
-    ├── conftest.py
-    ├── test_fpbase.py            # Shared base test classes
-    ├── test_fpgrowth.py          # FP-Growth tests
-    ├── test_association_rules.py # Association rules tests
-    └── test_benchmark.py         # Performance benchmarks
-```
-
----
-
-## Data flow
-
-```mermaid
-graph TD
-    classDef python fill:#4B8BBE,stroke:#306998,stroke-width:2px,color:white;
-    classDef rust fill:#DEA584,stroke:#000,stroke-width:2px,color:black;
-    classDef data fill:#FFD43B,stroke:#306998,stroke-width:2px,color:black;
-
-    A["Python Caller<br/>rusket.mine(df)"]:::python --> B{"Input Data Type"}:::python
-
-    B -->|Dense Pandas| C["C-Contiguous Array<br/>(uint8)"]:::data
-    B -->|Sparse Pandas| D["CSR Matrix<br/>(indptr, indices)"]:::data
-    B -->|Polars| E["Numpy View<br/>(Zero-copy)"]:::data
-
-    C --> F["Rust FFI<br/>fpgrowth_from_dense"]:::rust
-    D --> G["Rust FFI<br/>fpgrowth_from_csr"]:::rust
-    E --> F
-
-    F --> H["Tree Construction<br/>(Single Pass)"]:::rust
-    G --> H
-
-    H --> I["Recursive Mining<br/>(Rayon Parallel)"]:::rust
-    I --> J["Raw Vectors<br/>Vec<(count, Vec<usize>)>"]:::data
-
-    J --> K["Python Transformation<br/>Build pd.DataFrame"]:::python
-```
-
----
-
-## FP-Growth algorithm
-
-The Rust implementation follows the classic Han et al. (2000) FP-Growth algorithm:
-
-1. **Header table scan** — count item frequencies; prune items below `min_count`.
-2. **FP-Tree construction** — single-pass over transactions; compress into a prefix-tree structure.
-3. **Recursive mining** — for each frequent item, extract the conditional pattern base, build a conditional FP-Tree, and mine it recursively.
-4. **Output** — each leaf path materialises as one frequent itemset `(count, items)`.
-
-### Dispatch paths
-
-| Path | Rust function | Input shape | Notes |
-|---|---|---|---|
-| Dense pandas | `fpgrowth_from_dense` | `[n_rows × n_cols]` uint8 | Contiguous C array |
-| Sparse pandas | `fpgrowth_from_csr` | CSR `indptr + indices` | Zero-copy scipy CSR |
-| Polars | `fpgrowth_from_dense` | same as dense | Arrow → NumPy view |
-
----
-
-## Association rules
-
-Rule generation is vectorised in Rust:
-
-1. For each frequent itemset of length ≥ 2, enumerate all non-empty antecedent / consequent splits.
-2. Look up antecedent and consequent supports from a pre-built hash map.
-3. Compute all 12 metrics in a single pass; filter by `(metric, min_threshold)`.
-4. Return raw integer index lists to Python; Python maps back to column names / tuples.
-
----
-
-## Building from source
+## Building from Source
 
 ```bash
-# Prerequisites: Rust 1.83+, Python 3.10+, uv
+# Prerequisites: Rust 1.85+, Python 3.10+, uv
 rustup update
 uv sync
 
-# Debug build (fast compile, slower runtime)
-uv run maturin develop
+# Fast pure-Rust check (default crate in workspace)
+cargo check
+cargo test
 
-# Release build (optimised)
+# Build PyO3 extension into .venv (release mode)
 uv run maturin develop --release
 
-# Type checking
-uv run basedpyright
-
-# Tests
+# Python tests, lint, and type checking
 uv run pytest tests/ -x -q
-
-# Cargo lint
-cargo check
-cargo clippy
+uv run ruff check rusket/ tests/ examples/
+uv run basedpyright
 ```

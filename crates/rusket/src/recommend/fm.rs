@@ -114,12 +114,9 @@ impl Fm {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
         if !self.learning_rate.is_finite() || self.learning_rate <= 0.0 {
-            return Err(Error::InvalidParameter(
-                "learning_rate must be finite and > 0".into(),
-            ));
+            return Err(Error::InvalidParameter("learning_rate must be finite and > 0".into()));
         }
-        if !self.reg_w.is_finite() || self.reg_w < 0.0 || !self.reg_v.is_finite() || self.reg_v < 0.0
-        {
+        if !self.reg_w.is_finite() || self.reg_w < 0.0 || !self.reg_v.is_finite() || self.reg_v < 0.0 {
             return Err(Error::InvalidParameter(
                 "reg_w and reg_v must be finite and >= 0".into(),
             ));

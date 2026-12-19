@@ -190,13 +190,10 @@ pub fn nn_descent_build(
         )));
     }
     if k == 0 || k >= n {
-        return Err(Error::InvalidParameter(format!(
-            "k must be in [1, {n}), got {k}"
-        )));
+        return Err(Error::InvalidParameter(format!("k must be in [1, {n}), got {k}")));
     }
 
-    let (indices, distances) =
-        nn_descent_inner(data, n, d, k, max_iters, delta, max_candidates, seed);
+    let (indices, distances) = nn_descent_inner(data, n, d, k, max_iters, delta, max_candidates, seed);
     Ok(NnDescentResult {
         indices,
         distances,
@@ -216,11 +213,7 @@ pub(crate) fn nn_descent_inner(
     max_candidates: usize,
     seed: u64,
 ) -> (Vec<u32>, Vec<f32>) {
-    let cap = if max_candidates == 0 {
-        k.min(60)
-    } else {
-        max_candidates
-    };
+    let cap = if max_candidates == 0 { k.min(60) } else { max_candidates };
 
     // 1. Random initialization.
     let init_one = |i: usize| -> KnnHeap {

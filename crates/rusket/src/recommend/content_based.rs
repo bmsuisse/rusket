@@ -13,16 +13,14 @@ fn stop_words() -> &'static AHashSet<&'static str> {
     static SET: OnceLock<AHashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
         [
-            "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with",
-            "by", "from", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
-            "do", "does", "did", "will", "would", "could", "should", "may", "might", "shall",
-            "can", "need", "dare", "ought", "used", "not", "no", "nor", "so", "if", "than", "too",
-            "very", "just", "about", "above", "after", "again", "all", "also", "am", "any",
-            "because", "before", "between", "both", "each", "few", "further", "get", "got", "her",
-            "here", "him", "his", "how", "i", "into", "it", "its", "me", "more", "most", "my",
-            "new", "now", "only", "other", "our", "out", "over", "own", "s", "same", "she", "some",
-            "still", "such", "t", "that", "their", "them", "then", "there", "these", "they",
-            "this", "those", "through", "under", "up", "us", "we", "what", "when", "where",
+            "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from", "is",
+            "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "will", "would",
+            "could", "should", "may", "might", "shall", "can", "need", "dare", "ought", "used", "not", "no", "nor",
+            "so", "if", "than", "too", "very", "just", "about", "above", "after", "again", "all", "also", "am", "any",
+            "because", "before", "between", "both", "each", "few", "further", "get", "got", "her", "here", "him",
+            "his", "how", "i", "into", "it", "its", "me", "more", "most", "my", "new", "now", "only", "other", "our",
+            "out", "over", "own", "s", "same", "she", "some", "still", "such", "t", "that", "their", "them", "then",
+            "there", "these", "they", "this", "those", "through", "under", "up", "us", "we", "what", "when", "where",
             "which", "while", "who", "whom", "why", "you", "your",
         ]
         .into_iter()
@@ -53,12 +51,7 @@ fn tokenize(text: &str, ngram_min: usize, ngram_max: usize) -> Vec<String> {
 }
 
 /// Build an L2-normalized sparse CSR TF-IDF matrix of shape `(n_docs, n_features)`.
-pub fn build_tfidf_csr(
-    texts: &[String],
-    max_features: usize,
-    ngram_min: usize,
-    ngram_max: usize,
-) -> Result<CsrMatrix> {
+pub fn build_tfidf_csr(texts: &[String], max_features: usize, ngram_min: usize, ngram_max: usize) -> Result<CsrMatrix> {
     if ngram_min == 0 || ngram_min > ngram_max {
         return Err(Error::InvalidParameter(format!(
             "invalid ngram range [{ngram_min}, {ngram_max}]"
@@ -69,10 +62,7 @@ pub fn build_tfidf_csr(
         return CsrMatrix::new(vec![0i64; n_docs + 1], Vec::new(), Vec::new(), n_docs, 0);
     }
 
-    let doc_tokens: Vec<Vec<String>> = texts
-        .iter()
-        .map(|t| tokenize(t, ngram_min, ngram_max))
-        .collect();
+    let doc_tokens: Vec<Vec<String>> = texts.iter().map(|t| tokenize(t, ngram_min, ngram_max)).collect();
 
     let mut df: AHashMap<String, usize> = AHashMap::new();
     for tokens in &doc_tokens {

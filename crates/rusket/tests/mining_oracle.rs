@@ -50,9 +50,7 @@ fn brute_force_closed(freq: &BTreeMap<Vec<u32>, u64>) -> BTreeMap<Vec<u32>, u64>
     let mut closed = BTreeMap::new();
     for (iset, &cnt) in freq {
         let has_same_count_superset = freq.iter().any(|(other, &ocnt)| {
-            other.len() > iset.len()
-                && ocnt == cnt
-                && iset.iter().all(|x| other.binary_search(x).is_ok())
+            other.len() > iset.len() && ocnt == cnt && iset.iter().all(|x| other.binary_search(x).is_ok())
         });
         if !has_same_count_superset {
             closed.insert(iset.clone(), cnt);
@@ -63,26 +61,21 @@ fn brute_force_closed(freq: &BTreeMap<Vec<u32>, u64>) -> BTreeMap<Vec<u32>, u64>
 
 fn dataset_strategy() -> impl Strategy<Value = (Vec<Vec<u32>>, usize, u64, Option<usize>)> {
     (1usize..=25, 1usize..=8).prop_flat_map(|(n_rows, n_items)| {
-        let matrix = proptest::collection::vec(
-            proptest::collection::vec(any::<bool>(), n_items),
-            n_rows,
-        );
+        let matrix = proptest::collection::vec(proptest::collection::vec(any::<bool>(), n_items), n_rows);
         let min_count = 1u64..=(n_rows as u64);
         let max_len = prop_oneof![Just(None), (1usize..=n_items).prop_map(Some)];
-        (matrix, Just(n_items), min_count, max_len).prop_map(
-            |(bool_rows, ni, mc, ml)| {
-                let rows: Vec<Vec<u32>> = bool_rows
-                    .into_iter()
-                    .map(|r| {
-                        r.into_iter()
-                            .enumerate()
-                            .filter_map(|(i, present)| present.then_some(i as u32))
-                            .collect()
-                    })
-                    .collect();
-                (rows, ni, mc, ml)
-            },
-        )
+        (matrix, Just(n_items), min_count, max_len).prop_map(|(bool_rows, ni, mc, ml)| {
+            let rows: Vec<Vec<u32>> = bool_rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .enumerate()
+                        .filter_map(|(i, present)| present.then_some(i as u32))
+                        .collect()
+                })
+                .collect();
+            (rows, ni, mc, ml)
+        })
     })
 }
 

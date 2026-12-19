@@ -8,8 +8,8 @@ pub mod pca;
 
 pub use ann::{AnnIndex, AnnIndexState, AnnNode, DistanceMetric};
 pub use incremental_pca::IncrementalPca;
-pub use nn_descent::{nn_descent_build, NnDescentResult};
-pub use pacmap::{pacmap_fit, PacmapConfig};
+pub use nn_descent::{NnDescentResult, nn_descent_build};
+pub use pacmap::{PacmapConfig, pacmap_fit};
 pub use pca::{Pca, PcaResult, PcaSolver};
 
 #[cfg(test)]
@@ -43,10 +43,7 @@ mod tests {
         let data = make_synthetic(n, d, 123);
 
         let exact = Pca::new(3).solver(PcaSolver::Exact).fit(&data, n, d).unwrap();
-        let cov = Pca::new(3)
-            .solver(PcaSolver::Covariance)
-            .fit(&data, n, d)
-            .unwrap();
+        let cov = Pca::new(3).solver(PcaSolver::Covariance).fit(&data, n, d).unwrap();
         let rand_pca = Pca::new(3)
             .solver(PcaSolver::Randomized)
             .n_iter(4)
@@ -60,8 +57,7 @@ mod tests {
                 "cov mismatch at component {c}"
             );
             assert!(
-                (exact.explained_variance_ratio[c] - rand_pca.explained_variance_ratio[c]).abs()
-                    < 1e-2,
+                (exact.explained_variance_ratio[c] - rand_pca.explained_variance_ratio[c]).abs() < 1e-2,
                 "randomized ratio mismatch at component {c}: exact={} rand={}",
                 exact.explained_variance_ratio[c],
                 rand_pca.explained_variance_ratio[c]
@@ -125,10 +121,7 @@ mod tests {
             let cutoff = exact[k - 1].0 + 1e-5;
             for &nb in &res.indices[i * k..(i + 1) * k] {
                 if nb != u32::MAX {
-                    let dist = simd::dist_sq(
-                        &data[i * d..(i + 1) * d],
-                        &data[nb as usize * d..(nb as usize + 1) * d],
-                    );
+                    let dist = simd::dist_sq(&data[i * d..(i + 1) * d], &data[nb as usize * d..(nb as usize + 1) * d]);
                     if dist <= cutoff {
                         hits += 1;
                     }
@@ -204,11 +197,7 @@ mod tests {
                 } else {
                     q as u32
                 };
-                assert_eq!(
-                    idxs[q * 3],
-                    expected,
-                    "metric {metric:?} top-1 mismatch for query {q}"
-                );
+                assert_eq!(idxs[q * 3], expected, "metric {metric:?} top-1 mismatch for query {q}");
             }
 
             // State serialization roundtrip.

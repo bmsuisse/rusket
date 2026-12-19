@@ -1,290 +1,104 @@
-# Based on maturin generate-ci and thomasht86/httpr reference
 name: CI
 
+# Pushes to main run this via release.yml's `test` job (workflow_call), which
+# gates the auto-release on it -- so no separate `push: main` trigger here.
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - '*'
   pull_request:
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  format:
-    name: Auto-format Code
+  rust:
+    name: Rust checks & tests
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          ref: ${{ github.head_ref || (startsWith(github.ref, 'refs/tags/') && github.event.repository.default_branch || github.ref_name) }}
-      - uses: actions/setup-python@v6
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
         with:
-          python-version: '3.13'
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-      - name: Format with Ruff
-        run: |
-          uv run ruff check --fix .
-          uv run ruff format .
-      - name: Commit changes
-        if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: "chore: auto-format code with Ruff [skip ci]"
-          branch: ${{ github.head_ref || (startsWith(github.ref, 'refs/tags/') && github.event.repository.default_branch || github.ref_name) }}
+          key: rust-stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test -p rusket --locked
+      - run: cargo test -p rusket --no-default-features --locked
+      - run: cargo test -p rusket --all-features --locked
+      - run: cargo test -p rusket --doc --all-features --locked
+      - env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc -p rusket --no-deps --all-features
+      - run: cargo run -p rusket --example fpgrowth
+      # Same check release.yml's publish-crate job runs, so a packaging
+      # problem (missing metadata/files, a path dependency) fails the PR
+      # instead of the release.
+      - run: cargo publish -p rusket --dry-run --locked
 
-  test:
-    name: Test (Python ${{ matrix.python-version }})
+  rust-msrv:
+    name: Rust MSRV (1.85)
     runs-on: ubuntu-latest
-    needs: format
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-msrv-1.85
+      - run: cargo check -p rusket --all-features --locked
+
+  python:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
-
-      - uses: actions/setup-python@v6
+          key: py-${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v9.0.0
         with:
           python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
+      - run: uv sync --dev --all-extras
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run basedpyright
+      - run: uv run maturin develop --release
+      - run: uv run pytest tests/ -q --ignore=tests/test_benchmark.py --ignore=tests/benchmarks
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: py${{ matrix.python-version }}-v2
-
-      - name: Cargo check
-        run: cargo check --all-targets
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Build & install (maturin develop)
-        run: uv run maturin develop --release
-
-      - name: Run pytest
-        run: uv run pytest tests/ -q --timeout=120 -x --timeout_method=thread --ignore=tests/test_benchmark.py
-
-      - name: Run pyright
-        run: uv run basedpyright || true
-
-
-
-  linux:
-    runs-on: ${{ matrix.platform.runner }}
-    needs: [test]
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    strategy:
-      matrix:
-        platform:
-          - runner: ubuntu-24.04
-            target: x86_64
-          - runner: ubuntu-24.04-arm
-            target: aarch64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: 3.x
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
-          sccache: true
-          manylinux: auto
-          before-script-linux: |
-            if command -v yum &> /dev/null; then
-              yum install -y openssl-devel perl-IPC-Cmd
-            elif command -v apk &> /dev/null; then
-              apk add openssl-dev
-            elif command -v apt-get &> /dev/null; then
-              apt-get update && apt-get install -y libssl-dev pkg-config
-            fi
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-linux-${{ matrix.platform.target }}
-          path: dist
-
-  musllinux:
-    runs-on: ${{ matrix.platform.runner }}
-    needs: [test]
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    strategy:
-      matrix:
-        platform:
-          - runner: ubuntu-24.04
-            target: x86_64
-          - runner: ubuntu-24.04-arm
-            target: aarch64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: 3.x
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
-          sccache: true
-          manylinux: musllinux_1_2
-          before-script-linux: |
-            if command -v yum &> /dev/null; then
-              yum install -y openssl-devel perl-IPC-Cmd
-            elif command -v apk &> /dev/null; then
-              apk add openssl-dev perl pkgconfig musl-dev
-            elif command -v apt-get &> /dev/null; then
-              apt-get update && apt-get install -y libssl-dev pkg-config
-            fi
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-musllinux-${{ matrix.platform.target }}
-          path: dist
-
-  windows:
-    runs-on: ${{ matrix.platform.runner }}
-    needs: [test]
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    strategy:
-      matrix:
-        platform:
-          - runner: windows-latest
-            target: x64
-            python_arch: x64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-          architecture: ${{ matrix.platform.python_arch }}
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
-          sccache: true
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-windows-${{ matrix.platform.target }}
-          path: dist
-
-  macos:
-    runs-on: ${{ matrix.platform.runner }}
-    needs: [test]
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    strategy:
-      matrix:
-        platform:
-          - runner: macos-15
-            target: x86_64
-          - runner: macos-14
-            target: aarch64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: 3.x
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
-          sccache: true
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-macos-${{ matrix.platform.target }}
-          path: dist
-
-  sdist:
+  # Regression coverage for rusket's zero-runtime-dependencies guarantee --
+  # every other Python job installs with `--dev --all-extras`, so optional
+  # dependencies are always present there and would never catch a top-level
+  # import silently pulling them in.
+  test-zero-deps:
+    name: Test wheel (zero deps)
     runs-on: ubuntu-latest
-    needs: [test]
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - name: Build sdist
-        uses: PyO3/maturin-action@v1
+          key: zero-deps
+      - uses: astral-sh/setup-uv@v9.0.0
         with:
-          command: sdist
-          args: --out dist
-      - name: Upload sdist
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-sdist
-          path: dist
+          python-version: "3.13"
+      - run: uvx maturin build --release --out dist
+      - run: uv venv .venv-zero-deps
+      - run: uv pip install --python .venv-zero-deps/bin/python dist/*.whl
+      # Deliberately not `uv run` -- it would implicitly sync pyproject.toml's
+      # dev group and defeat the point of an isolated zero-deps check.
+      - run: |
+          .venv-zero-deps/bin/python -c '
+          import sys
+          import rusket
 
-  regression:
-    name: Regression & Benchmark
-    uses: ./.github/workflows/regression.yml
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-
-  release:
-    name: Release
-    runs-on: ubuntu-latest
-    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    needs: [test, linux, musllinux, windows, macos, sdist, regression]
-    environment: pypi
-    permissions:
-      id-token: write
-      contents: write
-      attestations: write
-      packages: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/download-artifact@v7
-      - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v3
-        with:
-          subject-path: 'wheels-*/*'
-      - name: Collect all wheels
-        run: |
-          mkdir -p dist
-          cp wheels-*/* dist/
-      - name: Generate changelog
-        id: changelog
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: CHANGES.md
-      - name: Publish to PyPI
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
-      - name: Create GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: CHANGES.md
-          files: |
-            dist/*
+          assert hasattr(rusket, "Table"), "rusket.Table must exist"
+          forbidden = {"numpy", "pandas", "polars", "scipy", "pyarrow", "mlflow"}
+          loaded = forbidden & set(sys.modules)
+          assert not loaded, f"Unexpected runtime imports: {sorted(loaded)}"
+          print("Zero-deps check passed: rusket.Table present, no optional deps imported")
+          '

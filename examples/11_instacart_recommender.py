@@ -45,7 +45,7 @@ DATA_DIR = Path(__file__).parent / "data" / "instacart"
 # ---------------------------------------------------------------------------
 
 
-def _make_synthetic() -> tuple[pd.DataFrame, pd.DataFrame]:  # type: ignore[name-defined]
+def _make_synthetic() -> tuple[pd.DataFrame, pd.DataFrame]:  # type: ignore[name-defined]  # noqa: F821
     """Return (orders_df, products_df) with synthetic grocery-like data."""
     import numpy as np
     import pandas as pd
@@ -87,7 +87,7 @@ def _make_synthetic() -> tuple[pd.DataFrame, pd.DataFrame]:  # type: ignore[name
     return orders, products
 
 
-def _load_instacart() -> tuple[pd.DataFrame, pd.DataFrame] | None:
+def _load_instacart() -> tuple[pd.DataFrame, pd.DataFrame] | None:  # type: ignore[name-defined]  # noqa: F821
     """Try to load real Instacart data. Returns None if unavailable."""
     import pandas as pd
 
@@ -130,11 +130,11 @@ def main() -> None:
     use_synthetic = "--synthetic" in sys.argv
 
     import numpy as np
-
-    import rusket
     from rusket.als import ALS
     from rusket.bpr import BPR
     from rusket.prefixspan import PrefixSpan
+
+    import rusket
 
     if use_synthetic:
         print("Using synthetic data …")
@@ -176,7 +176,7 @@ def main() -> None:
     item_ids, scores = als.recommend_items(user_id=user_id, n=5)
     product_names = products.set_index("product_id")["product_name"]
     print(f"\nTop-5 recommendations for user {user_id}:")
-    for iid, sc in zip(item_ids, scores):
+    for iid, sc in zip(item_ids, scores, strict=True):
         name = product_names.get(iid, f"product_{iid}")
         print(f"  {name!s:<40} score={sc:.3f}")
 
@@ -188,7 +188,7 @@ def main() -> None:
     sim_ids, sim_scores = rusket.similar_items(als, item_id=target_item, n=5)
     target_name = product_names.get(target_item, f"product_{target_item}")
     print(f"Products similar to '{target_name}':")
-    for iid, sc in zip(sim_ids, sim_scores):
+    for iid, sc in zip(sim_ids, sim_scores, strict=True):
         name = product_names.get(iid, f"product_{iid}")
         print(f"  {name!s:<40} cosine={sc:.3f}")
 
@@ -215,7 +215,7 @@ def main() -> None:
     ).fit()
     bpr_ids, bpr_scores = bpr.recommend_items(user_id=user_id, n=5)
     print(f"\nTop-5 BPR recommendations for user {user_id}:")
-    for iid, sc in zip(bpr_ids, bpr_scores):
+    for iid, sc in zip(bpr_ids, bpr_scores, strict=True):
         name = product_names.get(iid, f"product_{iid}")
         print(f"  {name!s:<40} score={sc:.3f}")
 

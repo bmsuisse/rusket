@@ -48,7 +48,13 @@ fn apply_activation(x: f32, act: Activation) -> f32 {
 #[inline]
 fn activation_deriv(x: f32, act: Activation) -> f32 {
     match act {
-        Activation::Relu => if x > 0.0 { 1.0 } else { 0.0 },
+        Activation::Relu => {
+            if x > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
         Activation::Gelu => {
             let x2 = x * x;
             let u = SQRT_2_OVER_PI * (x + GELU_ALPHA * x * x2);
@@ -316,8 +322,24 @@ impl LayerNorm {
         lr: f32,
         step: u64,
     ) {
-        opt.step_slice(&mut self.gamma, &grads.d_gamma, &mut state.gamma.m, &mut state.gamma.v, lr, step, false);
-        opt.step_slice(&mut self.beta, &grads.d_beta, &mut state.beta.m, &mut state.beta.v, lr, step, false);
+        opt.step_slice(
+            &mut self.gamma,
+            &grads.d_gamma,
+            &mut state.gamma.m,
+            &mut state.gamma.v,
+            lr,
+            step,
+            false,
+        );
+        opt.step_slice(
+            &mut self.beta,
+            &grads.d_beta,
+            &mut state.beta.m,
+            &mut state.beta.v,
+            lr,
+            step,
+            false,
+        );
         grads.d_gamma.fill(0.0);
         grads.d_beta.fill(0.0);
     }
@@ -391,27 +413,54 @@ pub struct TransformerBlockGrads {
 impl TransformerBlockGrads {
     /// Zero all accumulated gradients.
     pub fn zero(&mut self) {
-        self.ln1.d_gamma.fill(0.0); self.ln1.d_beta.fill(0.0);
-        self.d_wq.fill(0.0); self.d_wk.fill(0.0); self.d_wv.fill(0.0); self.d_wo.fill(0.0);
-        self.ln2.d_gamma.fill(0.0); self.ln2.d_beta.fill(0.0);
-        self.d_w1.fill(0.0); self.d_b1.fill(0.0); self.d_w2.fill(0.0); self.d_b2.fill(0.0);
+        self.ln1.d_gamma.fill(0.0);
+        self.ln1.d_beta.fill(0.0);
+        self.d_wq.fill(0.0);
+        self.d_wk.fill(0.0);
+        self.d_wv.fill(0.0);
+        self.d_wo.fill(0.0);
+        self.ln2.d_gamma.fill(0.0);
+        self.ln2.d_beta.fill(0.0);
+        self.d_w1.fill(0.0);
+        self.d_b1.fill(0.0);
+        self.d_w2.fill(0.0);
+        self.d_b2.fill(0.0);
     }
 }
 
 /// AdamW optimizer state for a [`TransformerBlock`].
 #[derive(Debug, Clone)]
 pub struct TransformerBlockAdamState {
-    ln1: LayerNormAdamState, w_q: AdamWState, w_k: AdamWState, w_v: AdamWState, w_o: AdamWState,
-    ln2: LayerNormAdamState, w1: AdamWState, b1: AdamWState, w2: AdamWState, b2: AdamWState,
+    ln1: LayerNormAdamState,
+    w_q: AdamWState,
+    w_k: AdamWState,
+    w_v: AdamWState,
+    w_o: AdamWState,
+    ln2: LayerNormAdamState,
+    w1: AdamWState,
+    b1: AdamWState,
+    w2: AdamWState,
+    b2: AdamWState,
 }
 
 /// Cached activations saved during [`TransformerBlock::forward_train`].
 #[derive(Debug, Clone)]
 pub struct TransformerBlockCache {
-    seq_len: usize, valid_mask: Option<Vec<bool>>,
-    ln1_cache: LayerNormCache, n1: Vec<f32>, q: Vec<f32>, k: Vec<f32>, v: Vec<f32>,
-    attn: Vec<f32>, ctx: Vec<f32>, drop1_mask: Option<Vec<f32>>,
-    ln2_cache: LayerNormCache, n2: Vec<f32>, z: Vec<f32>, h: Vec<f32>, drop2_mask: Option<Vec<f32>>,
+    seq_len: usize,
+    valid_mask: Option<Vec<bool>>,
+    ln1_cache: LayerNormCache,
+    n1: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    ctx: Vec<f32>,
+    drop1_mask: Option<Vec<f32>>,
+    ln2_cache: LayerNormCache,
+    n2: Vec<f32>,
+    z: Vec<f32>,
+    h: Vec<f32>,
+    drop2_mask: Option<Vec<f32>>,
 }
 
 /// Dense matrix multiply `C = A * B`, where `A: (m, k)`, `B: (k, n)`, `C: (m, n)`.
@@ -513,10 +562,16 @@ impl TransformerBlock {
     pub fn zero_grads(&self) -> TransformerBlockGrads {
         let d = self.d_model;
         TransformerBlockGrads {
-            ln1: self.ln1.zero_grads(), d_wq: vec![0.0; d * d], d_wk: vec![0.0; d * d],
-            d_wv: vec![0.0; d * d], d_wo: vec![0.0; d * d], ln2: self.ln2.zero_grads(),
-            d_w1: vec![0.0; d * self.d_ff], d_b1: vec![0.0; self.d_ff],
-            d_w2: vec![0.0; self.d_ff * d], d_b2: vec![0.0; d],
+            ln1: self.ln1.zero_grads(),
+            d_wq: vec![0.0; d * d],
+            d_wk: vec![0.0; d * d],
+            d_wv: vec![0.0; d * d],
+            d_wo: vec![0.0; d * d],
+            ln2: self.ln2.zero_grads(),
+            d_w1: vec![0.0; d * self.d_ff],
+            d_b1: vec![0.0; self.d_ff],
+            d_w2: vec![0.0; self.d_ff * d],
+            d_b2: vec![0.0; d],
         }
     }
 
@@ -524,11 +579,16 @@ impl TransformerBlock {
     pub fn init_adam_state(&self) -> TransformerBlockAdamState {
         let d = self.d_model;
         TransformerBlockAdamState {
-            ln1: self.ln1.init_adam_state(), w_q: AdamWState::zeros(d * d),
-            w_k: AdamWState::zeros(d * d), w_v: AdamWState::zeros(d * d),
-            w_o: AdamWState::zeros(d * d), ln2: self.ln2.init_adam_state(),
-            w1: AdamWState::zeros(d * self.d_ff), b1: AdamWState::zeros(self.d_ff),
-            w2: AdamWState::zeros(self.d_ff * d), b2: AdamWState::zeros(d),
+            ln1: self.ln1.init_adam_state(),
+            w_q: AdamWState::zeros(d * d),
+            w_k: AdamWState::zeros(d * d),
+            w_v: AdamWState::zeros(d * d),
+            w_o: AdamWState::zeros(d * d),
+            ln2: self.ln2.init_adam_state(),
+            w1: AdamWState::zeros(d * self.d_ff),
+            b1: AdamWState::zeros(self.d_ff),
+            w2: AdamWState::zeros(self.d_ff * d),
+            b2: AdamWState::zeros(d),
         }
     }
 
@@ -642,9 +702,21 @@ impl TransformerBlock {
         let out: Vec<f32> = u.iter().zip(&ffn_out).map(|(a, b)| a + b).collect();
 
         let cache = TransformerBlockCache {
-            seq_len, valid_mask: valid_mask.map(|m| m.to_vec()),
-            ln1_cache, n1, q, k, v, attn, ctx, drop1_mask,
-            ln2_cache, n2, z, h, drop2_mask,
+            seq_len,
+            valid_mask: valid_mask.map(|m| m.to_vec()),
+            ln1_cache,
+            n1,
+            q,
+            k,
+            v,
+            attn,
+            ctx,
+            drop1_mask,
+            ln2_cache,
+            n2,
+            z,
+            h,
+            drop2_mask,
         };
         (out, cache)
     }
@@ -800,15 +872,79 @@ impl TransformerBlock {
         step: u64,
     ) {
         self.ln1.apply_adamw(&mut grads.ln1, &mut state.ln1, opt, lr, step);
-        opt.step_slice(&mut self.w_q, &grads.d_wq, &mut state.w_q.m, &mut state.w_q.v, lr, step, true);
-        opt.step_slice(&mut self.w_k, &grads.d_wk, &mut state.w_k.m, &mut state.w_k.v, lr, step, true);
-        opt.step_slice(&mut self.w_v, &grads.d_wv, &mut state.w_v.m, &mut state.w_v.v, lr, step, true);
-        opt.step_slice(&mut self.w_o, &grads.d_wo, &mut state.w_o.m, &mut state.w_o.v, lr, step, true);
+        opt.step_slice(
+            &mut self.w_q,
+            &grads.d_wq,
+            &mut state.w_q.m,
+            &mut state.w_q.v,
+            lr,
+            step,
+            true,
+        );
+        opt.step_slice(
+            &mut self.w_k,
+            &grads.d_wk,
+            &mut state.w_k.m,
+            &mut state.w_k.v,
+            lr,
+            step,
+            true,
+        );
+        opt.step_slice(
+            &mut self.w_v,
+            &grads.d_wv,
+            &mut state.w_v.m,
+            &mut state.w_v.v,
+            lr,
+            step,
+            true,
+        );
+        opt.step_slice(
+            &mut self.w_o,
+            &grads.d_wo,
+            &mut state.w_o.m,
+            &mut state.w_o.v,
+            lr,
+            step,
+            true,
+        );
         self.ln2.apply_adamw(&mut grads.ln2, &mut state.ln2, opt, lr, step);
-        opt.step_slice(&mut self.w1, &grads.d_w1, &mut state.w1.m, &mut state.w1.v, lr, step, true);
-        opt.step_slice(&mut self.b1, &grads.d_b1, &mut state.b1.m, &mut state.b1.v, lr, step, false);
-        opt.step_slice(&mut self.w2, &grads.d_w2, &mut state.w2.m, &mut state.w2.v, lr, step, true);
-        opt.step_slice(&mut self.b2, &grads.d_b2, &mut state.b2.m, &mut state.b2.v, lr, step, false);
+        opt.step_slice(
+            &mut self.w1,
+            &grads.d_w1,
+            &mut state.w1.m,
+            &mut state.w1.v,
+            lr,
+            step,
+            true,
+        );
+        opt.step_slice(
+            &mut self.b1,
+            &grads.d_b1,
+            &mut state.b1.m,
+            &mut state.b1.v,
+            lr,
+            step,
+            false,
+        );
+        opt.step_slice(
+            &mut self.w2,
+            &grads.d_w2,
+            &mut state.w2.m,
+            &mut state.w2.v,
+            lr,
+            step,
+            true,
+        );
+        opt.step_slice(
+            &mut self.b2,
+            &grads.d_b2,
+            &mut state.b2.m,
+            &mut state.b2.v,
+            lr,
+            step,
+            false,
+        );
         grads.zero();
     }
 }
@@ -902,12 +1038,24 @@ mod tests {
                 check(&format!("LN.x[{i}]"), d_x[i], num);
             }
             for i in 0..ln.gamma.len() {
-                let mut lp = ln.clone(); lp.gamma[i] += eps;
-                let mut lm = ln.clone(); lm.gamma[i] -= eps;
-                check(&format!("LN.gamma[{i}]"), grads.d_gamma[i], (loss_fn(&lp, &x) - loss_fn(&lm, &x)) / (2.0 * eps));
-                let mut lp = ln.clone(); lp.beta[i] += eps;
-                let mut lm = ln.clone(); lm.beta[i] -= eps;
-                check(&format!("LN.beta[{i}]"), grads.d_beta[i], (loss_fn(&lp, &x) - loss_fn(&lm, &x)) / (2.0 * eps));
+                let mut lp = ln.clone();
+                lp.gamma[i] += eps;
+                let mut lm = ln.clone();
+                lm.gamma[i] -= eps;
+                check(
+                    &format!("LN.gamma[{i}]"),
+                    grads.d_gamma[i],
+                    (loss_fn(&lp, &x) - loss_fn(&lm, &x)) / (2.0 * eps),
+                );
+                let mut lp = ln.clone();
+                lp.beta[i] += eps;
+                let mut lm = ln.clone();
+                lm.beta[i] -= eps;
+                check(
+                    &format!("LN.beta[{i}]"),
+                    grads.d_beta[i],
+                    (loss_fn(&lp, &x) - loss_fn(&lm, &x)) / (2.0 * eps),
+                );
             }
         }
 
@@ -953,11 +1101,19 @@ mod tests {
                 macro_rules! check_param {
                     ($field:ident, $gfield:ident) => {
                         for &idx in &check_idx {
-                            if idx >= block.$field.len() { continue; }
-                            let mut bp = block.clone(); bp.$field[idx] += eps;
-                            let mut bm = block.clone(); bm.$field[idx] -= eps;
+                            if idx >= block.$field.len() {
+                                continue;
+                            }
+                            let mut bp = block.clone();
+                            bp.$field[idx] += eps;
+                            let mut bm = block.clone();
+                            bm.$field[idx] -= eps;
                             let num = (loss_fn(&bp, &x) - loss_fn(&bm, &x)) / (2.0 * eps);
-                            check(&format!("{tag}.{}[{idx}]", stringify!($field)), grads.$gfield[idx], num);
+                            check(
+                                &format!("{tag}.{}[{idx}]", stringify!($field)),
+                                grads.$gfield[idx],
+                                num,
+                            );
                         }
                     };
                 }
@@ -984,6 +1140,9 @@ mod tests {
             opt.step_slice(&mut p, &g, &mut s.m, &mut s.v, 0.1, step, true);
         }
         let final_loss: f32 = p.iter().map(|x| x * x).sum();
-        assert!(final_loss < init_loss * 0.01, "loss did not shrink: {final_loss} vs {init_loss}");
+        assert!(
+            final_loss < init_loss * 0.01,
+            "loss did not shrink: {final_loss} vs {init_loss}"
+        );
     }
 }

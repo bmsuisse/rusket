@@ -99,16 +99,11 @@ impl Pca {
     pub fn fit(&self, data: &[f32], n_samples: usize, n_features: usize) -> Result<PcaResult> {
         validate_matrix(data, n_samples, n_features)?;
         if self.n_components == 0 {
-            return Err(Error::InvalidParameter(
-                "n_components must be >= 1".into(),
-            ));
+            return Err(Error::InvalidParameter("n_components must be >= 1".into()));
         }
 
         let min_dim = n_samples.min(n_features);
         let k = self.n_components.min(min_dim);
-        let mean = compute_mean(data, n_samples, n_features);
-        let total_variance = compute_total_variance(data, n_samples, n_features, &mean);
-
         let par = default_par();
 
         let use_solver = match self.solver {
@@ -132,31 +127,35 @@ impl Pca {
             other => other,
         };
 
-        let (components, singular_values) = match use_solver {
+        let (components, singular_values, mean, total_variance) = match use_solver {
             PcaSolver::Covariance => {
-                fit_covariance(data, n_samples, n_features, &mean, k, par)?
+                let mean = compute_mean(data, n_samples, n_features);
+                let (c, s, tv) = fit_covariance(data, n_samples, n_features, &mean, k, par)?;
+                (c, s, mean, tv)
             }
-            PcaSolver::Randomized => fit_randomized(
-                data,
-                n_samples,
-                n_features,
-                &mean,
-                k,
-                self.n_iter,
-                self.oversampling,
-                self.seed,
-                par,
-            )?,
+            PcaSolver::Randomized => {
+                let (mean, total_variance) = compute_mean_and_total_variance(data, n_samples, n_features);
+                let (c, s) = fit_randomized(
+                    data,
+                    n_samples,
+                    n_features,
+                    &mean,
+                    k,
+                    self.n_iter,
+                    self.oversampling,
+                    self.seed,
+                    par,
+                )?;
+                (c, s, mean, total_variance)
+            }
             PcaSolver::Exact | PcaSolver::Auto => {
-                fit_exact(data, n_samples, n_features, &mean, k)?
+                let (mean, total_variance) = compute_mean_and_total_variance(data, n_samples, n_features);
+                let (c, s) = fit_exact(data, n_samples, n_features, &mean, k)?;
+                (c, s, mean, total_variance)
             }
         };
 
-        let dof = if n_samples > 1 {
-            (n_samples - 1) as f64
-        } else {
-            1.0
-        };
+        let dof = if n_samples > 1 { (n_samples - 1) as f64 } else { 1.0 };
         let explained_variance: Vec<f32> = singular_values
             .iter()
             .map(|&sv| ((sv as f64 * sv as f64) / dof) as f32)
@@ -166,10 +165,7 @@ impl Pca {
         } else {
             0.0
         };
-        let explained_variance_ratio: Vec<f32> = explained_variance
-            .iter()
-            .map(|&ev| ev * inv_total)
-            .collect();
+        let explained_variance_ratio: Vec<f32> = explained_variance.iter().map(|&ev| ev * inv_total).collect();
 
         Ok(PcaResult {
             components,
@@ -185,12 +181,7 @@ impl Pca {
     }
 
     /// Project a row-major `(n_samples, n_features)` matrix into the fitted PCA subspace.
-    pub fn transform(
-        data: &[f32],
-        n_samples: usize,
-        n_features: usize,
-        result: &PcaResult,
-    ) -> Result<Vec<f32>> {
+    pub fn transform(data: &[f32], n_samples: usize, n_features: usize, result: &PcaResult) -> Result<Vec<f32>> {
         validate_matrix(data, n_samples, n_features)?;
         if n_features != result.n_features {
             return Err(Error::InvalidShape(format!(
@@ -238,12 +229,7 @@ impl Pca {
     }
 
     /// Fit PCA and return both the [`PcaResult`] and projected coordinates.
-    pub fn fit_transform(
-        &self,
-        data: &[f32],
-        n_samples: usize,
-        n_features: usize,
-    ) -> Result<(PcaResult, Vec<f32>)> {
+    pub fn fit_transform(&self, data: &[f32], n_samples: usize, n_features: usize) -> Result<(PcaResult, Vec<f32>)> {
         let result = self.fit(data, n_samples, n_features)?;
         let projected = Self::transform(data, n_samples, n_features, &result)?;
         Ok((result, projected))
@@ -314,34 +300,79 @@ pub(crate) fn compute_mean(data: &[f32], n_samples: usize, n_features: usize) ->
     sums.into_iter().map(|s| (s * inv_n) as f32).collect()
 }
 
-/// Compute exact total sample variance `||X - mean||_F^2 / (n_samples - 1)` in `f64`.
-fn compute_total_variance(
-    data: &[f32],
-    n_samples: usize,
-    n_features: usize,
-    mean: &[f32],
-) -> f32 {
-    let chunk_fn = |chunk: &[f32]| -> f64 {
-        let mut acc = 0.0f64;
+/// Compute per-feature means and exact total sample variance in a single pass
+/// using parallel Chan/Welford chunk merging in `f64`.
+fn compute_mean_and_total_variance(data: &[f32], n_samples: usize, n_features: usize) -> (Vec<f32>, f32) {
+    struct ChunkStats {
+        count: f64,
+        mean: Vec<f64>,
+        m2: f64,
+    }
+
+    let chunk_rows = 2048;
+    let fold_fn = |chunk: &[f32]| -> ChunkStats {
+        let count = (chunk.len() / n_features) as f64;
+        let mut sums = vec![0.0f64; n_features];
         for row in chunk.chunks_exact(n_features) {
             for f in 0..n_features {
-                let d = row[f] as f64 - mean[f] as f64;
-                acc += d * d;
+                sums[f] += row[f] as f64;
             }
         }
-        acc
+        let inv = if count > 0.0 { 1.0 / count } else { 0.0 };
+        let mean: Vec<f64> = sums.into_iter().map(|s| s * inv).collect();
+        let mut m2 = 0.0f64;
+        for row in chunk.chunks_exact(n_features) {
+            for f in 0..n_features {
+                let d = row[f] as f64 - mean[f];
+                m2 += d * d;
+            }
+        }
+        ChunkStats { count, mean, m2 }
     };
-    #[cfg(feature = "parallel")]
-    let ss: f64 = data.par_chunks(2048 * n_features).map(chunk_fn).sum();
-    #[cfg(not(feature = "parallel"))]
-    let ss: f64 = data.chunks(2048 * n_features).map(chunk_fn).sum();
 
-    let dof = if n_samples > 1 {
-        (n_samples - 1) as f64
-    } else {
-        1.0
+    let reduce_fn = |mut a: ChunkStats, b: ChunkStats| -> ChunkStats {
+        if a.count == 0.0 {
+            return b;
+        }
+        if b.count == 0.0 {
+            return a;
+        }
+        let total = a.count + b.count;
+        let factor = (a.count * b.count) / total;
+        let wb = b.count / total;
+        let mut delta_sq = 0.0f64;
+        for f in 0..n_features {
+            let delta = b.mean[f] - a.mean[f];
+            delta_sq += delta * delta;
+            a.mean[f] += delta * wb;
+        }
+        a.m2 += b.m2 + delta_sq * factor;
+        a.count = total;
+        a
     };
-    (ss / dof) as f32
+
+    #[cfg(feature = "parallel")]
+    let stats = data.par_chunks(chunk_rows * n_features).map(fold_fn).reduce(
+        || ChunkStats {
+            count: 0.0,
+            mean: vec![0.0f64; n_features],
+            m2: 0.0,
+        },
+        reduce_fn,
+    );
+    #[cfg(not(feature = "parallel"))]
+    let stats = data.chunks(chunk_rows * n_features).map(fold_fn).fold(
+        ChunkStats {
+            count: 0.0,
+            mean: vec![0.0f64; n_features],
+            m2: 0.0,
+        },
+        reduce_fn,
+    );
+
+    let dof = if n_samples > 1 { (n_samples - 1) as f64 } else { 1.0 };
+    let mean_f32: Vec<f32> = stats.mean.into_iter().map(|m| m as f32).collect();
+    (mean_f32, (stats.m2 / dof) as f32)
 }
 
 /// Deterministic, NaN-safe sign flip for SVD components (row-major `k * n_features`).
@@ -408,8 +439,9 @@ fn gemm_row_major(
     faer::linalg::matmul::matmul(c_mat.as_mut(), accum, a_ref, b_ref, alpha, par);
 }
 
-/// Covariance PCA using blocked centered `faer::matmul` with `f64` accumulation
-/// and `self_adjoint_eigen`.
+/// Covariance PCA using fast zero-copy `f32` lower-triangular `X^T X` (with
+/// `f64` centering shift and automatic conditioning fallback to parallel blocked
+/// centered `f64` Gramian). Returns `(components, singular_values, total_variance)`.
 fn fit_covariance(
     data: &[f32],
     n_samples: usize,
@@ -417,31 +449,100 @@ fn fit_covariance(
     mean: &[f32],
     k: usize,
     par: faer::Par,
-) -> Result<(Vec<f32>, Vec<f32>)> {
-    let mut gram = faer::Mat::<f64>::zeros(n_features, n_features);
-    let block_rows = 1024usize.min(n_samples);
-    let mut block = faer::Mat::<f64>::zeros(block_rows, n_features);
+) -> Result<(Vec<f32>, Vec<f32>, f32)> {
+    use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
 
-    let mut start = 0;
-    while start < n_samples {
-        let len = (start + block_rows).min(n_samples) - start;
-        for r in 0..len {
-            let src = &data[(start + r) * n_features..(start + r + 1) * n_features];
-            for c in 0..n_features {
-                block[(r, c)] = src[c] as f64 - mean[c] as f64;
+    let x_ref = faer::MatRef::from_row_major_slice(data, n_samples, n_features);
+    let mut gram_f32 = faer::Mat::<f32>::zeros(n_features, n_features);
+    tri_matmul(
+        gram_f32.as_mut(),
+        BlockStructure::TriangularLower,
+        faer::Accum::Replace,
+        x_ref.transpose(),
+        BlockStructure::Rectangular,
+        x_ref,
+        BlockStructure::Rectangular,
+        1.0f32,
+        par,
+    );
+
+    let n_f64 = n_samples as f64;
+    let mut gram = faer::Mat::<f64>::zeros(n_features, n_features);
+    let mut trace_centered = 0.0f64;
+    let mut mean_sq_sum = 0.0f64;
+    let mut bad_diag = false;
+
+    for col in 0..n_features {
+        let mc = mean[col] as f64;
+        mean_sq_sum += n_f64 * mc * mc;
+        for row in col..n_features {
+            let val = gram_f32[(row, col)] as f64 - n_f64 * (mean[row] as f64) * mc;
+            gram[(row, col)] = val;
+            if row == col {
+                if !val.is_finite() || val < 0.0 {
+                    bad_diag = true;
+                } else {
+                    trace_centered += val;
+                }
             }
         }
-        let b_sub = block.subrows(0, len);
-        faer::linalg::matmul::matmul(
-            gram.as_mut(),
-            faer::Accum::Add,
-            b_sub.transpose(),
-            b_sub,
-            1.0f64,
-            par,
-        );
-        start += len;
     }
+
+    // Fall back to exact parallel-centered f64 Gramian when offset dominates variance.
+    if bad_diag || mean_sq_sum > 100.0 * trace_centered.max(0.0) {
+        let block_rows = 1024usize.min(n_samples);
+        let fold_gram = |chunk: &[f32]| -> faer::Mat<f64> {
+            let rows = chunk.len() / n_features;
+            let mut local_block = faer::Mat::<f64>::zeros(rows, n_features);
+            let mut local_gram = faer::Mat::<f64>::zeros(n_features, n_features);
+            for r in 0..rows {
+                let src = &chunk[r * n_features..(r + 1) * n_features];
+                for c in 0..n_features {
+                    local_block[(r, c)] = src[c] as f64 - mean[c] as f64;
+                }
+            }
+            tri_matmul(
+                local_gram.as_mut(),
+                BlockStructure::TriangularLower,
+                faer::Accum::Replace,
+                local_block.transpose(),
+                BlockStructure::Rectangular,
+                local_block.as_ref(),
+                BlockStructure::Rectangular,
+                1.0f64,
+                faer::Par::Seq,
+            );
+            local_gram
+        };
+        let reduce_gram = |mut a: faer::Mat<f64>, b: faer::Mat<f64>| -> faer::Mat<f64> {
+            for col in 0..n_features {
+                for row in col..n_features {
+                    a[(row, col)] += b[(row, col)];
+                }
+            }
+            a
+        };
+
+        #[cfg(feature = "parallel")]
+        let exact_gram = data
+            .par_chunks(block_rows * n_features)
+            .map(fold_gram)
+            .reduce(|| faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
+        #[cfg(not(feature = "parallel"))]
+        let exact_gram = data
+            .chunks(block_rows * n_features)
+            .map(fold_gram)
+            .fold(faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
+
+        gram = exact_gram;
+        trace_centered = 0.0;
+        for i in 0..n_features {
+            trace_centered += gram[(i, i)].max(0.0);
+        }
+    }
+
+    let dof = if n_samples > 1 { (n_samples - 1) as f64 } else { 1.0 };
+    let total_variance = (trace_centered.max(0.0) / dof) as f32;
 
     let eig = gram
         .self_adjoint_eigen(faer::Side::Lower)
@@ -460,7 +561,7 @@ fn fit_covariance(
         }
     }
     svd_flip(&mut components, n_features);
-    Ok((components, singular_values))
+    Ok((components, singular_values, total_variance))
 }
 
 /// Exact thin SVD on centered matrix.
@@ -471,9 +572,7 @@ fn fit_exact(
     mean: &[f32],
     k: usize,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let centered = faer::Mat::<f32>::from_fn(n_samples, n_features, |r, c| {
-        data[r * n_features + c] - mean[c]
-    });
+    let centered = faer::Mat::<f32>::from_fn(n_samples, n_features, |r, c| data[r * n_features + c] - mean[c]);
     let svd = centered
         .thin_svd()
         .map_err(|_| Error::NumericalFailure("exact SVD failed".into()))?;
@@ -492,7 +591,7 @@ fn fit_exact(
     Ok((components, singular_values))
 }
 
-/// Randomized SVD with thin QR and QR-stabilized power iterations.
+/// Randomized SVD with thin QR and zero-copy QR-stabilized power iterations.
 #[allow(clippy::too_many_arguments)]
 fn fit_randomized(
     data: &[f32],
@@ -506,91 +605,61 @@ fn fit_randomized(
     par: faer::Par,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let k_extra = k.saturating_add(oversampling).min(n_samples).min(n_features);
+    let x_ref = faer::MatRef::from_row_major_slice(data, n_samples, n_features);
+
     let mut rng = XorShift64::new(seed);
-    let mut omega = vec![0.0f32; n_features * k_extra];
-    for chunk in omega.chunks_mut(2) {
-        let mut u1 = rng.next_f32();
-        while u1 <= 1e-7 {
-            u1 = rng.next_f32();
-        }
-        let u2 = rng.next_f32();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = std::f32::consts::TAU * u2;
-        chunk[0] = r * theta.cos();
-        if chunk.len() == 2 {
-            chunk[1] = r * theta.sin();
+    let mut omega = faer::Mat::<f32>::zeros(n_features, k_extra);
+    for c in 0..k_extra {
+        let mut r = 0;
+        while r < n_features {
+            let mut u1 = rng.next_f32();
+            while u1 <= 1e-7 {
+                u1 = rng.next_f32();
+            }
+            let u2 = rng.next_f32();
+            let rad = (-2.0 * u1.ln()).sqrt();
+            let theta = std::f32::consts::TAU * u2;
+            omega[(r, c)] = rad * theta.cos();
+            if r + 1 < n_features {
+                omega[(r + 1, c)] = rad * theta.sin();
+            }
+            r += 2;
         }
     }
 
     // Centered sketch: Y = (X - mu) * Omega
-    let mut y_buf = vec![0.0f32; n_samples * k_extra];
-    mul_centered_right(data, n_samples, n_features, mean, &omega, k_extra, &mut y_buf, par);
+    let mut y_mat = faer::Mat::<f32>::zeros(n_samples, k_extra);
+    let mut z_mat = faer::Mat::<f32>::zeros(n_features, k_extra);
+    mul_centered_right_mat(x_ref, mean, omega.as_ref(), y_mat.as_mut(), par);
 
-    // QR-stabilized power iterations
-    let mut q_mat = faer::MatRef::from_row_major_slice(&y_buf, n_samples, k_extra)
-        .qr()
-        .compute_thin_Q();
-    let mut z_buf = vec![0.0f32; n_features * k_extra];
-    let mut q_buf = vec![0.0f32; n_samples * k_extra];
-
+    let mut q_mat = y_mat.as_ref().qr().compute_thin_Q();
     for _ in 0..n_iter {
-        for r in 0..n_samples {
-            for c in 0..k_extra {
-                q_buf[r * k_extra + c] = q_mat[(r, c)];
-            }
-        }
-        mul_centered_left_t(data, n_samples, n_features, mean, &q_buf, k_extra, &mut z_buf, par);
-        let z_q = faer::MatRef::from_row_major_slice(&z_buf, n_features, k_extra)
-            .qr()
-            .compute_thin_Q();
-        for r in 0..n_features {
-            for c in 0..k_extra {
-                z_buf[r * k_extra + c] = z_q[(r, c)];
-            }
-        }
-        mul_centered_right(data, n_samples, n_features, mean, &z_buf, k_extra, &mut y_buf, par);
-        q_mat = faer::MatRef::from_row_major_slice(&y_buf, n_samples, k_extra)
-            .qr()
-            .compute_thin_Q();
-    }
-
-    for r in 0..n_samples {
-        for c in 0..k_extra {
-            q_buf[r * k_extra + c] = q_mat[(r, c)];
-        }
+        mul_centered_left_t_mat(x_ref, mean, q_mat.as_ref(), z_mat.as_mut(), par);
+        let z_q = z_mat.as_ref().qr().compute_thin_Q();
+        mul_centered_right_mat(x_ref, mean, z_q.as_ref(), y_mat.as_mut(), par);
+        q_mat = y_mat.as_ref().qr().compute_thin_Q();
     }
 
     // B = Q^T * (X - mu)  (k_extra x n_features)
-    let mut b_buf = vec![0.0f32; k_extra * n_features];
-    gemm_row_major(
-        true,
-        false,
-        k_extra,
-        n_features,
-        n_samples,
-        1.0,
-        &q_buf,
-        data,
-        0.0,
-        &mut b_buf,
+    let mut b_mat = faer::Mat::<f32>::zeros(k_extra, n_features);
+    faer::linalg::matmul::matmul(
+        b_mat.as_mut(),
+        faer::Accum::Replace,
+        q_mat.as_ref().transpose(),
+        x_ref,
+        1.0f32,
         par,
     );
-    let mut q_col_sums = vec![0.0f64; k_extra];
-    for r in 0..n_samples {
-        let row = &q_buf[r * k_extra..(r + 1) * k_extra];
-        for c in 0..k_extra {
-            q_col_sums[c] += row[c] as f64;
-        }
-    }
     for i in 0..k_extra {
-        let qs = q_col_sums[i];
-        let row = &mut b_buf[i * n_features..(i + 1) * n_features];
+        let mut qs = 0.0f64;
+        for r in 0..n_samples {
+            qs += q_mat[(r, i)] as f64;
+        }
         for j in 0..n_features {
-            row[j] -= (qs * mean[j] as f64) as f32;
+            b_mat[(i, j)] -= (qs * mean[j] as f64) as f32;
         }
     }
 
-    let b_mat = faer::MatRef::from_row_major_slice(&b_buf, k_extra, n_features);
     let svd = b_mat
         .thin_svd()
         .map_err(|_| Error::NumericalFailure("randomized SVD failed on projected matrix".into()))?;
@@ -609,63 +678,49 @@ fn fit_randomized(
     Ok((components, singular_values))
 }
 
-/// Compute `out = (X - mean) * rhs` where `X` is `(n, d)` and `rhs` is `(d, cols)`.
-#[allow(clippy::too_many_arguments)]
-fn mul_centered_right(
-    x: &[f32],
-    n: usize,
-    d: usize,
+/// Compute `out = (X - mean) * rhs` directly on `faer` matrix views.
+fn mul_centered_right_mat(
+    x: faer::MatRef<'_, f32>,
     mean: &[f32],
-    rhs: &[f32],
-    cols: usize,
-    out: &mut [f32],
+    rhs: faer::MatRef<'_, f32>,
+    mut out: faer::MatMut<'_, f32>,
     par: faer::Par,
 ) {
-    gemm_row_major(false, false, n, cols, d, 1.0, x, rhs, 0.0, out, par);
-    let mut mu_rhs = vec![0.0f64; cols];
-    for i in 0..d {
-        let mi = mean[i] as f64;
-        let row = &rhs[i * cols..(i + 1) * cols];
-        for j in 0..cols {
-            mu_rhs[j] += mi * row[j] as f64;
+    let n = x.nrows();
+    let d = x.ncols();
+    let cols = rhs.ncols();
+    faer::linalg::matmul::matmul(out.as_mut(), faer::Accum::Replace, x, rhs, 1.0f32, par);
+    for j in 0..cols {
+        let mut mu_r = 0.0f64;
+        for i in 0..d {
+            mu_r += mean[i] as f64 * rhs[(i, j)] as f64;
+        }
+        let shift = mu_r as f32;
+        for r in 0..n {
+            out[(r, j)] -= shift;
         }
     }
-    let sub = |row: &mut [f32]| {
-        for j in 0..cols {
-            row[j] -= mu_rhs[j] as f32;
-        }
-    };
-    #[cfg(feature = "parallel")]
-    out.par_chunks_mut(cols).for_each(sub);
-    #[cfg(not(feature = "parallel"))]
-    out.chunks_mut(cols).for_each(sub);
 }
 
-/// Compute `out = (X - mean)^T * rhs` where `X` is `(n, d)` and `rhs` is `(n, cols)`.
-#[allow(clippy::too_many_arguments)]
-fn mul_centered_left_t(
-    x: &[f32],
-    n: usize,
-    d: usize,
+/// Compute `out = (X - mean)^T * rhs` directly on `faer` matrix views.
+fn mul_centered_left_t_mat(
+    x: faer::MatRef<'_, f32>,
     mean: &[f32],
-    rhs: &[f32],
-    cols: usize,
-    out: &mut [f32],
+    rhs: faer::MatRef<'_, f32>,
+    mut out: faer::MatMut<'_, f32>,
     par: faer::Par,
 ) {
-    gemm_row_major(true, false, d, cols, n, 1.0, x, rhs, 0.0, out, par);
-    let mut col_sums = vec![0.0f64; cols];
-    for r in 0..n {
-        let row = &rhs[r * cols..(r + 1) * cols];
-        for j in 0..cols {
-            col_sums[j] += row[j] as f64;
+    let n = x.nrows();
+    let d = x.ncols();
+    let cols = rhs.ncols();
+    faer::linalg::matmul::matmul(out.as_mut(), faer::Accum::Replace, x.transpose(), rhs, 1.0f32, par);
+    for j in 0..cols {
+        let mut col_sum = 0.0f64;
+        for r in 0..n {
+            col_sum += rhs[(r, j)] as f64;
         }
-    }
-    for f in 0..d {
-        let mf = mean[f] as f64;
-        let row = &mut out[f * cols..(f + 1) * cols];
-        for j in 0..cols {
-            row[j] -= (mf * col_sums[j]) as f32;
+        for f in 0..d {
+            out[(f, j)] -= (mean[f] as f64 * col_sum) as f32;
         }
     }
 }

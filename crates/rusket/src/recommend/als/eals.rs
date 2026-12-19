@@ -85,8 +85,7 @@ pub(crate) fn solve_one_side_eals(
 
         EALS_SCRATCH.with(|cell| {
             let mut borrow = cell.borrow_mut();
-            let (ref mut r_hat, ref mut s_u, ref mut yi_cols, ref mut w_vec, ref mut c0_vec) =
-                *borrow;
+            let (ref mut r_hat, ref mut s_u, ref mut yi_cols, ref mut w_vec, ref mut c0_vec) = *borrow;
 
             r_hat.clear();
             r_hat.resize(nnz, 0.0);

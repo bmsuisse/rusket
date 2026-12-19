@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::data::Transactions;
 use crate::error::{Error, Result};
 use crate::mining::common::{
-    BitSet, build_bitsets, count_items, filter_and_sort_items, resolve_min_count,
-    transactions_from_csr, validate_max_len,
+    BitSet, build_bitsets, count_items, filter_and_sort_items, resolve_min_count, transactions_from_csr,
+    validate_max_len,
 };
 use crate::mining::result::FrequentItemsets;
 
@@ -138,14 +138,7 @@ fn expand_pep_item(
 
     if max_len.is_none_or(|ml| base_iset.len() < ml) && !next_active.is_empty() {
         let mut sub_results = Vec::new();
-        negfin_dfs(
-            base_iset,
-            &next_active,
-            min_count,
-            max_len,
-            aborted,
-            &mut sub_results,
-        )?;
+        negfin_dfs(base_iset, &next_active, min_count, max_len, aborted, &mut sub_results)?;
         if promoted.is_empty() {
             results.extend(sub_results);
         } else {
@@ -242,12 +235,7 @@ impl NegFin {
     }
 
     /// Mine frequent itemsets from a binary CSR matrix (`indptr`, `indices`, `n_items`).
-    pub fn mine_csr(
-        &self,
-        indptr: &[i32],
-        indices: &[i32],
-        n_items: usize,
-    ) -> Result<FrequentItemsets> {
+    pub fn mine_csr(&self, indptr: &[i32], indices: &[i32], n_items: usize) -> Result<FrequentItemsets> {
         let txns = transactions_from_csr(indptr, indices, n_items)?;
         self.mine(&txns)
     }
@@ -266,9 +254,7 @@ pub(crate) fn mine_negfin_txns(
 ) -> Result<FrequentItemsets> {
     let n_rows = txns.n_transactions() as u64;
     let item_counts = count_items(txns);
-    let Some((global_to_local, original_items)) =
-        filter_and_sort_items(&item_counts, min_count, true)
-    else {
+    let Some((global_to_local, original_items)) = filter_and_sort_items(&item_counts, min_count, true) else {
         return Ok(FrequentItemsets::empty(n_rows));
     };
 
@@ -305,10 +291,7 @@ pub(crate) fn mine_negfin_txns(
     type ItemsetBatch = Vec<(u64, Vec<u32>)>;
 
     #[cfg(feature = "parallel")]
-    let nested: Result<Vec<ItemsetBatch>> = (0..active_items.len())
-        .into_par_iter()
-        .map(mine_root)
-        .collect();
+    let nested: Result<Vec<ItemsetBatch>> = (0..active_items.len()).into_par_iter().map(mine_root).collect();
 
     #[cfg(not(feature = "parallel"))]
     let nested: Result<Vec<ItemsetBatch>> = (0..active_items.len()).map(mine_root).collect();

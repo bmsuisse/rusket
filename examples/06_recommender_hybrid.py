@@ -11,66 +11,68 @@ from a single Recommender object:
 3.  **Batch scoring** — overnight CRM pipeline for all users
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 from scipy import sparse as sp
 
 from rusket import ALS, FPGrowth, Recommender
 
-# ── 1. Synthetic purchase history ────────────────────────────────────────────
-rng = np.random.default_rng(42)
-n_users, n_items = 100, 50
 
-# Sparse purchase matrix (implicit feedback)
-purchase_prob = 0.08
-purchases = (rng.random((n_users, n_items)) < purchase_prob).astype(np.float32)
-csr = sp.csr_matrix(purchases)
+def main() -> None:
+    # ── 1. Synthetic purchase history ────────────────────────────────────────
+    rng = np.random.default_rng(42)
+    n_users, n_items = 100, 50
 
-print(f"Users: {n_users}  |  Items: {n_items}  |  Purchases: {csr.nnz:,}")
+    purchase_prob = 0.08
+    purchases = (rng.random((n_users, n_items)) < purchase_prob).astype(np.float32)
+    csr = sp.csr_matrix(purchases)
 
-# ── 2. Train ALS model ──────────────────────────────────────────────────────
-als = ALS(factors=16, iterations=10, seed=42)
-als.fit(csr)
+    print(f"Users: {n_users}  |  Items: {n_items}  |  Purchases: {csr.nnz:,}")
 
-items, scores = als.recommend_items(user_id=0, n=5, exclude_seen=True)
-print(f"\n[ALS only] User 0 top-5 items: {items.tolist()}")
-print(f"           Scores:             {scores.round(3).tolist()}")
+    # ── 2. Train ALS model ───────────────────────────────────────────────────
+    als = ALS(factors=16, iterations=10, seed=42)
+    als.fit(csr)
 
-# ── 3. Mine basket association rules ────────────────────────────────────────
-basket_df = pd.DataFrame(purchases.astype(bool), columns=[f"item_{i}" for i in range(n_items)])
-miner = FPGrowth(basket_df, min_support=0.05)
-freq = miner.mine(use_colnames=True)
-rules = miner.association_rules(metric="lift", min_threshold=1.0)
+    items, scores = als.recommend_items(user_id=0, n=5, exclude_seen=True)
+    print(f"\n[ALS only] User 0 top-5 items: {items.tolist()}")
+    print(f"           Scores:             {scores.round(3).tolist()}")
 
-print(f"\nFrequent itemsets found: {len(freq):,}")
-print(f"Association rules:      {len(rules):,}")
+    # ── 3. Mine basket association rules ─────────────────────────────────────
+    basket_df = pd.DataFrame(purchases.astype(bool), columns=[f"item_{i}" for i in range(n_items)])
+    miner = FPGrowth(basket_df, min_support=0.05)
+    freq = miner.mine(use_colnames=True)
+    rules = miner.association_rules(metric="lift", min_threshold=1.0)
 
-# ── 4. Create Hybrid Recommender ────────────────────────────────────────────
-rec = Recommender(model=als, rules_df=rules)
+    print(f"\nFrequent itemsets found: {len(freq):,}")
+    print(f"Association rules:      {len(rules):,}")
 
-# Homepage recommendation
-hybrid_items, hybrid_scores = rec.recommend_for_user(user_id=0, n=5)
-print(f"\n[Hybrid] User 0 top-5 items: {hybrid_items.tolist()}")
+    # ── 4. Create Hybrid Recommender ─────────────────────────────────────────
+    rec = Recommender(model=als, rules_df=rules)
 
-# Cart cross-sell
-cart = [f"item_{i}" for i in items[:2]]
-cross_sell = rec.recommend_for_cart(cart_items=list(items[:2]), n=3)
-print(f"\n[Cart cross-sell] Cart={cart}  Suggestions={cross_sell}")
+    hybrid_items, _hybrid_scores = rec.recommend_for_user(user_id=0, n=5)
+    print(f"\n[Hybrid] User 0 top-5 items: {hybrid_items.tolist()}")
 
-# ── 5. Batch scoring ────────────────────────────────────────────────────────
-user_df = pd.DataFrame({"user_id": range(10)})
-batch = rec.predict_next_chunk(user_df, user_col="user_id", k=3)
-print(f"\n[Batch] First 5 rows:\n{batch.head()}")
+    cart = [f"item_{i}" for i in items[:2]]
+    cross_sell = rec.recommend_for_cart(cart_items=list(items[:2]), n=3)
+    print(f"\n[Cart cross-sell] Cart={cart}  Suggestions={cross_sell}")
 
-# ── 6. Save & Load the trained model ────────────────────────────────────────
-als.save("als_model.pkl")
-loaded = ALS.load("als_model.pkl")
-loaded_items, _ = loaded.recommend_items(user_id=0, n=5, exclude_seen=True)
-assert np.array_equal(items, loaded_items), "Save/load round-trip failed!"
-print("\n✅ Model save/load round-trip verified.")
+    # ── 5. Batch scoring ─────────────────────────────────────────────────────
+    user_df = pd.DataFrame({"user_id": range(10)})
+    batch = rec.predict_next_chunk(user_df, user_col="user_id", k=3)
+    print(f"\n[Batch] First 5 rows:\n{batch.head()}")
 
-# Cleanup
-import os
-os.remove("als_model.pkl")
+    # ── 6. Save & Load the trained model ─────────────────────────────────────
+    als.save("als_model.pkl")
+    loaded = ALS.load("als_model.pkl")
+    loaded_items, _ = loaded.recommend_items(user_id=0, n=5, exclude_seen=True)
+    assert np.array_equal(items, loaded_items), "Save/load round-trip failed!"
+    print("\n✅ Model save/load round-trip verified.")
 
-print("\nDone! 🎉")
+    os.remove("als_model.pkl")
+    print("\nDone! 🎉")
+
+
+if __name__ == "__main__":
+    main()

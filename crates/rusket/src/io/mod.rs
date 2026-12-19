@@ -94,8 +94,8 @@ pub fn save_als_model(model: &AlsModel, dir: impl AsRef<Path>) -> Result<()> {
 pub fn load_als_model(dir: impl AsRef<Path>) -> Result<AlsModel> {
     let dir = dir.as_ref();
     let manifest_raw = fs::read_to_string(dir.join("manifest.json"))?;
-    let manifest: ModelManifest = serde_json::from_str(&manifest_raw)
-        .map_err(|e| Error::InvalidModel(format!("invalid manifest.json: {e}")))?;
+    let manifest: ModelManifest =
+        serde_json::from_str(&manifest_raw).map_err(|e| Error::InvalidModel(format!("invalid manifest.json: {e}")))?;
     if manifest.format_version != FORMAT_VERSION {
         return Err(Error::InvalidModel(format!(
             "unsupported format_version {} (expected {FORMAT_VERSION})",

@@ -29,22 +29,10 @@ const IDX_CONFIDENCE: usize = 3;
 
 #[inline]
 pub(crate) fn compute_metrics(s_ac: f64, s_a: f64, s_c: f64) -> [f64; 12] {
-    let confidence = if s_a == 0.0 {
-        f64::INFINITY
-    } else {
-        s_ac / s_a
-    };
-    let conf_ca = if s_c == 0.0 {
-        f64::INFINITY
-    } else {
-        s_ac / s_c
-    };
+    let confidence = if s_a == 0.0 { f64::INFINITY } else { s_ac / s_a };
+    let conf_ca = if s_c == 0.0 { f64::INFINITY } else { s_ac / s_c };
     let support = s_ac;
-    let lift = if s_c == 0.0 {
-        f64::INFINITY
-    } else {
-        confidence / s_c
-    };
+    let lift = if s_c == 0.0 { f64::INFINITY } else { confidence / s_c };
     let representativity = 1.0;
     let leverage = support - s_a * s_c;
     let conviction = if confidence >= 1.0 {
@@ -57,11 +45,7 @@ pub(crate) fn compute_metrics(s_ac: f64, s_a: f64, s_c: f64) -> [f64; 12] {
     let jd = s_a + s_c - support;
     let jaccard = if jd == 0.0 { 0.0 } else { support / jd };
     let cd = 1.0 - s_c;
-    let certainty = if cd == 0.0 {
-        0.0
-    } else {
-        (confidence - s_c) / cd
-    };
+    let certainty = if cd == 0.0 { 0.0 } else { (confidence - s_c) / cd };
     let kulczynski = (confidence + conf_ca) / 2.0;
     [
         s_a,
@@ -404,9 +388,7 @@ impl AssociationRules {
             METRIC_NAMES
                 .iter()
                 .position(|&m| m == self.metric.as_str())
-                .ok_or_else(|| {
-                    Error::InvalidParameter(format!("unknown metric '{}'", self.metric))
-                })?
+                .ok_or_else(|| Error::InvalidParameter(format!("unknown metric '{}'", self.metric)))?
         };
 
         let return_indices: Vec<usize> = self

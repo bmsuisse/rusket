@@ -22,11 +22,11 @@ all-features = true
 
 [features]
 default = ["mining", "recommend", "evaluation", "parallel"]
-mining = []
-recommend = ["dep:faer"]
-sequential = ["recommend"]
-evaluation = ["recommend"]
-embed = ["dep:faer"]
+mining = ["dep:ahash"]
+recommend = ["dep:ahash", "dep:faer"]
+sequential = ["dep:ahash", "recommend"]
+evaluation = ["dep:ahash", "recommend"]
+embed = ["dep:ahash", "dep:faer"]
 parallel = ["dep:rayon"]
 serde = ["dep:serde"]
 safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:bytemuck", "recommend"]
@@ -44,7 +44,7 @@ full = [
 ]
 
 [dependencies]
-ahash.workspace = true
+ahash = { workspace = true, optional = true }
 thiserror.workspace = true
 faer = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
@@ -59,6 +59,37 @@ arrow-schema = { workspace = true, optional = true }
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
+
+[[example]]
+name = "fpgrowth"
+required-features = ["mining"]
+
+[[example]]
+name = "als"
+required-features = ["recommend"]
+
+[[example]]
+name = "rp3beta_sansa"
+required-features = ["recommend"]
+
+[[example]]
+name = "pipeline"
+required-features = ["recommend", "evaluation"]
+
+[[bench]]
+name = "mining"
+harness = false
+required-features = ["mining"]
+
+[[bench]]
+name = "recommenders"
+harness = false
+required-features = ["recommend"]
+
+[[bench]]
+name = "embed_and_eval"
+harness = false
+required-features = ["embed", "evaluation", "recommend"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
