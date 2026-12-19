@@ -23,7 +23,7 @@ def test_autolog():
         model = ALS.from_transactions(df, factors=4, iterations=1, seed=42)
         model.fit()
 
-    client = mlflow.tracking.MlflowClient()
+    client = mlflow.MlflowClient()
     run_data = client.get_run(run.info.run_id).data
 
     assert "factors" in run_data.params
@@ -114,6 +114,7 @@ def test_predict_maps_external_labels_to_internal_indices():
 
     assert len(row["items"]) > 0
     # Returned items must be external item labels, not raw internal indices.
+    assert model._item_labels is not None
     assert set(row["items"]).issubset(set(model._item_labels))
 
     # An unknown external user id must come back as "no recommendations"

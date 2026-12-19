@@ -26,11 +26,11 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-from rusket.recommenders.bpr import BPR
 
 import rusket._rusket as _rusket
 from rusket import ALS, SVD
 from rusket.miners.eclat import Eclat
+from rusket.recommenders.bpr import BPR
 
 # ════════════════════════════════════════════════════════════════════════════
 # Fixtures — rating matrices
@@ -193,11 +193,13 @@ def test_bench_svd_medium_k64(benchmark, mat_medium: sp.csr_matrix) -> None:
 def _svdpp_inputs(mat: sp.csr_matrix):
     mat = mat.astype(np.float32)
     mat.sort_indices()
+    assert mat.shape is not None
     return (
         mat.indptr.astype(np.int64),
         mat.indices.astype(np.int32),
-        mat.data,
-        *mat.shape,
+        np.asarray(mat.data, dtype=np.float32),
+        int(mat.shape[0]),
+        int(mat.shape[1]),
     )
 
 

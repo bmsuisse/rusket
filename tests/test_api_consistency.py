@@ -21,9 +21,7 @@ from rusket.model import ImplicitRecommender, Miner, RuleMinerMixin, SequentialR
 # ─── Class registries ────────────────────────────────────────────────────────
 
 OPTIONAL_IMPLICIT_RECOMMENDERS = [
-    getattr(rusket, name)
-    for name in ("RP3beta", "ELSA", "SANSA", "GFCF")
-    if hasattr(rusket, name)
+    getattr(rusket, name) for name in ("RP3beta", "ELSA", "SANSA", "GFCF") if hasattr(rusket, name)
 ]
 IMPLICIT_RECOMMENDERS = [
     rusket.ALS,
@@ -41,11 +39,7 @@ RULE_MINERS = [rusket.FPGrowth, rusket.Eclat]
 
 # FM is standalone — no from_transactions, no recommend_items in the usual sense
 STANDALONE = [rusket.FM]
-OPTIONAL_EMBEDDERS = [
-    getattr(rusket, name)
-    for name in ("IncrementalPCA",)
-    if hasattr(rusket, name)
-]
+OPTIONAL_EMBEDDERS = [getattr(rusket, name) for name in ("IncrementalPCA",) if hasattr(rusket, name)]
 
 ALL_CLASSES = ALL_RECOMMENDERS + RULE_MINERS + STANDALONE
 
@@ -75,11 +69,7 @@ class TestClassHierarchy:
 
 # Deterministic models don't need seed (EASE, ItemKNN, RP3beta, SANSA, GFCF)
 _DETERMINISTIC_NAMES = ("EASE", "ItemKNN", "RP3Beta", "RP3beta", "SANSA", "GFCF")
-STOCHASTIC_MODELS = [
-    cls
-    for cls in ALL_RECOMMENDERS + STANDALONE
-    if cls.__name__ not in _DETERMINISTIC_NAMES
-]
+STOCHASTIC_MODELS = [cls for cls in ALL_RECOMMENDERS + STANDALONE if cls.__name__ not in _DETERMINISTIC_NAMES]
 
 
 class TestInitSignature:
@@ -226,12 +216,7 @@ class TestEmbedders:
     )
     def test_embedder_api(self, cls: type) -> None:
         assert cls.__doc__ is not None, f"{cls.__name__} must have a class docstring"
-        assert hasattr(cls, "fit") or hasattr(cls, "partial_fit"), (
-            f"{cls.__name__} must expose fit or partial_fit"
-        )
+        assert hasattr(cls, "fit") or hasattr(cls, "partial_fit"), f"{cls.__name__} must expose fit or partial_fit"
         assert hasattr(cls, "transform"), f"{cls.__name__} must expose transform"
         sig = inspect.signature(cls.__init__)
-        assert "random_state" not in sig.parameters, (
-            f"{cls.__name__}.__init__ uses 'random_state' — rename to 'seed'"
-        )
-
+        assert "random_state" not in sig.parameters, f"{cls.__name__}.__init__ uses 'random_state' — rename to 'seed'"

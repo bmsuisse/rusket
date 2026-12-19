@@ -34,7 +34,9 @@ _RUST_CSR = {
 }
 
 
-def from_arrow_stream(stream_obj: Any, row_col: str, col_col: str, val_col: str | None = None) -> tuple[Any, list[str], list[str]]:
+def from_arrow_stream(
+    stream_obj: Any, row_col: str, col_col: str, val_col: str | None = None
+) -> tuple[Any, list[str], list[str]]:
     """Convert an Arrow PyCapsule stream (``__arrow_c_stream__``) into a SciPy CSR matrix.
 
     Returns
@@ -44,9 +46,7 @@ def from_arrow_stream(stream_obj: Any, row_col: str, col_col: str, val_col: str 
     """
     from scipy import sparse as sp
 
-    indptr, indices, data, row_labels, col_labels = _rust.arrow_to_csr(
-        stream_obj, row_col, col_col, val_col
-    )
+    indptr, indices, data, row_labels, col_labels = _rust.arrow_to_csr(stream_obj, row_col, col_col, val_col)
     csr = sp.csr_matrix(
         (data, indices, indptr),
         shape=(len(row_labels), len(col_labels)),
@@ -167,7 +167,11 @@ def _validate_dense_array(arr: np.ndarray, null_values: bool, label: str = "inpu
         invalid = (arr != 0) & (arr != 1) & (~np.isnan(arr))
         if bool(invalid.any()):
             bad = arr[invalid][0]
-            raise ValueError(f"The allowed values for {label} are True, False, 0, 1" + (", NaN" if null_values else "") + f". Found value {bad}")
+            raise ValueError(
+                f"The allowed values for {label} are True, False, 0, 1"
+                + (", NaN" if null_values else "")
+                + f". Found value {bad}"
+            )
         if has_nan:
             arr = np.nan_to_num(arr, nan=0.0)
         return np.ascontiguousarray(arr, dtype=np.uint8)

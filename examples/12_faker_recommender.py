@@ -85,9 +85,7 @@ def main() -> None:
     print(f"  Products:  {df['product_sku'].nunique()}")
     print(f"\nSample:\n{df.head()}\n")
 
-    train_df, test_df = train_test_split(
-        df, user_col="customer_id", item_col="product_sku", test_size=0.2
-    )
+    train_df, test_df = train_test_split(df, user_col="customer_id", item_col="product_sku", test_size=0.2)
     print(f"Train: {len(train_df):,}  |  Test: {len(test_df):,}\n")
 
     model = ALS.from_transactions(

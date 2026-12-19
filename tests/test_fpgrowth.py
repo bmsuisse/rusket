@@ -502,7 +502,7 @@ def test_fpgrowth_properties(matrix, min_support):
 
     from rusket import fpgrowth
 
-    df_test = pd.DataFrame(matrix, columns=["A", "B", "C", "D", "E"])
+    df_test = pd.DataFrame(matrix, columns=pd.Index(["A", "B", "C", "D", "E"]))
     freq = fpgrowth(df_test, min_support=min_support, use_colnames=True)
     if not freq.empty:
         assert (freq["support"] >= min_support - 1e-5).all()

@@ -55,7 +55,7 @@ KOSARAK_ITEMSETS: list[tuple[list[int], int]] = [
 ]
 
 # (antecedent, consequent) -> (confidence, lift, support)
-EXPECTED_RULES: dict[tuple[tuple[int], tuple[int]], tuple[float, float, float]] = {
+EXPECTED_RULES: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[float, float, float]] = {
     ((6,), (1, 11)): (0.143, 1.542, 0.0870),
     ((11,), (1, 6)): (0.236, 1.772, 0.0870),
     ((218,), (148,)): (0.664, 9.400, 0.059),
@@ -170,7 +170,7 @@ class TestKosarakRules:
             key = (tuple(row["antecedents"]), tuple(row["consequents"]))
             if key in EXPECTED_RULES:
                 expected_conf, _, _ = EXPECTED_RULES[key]
-                assert _fuzzy_eq(row["confidence"], expected_conf), (
+                assert _fuzzy_eq(float(row["confidence"]), expected_conf), (
                     f"Confidence mismatch for {key}: expected {expected_conf}, got {row['confidence']:.3f}"
                 )
 
@@ -180,7 +180,7 @@ class TestKosarakRules:
             key = (tuple(row["antecedents"]), tuple(row["consequents"]))
             if key in EXPECTED_RULES:
                 _, expected_lift, _ = EXPECTED_RULES[key]
-                assert _fuzzy_eq(row["lift"], expected_lift), (
+                assert _fuzzy_eq(float(row["lift"]), expected_lift), (
                     f"Lift mismatch for {key}: expected {expected_lift}, got {row['lift']:.3f}"
                 )
 
@@ -190,6 +190,6 @@ class TestKosarakRules:
             key = (tuple(row["antecedents"]), tuple(row["consequents"]))
             if key in EXPECTED_RULES:
                 _, _, expected_sup = EXPECTED_RULES[key]
-                assert _fuzzy_eq(row["support"], expected_sup), (
+                assert _fuzzy_eq(float(row["support"]), expected_sup), (
                     f"Support mismatch for {key}: expected {expected_sup}, got {row['support']:.3f}"
                 )

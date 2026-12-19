@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+
 from rusket.export.hybrid_embedding import HybridEmbeddingIndex
 from rusket.export.vector_export import export_multi_vectors
 

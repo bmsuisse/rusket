@@ -39,6 +39,7 @@ def download_online_retail(data_dir: Path) -> pd.DataFrame:
     df = df[df["Quantity"] > 0]
     return df
 
+
 def main():
     # 1. Load the data
     data_dir = Path(__file__).parent.parent / "benchdata"
@@ -63,6 +64,7 @@ def main():
     # 4. PCA Reduction
     print("Computing 3D PCA mapping with Rust backend...")
     import rusket
+
     item_pca = rusket.pca3(item_factors_norm)
 
     # 5. Build DataFrame for Plotly

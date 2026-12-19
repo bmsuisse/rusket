@@ -152,7 +152,7 @@ def test_eclat_sparse_retail() -> None:
     for i in range(n_rows):
         items = rng.choice(n_cols, size=rng.poisson(5), replace=False)
         data[i, items] = True
-    df = pd.DataFrame(data, columns=[f"sku_{j}" for j in range(n_cols)])
+    df = pd.DataFrame(data, columns=pd.Index([f"sku_{j}" for j in range(n_cols)]))
 
     res = eclat(df, min_support=0.01, use_colnames=True, max_len=3)
     assert res.shape[0] >= 0  # just ensure no crash

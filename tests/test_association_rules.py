@@ -37,7 +37,7 @@ cols = [
     "Yogurt",
 ]
 
-df = pd.DataFrame(one_ary, columns=cols).astype(bool)
+df = pd.DataFrame(one_ary, columns=pd.Index(cols)).astype(bool)
 df_freq_items = fpgrowth(df, min_support=0.6, use_colnames=False)
 df_freq_items_with_colnames = fpgrowth(df, min_support=0.6, use_colnames=True)
 
@@ -351,7 +351,7 @@ def test_association_rules_properties(matrix):
 
     from rusket import association_rules, fpgrowth
 
-    df_test = pd.DataFrame(matrix, columns=["A", "B", "C", "D", "E"])
+    df_test = pd.DataFrame(matrix, columns=pd.Index(["A", "B", "C", "D", "E"]))
     freq = fpgrowth(df_test, min_support=0.1, use_colnames=True)
     if len(freq) > 0:
         rules = association_rules(freq, num_itemsets=len(df_test), min_threshold=0.0)

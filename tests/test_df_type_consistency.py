@@ -16,11 +16,11 @@ from __future__ import annotations
 import pandas as pd
 import polars as pl
 import pytest
-from rusket.miners.fin import FIN
-from rusket.miners.lcm import LCM
 
 from rusket.miners.eclat import Eclat
+from rusket.miners.fin import FIN
 from rusket.miners.fpgrowth import FPGrowth
+from rusket.miners.lcm import LCM
 
 # ---------------------------------------------------------------------------
 # Long-format transactional data (used for mine / association_rules)
@@ -47,7 +47,7 @@ _ROWS: list[tuple[str, str]] = [
     ("t8", "bread"),
     ("t8", "milk"),
 ]
-_PANDAS_DF = pd.DataFrame(_ROWS, columns=["txn_id", "item"])
+_PANDAS_DF = pd.DataFrame(_ROWS, columns=pd.Index(["txn_id", "item"]))
 _POLARS_DF = pl.DataFrame({"txn_id": [t for t, _ in _ROWS], "item": [i for _, i in _ROWS]})
 
 # ---------------------------------------------------------------------------

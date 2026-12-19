@@ -37,14 +37,14 @@ jobs:
       - run: cargo publish -p rusket --dry-run --locked
 
   rust-msrv:
-    name: Rust MSRV (1.85)
+    name: Rust MSRV (1.88)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
         with:
-          key: rust-msrv-1.85
+          key: rust-msrv-1.88
       - run: cargo check -p rusket --all-features --locked
 
   python:

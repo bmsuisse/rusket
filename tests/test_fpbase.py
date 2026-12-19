@@ -63,12 +63,12 @@ class FPTestEdgeCases:
         self.fpalgo = fpalgo
 
     def test_all_ones(self) -> None:
-        df = pd.DataFrame([[1, 1], [1, 1], [1, 1]], columns=["A", "B"]).astype(bool)
+        df = pd.DataFrame([[1, 1], [1, 1], [1, 1]], columns=pd.Index(["A", "B"])).astype(bool)
         res = self.fpalgo(df, min_support=1.0)
         assert res.shape[0] > 0
 
     def test_min_support_too_high(self) -> None:
-        df = pd.DataFrame([[1, 0], [0, 1]], columns=["A", "B"]).astype(bool)
+        df = pd.DataFrame([[1, 0], [0, 1]], columns=pd.Index(["A", "B"])).astype(bool)
         res = self.fpalgo(df, min_support=1.0)
         assert res.shape[0] == 0
 
@@ -102,7 +102,7 @@ class FPTestErrors:
             "Unicorn",
             "Yogurt",
         ]
-        self.df = pd.DataFrame(self.one_ary, columns=self.cols).astype(bool)
+        self.df = pd.DataFrame(self.one_ary, columns=pd.Index(self.cols)).astype(bool)
         self.fpalgo = fpalgo
 
     def test_wrong_values_errors(self) -> None:
@@ -116,7 +116,7 @@ class FPTestErrors:
                     df,
                 )
 
-        df2 = pd.DataFrame(self.one_ary, columns=self.cols).copy()
+        df2 = pd.DataFrame(self.one_ary, columns=pd.Index(self.cols)).copy()
         df2.iloc[3, 3] = 2
         test_with_dataframe(df2)
 
@@ -177,7 +177,7 @@ class FPTestEx1:
             "Unicorn",
             "Yogurt",
         ]
-        self.df = pd.DataFrame(self.one_ary, columns=self.cols).astype(bool)
+        self.df = pd.DataFrame(self.one_ary, columns=pd.Index(self.cols)).astype(bool)
         self.fpalgo = fpalgo
 
     def test_tuple_selection(self) -> None:
@@ -247,7 +247,7 @@ class FPTestEx1All(FPTestEx1):
                 [0.6, np.array([5, 10])],
                 [0.6, np.array([3, 5, 8])],
             ],
-            columns=["support", "itemsets"],
+            columns=pd.Index(["support", "itemsets"]),
         )
         compare_dataframes(res_df, expect)
 
@@ -280,7 +280,7 @@ class FPTestEx2:
         database = [["a"], ["b"], ["c", "d"], ["e"]]
         te = TransactionEncoder()
         te_ary = te.fit(database).transform(database)
-        self.df = pd.DataFrame(te_ary, columns=te.columns_)
+        self.df = pd.DataFrame(te_ary, columns=pd.Index(te.columns_))
 
 
 class FPTestEx2All(FPTestEx2):
@@ -299,7 +299,7 @@ class FPTestEx2All(FPTestEx2):
                 [0.25, ("e",)],
                 [0.25, ("c", "d")],
             ],
-            columns=["support", "itemsets"],
+            columns=pd.Index(["support", "itemsets"]),
         )
         compare_dataframes(res_df, expect)
 
@@ -316,7 +316,7 @@ class FPTestEx3:
         database = [["a"], ["b"], ["c", "d"], ["e"]]
         te = TransactionEncoder()
         te_ary = te.fit(database).transform(database)
-        self.df = pd.DataFrame(te_ary, columns=te.columns_)
+        self.df = pd.DataFrame(te_ary, columns=pd.Index(te.columns_))
 
 
 class FPTestEx3All(FPTestEx3):

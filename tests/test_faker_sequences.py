@@ -172,9 +172,9 @@ class TestFakerAnalytics:
     def test_find_substitutes_faker(self) -> None:
         """Build rules from Faker data and check find_substitutes doesn't crash."""
         import numpy as np
-        from rusket._internal.analytics import find_substitutes
 
         from rusket import fpgrowth
+        from rusket._internal.analytics import find_substitutes
 
         fake = Faker()
         Faker.seed(123)
@@ -197,7 +197,7 @@ class TestFakerAnalytics:
             else:
                 matrix[i, 10:] = rng.random(10) < 0.3
 
-        basket_df = pd.DataFrame(matrix, columns=products)
+        basket_df = pd.DataFrame(matrix, columns=pd.Index(products))
         freq = fpgrowth(basket_df, min_support=0.05, use_colnames=True)
 
         if len(freq) > 0:

@@ -1,4 +1,5 @@
 import numpy as np
+
 from rusket.recommenders.als import ALS
 from rusket.recommenders.recommend import Recommender
 

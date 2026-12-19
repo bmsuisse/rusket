@@ -31,16 +31,19 @@ def test_leave_one_out_split_temporal():
     df = pd.DataFrame({"user": [1, 1, 1, 2, 2], "item": [10, 20, 30, 10, 40], "ts": [1.0, 3.0, 2.0, 10.0, 20.0]})
 
     train_df, test_df = leave_one_out_split(df, "user", "item", timestamp_col="ts")
+    assert isinstance(test_df, pd.DataFrame)
 
     assert len(test_df) == 2
 
     # For user 1, max ts is 3.0 (item 20)
+    import numpy as np
+
     user1_test = test_df[test_df["user"] == 1]
-    assert user1_test["item"].iloc[0] == 20
+    assert int(np.asarray(user1_test["item"])[0]) == 20
 
     # For user 2, max ts is 20.0 (item 40)
     user2_test = test_df[test_df["user"] == 2]
-    assert user2_test["item"].iloc[0] == 40
+    assert int(np.asarray(user2_test["item"])[0]) == 40
 
 
 def test_chronological_split():

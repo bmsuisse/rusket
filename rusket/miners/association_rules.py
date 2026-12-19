@@ -68,9 +68,7 @@ def association_rules(
             else:
                 max_support = df["support"].astype(float).max()  # type: ignore[assignment]
             if max_support <= 0.0:
-                raise ValueError(
-                    "Cannot infer `num_itemsets`: maximum support is 0. Pass `num_itemsets` explicitly."
-                )
+                raise ValueError("Cannot infer `num_itemsets`: maximum support is 0. Pass `num_itemsets` explicitly.")
             num_itemsets = max(1, round(1.0 / max_support))
 
     has_string_labels = any(isinstance(x, str) for iset in df["itemsets"] for x in iset)

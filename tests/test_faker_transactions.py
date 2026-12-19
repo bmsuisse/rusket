@@ -47,7 +47,7 @@ def _make_basket_df(
     rank = np.arange(1, n_products + 1, dtype=float)
     support = np.clip(0.55 / rank**0.55, 0.005, 0.55)
     matrix = rng.random((n_transactions, n_products)) < support
-    return pd.DataFrame(matrix.astype(bool), columns=products)
+    return pd.DataFrame(matrix.astype(bool), columns=pd.Index(products))
 
 
 def _make_long_transactions(

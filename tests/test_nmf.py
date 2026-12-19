@@ -83,7 +83,7 @@ def test_nmf_user_out_of_bounds() -> None:
 def test_nmf_factors_nonnegative() -> None:
     """Verify that factors stay non-negative after fitting on a larger dataset."""
     rng = np.random.RandomState(123)
-    X = sp.random(50, 30, density=0.1, format="csr", random_state=rng)
+    X = sp.random(50, 30, density=0.1, format="csr", rng=rng)  # type: ignore[call-overload]
     X.data[:] = np.abs(X.data)  # ensure non-negative input
 
     model = NMF(factors=8, iterations=100, seed=123).fit(X)

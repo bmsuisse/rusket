@@ -78,6 +78,7 @@ def test_spark_als_grouped_arrow_schema_accepts_string_labels():
     from rusket.integrations import spark as rusket_spark
 
     schema = rusket_spark.als_grouped.__doc__
+    assert schema is not None
     assert "array of strings" in schema  # docstring documents the fixed contract
 
     res_df = pd.DataFrame(

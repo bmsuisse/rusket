@@ -277,7 +277,7 @@ class TestFromSpark:
         """Spark and Pandas paths must produce equivalent boolean matrices."""
         data = [(1, "bread"), (1, "milk"), (2, "bread"), (2, "eggs"), (3, "milk")]
         spark_df = spark.createDataFrame(data, ["txn", "item"])
-        pd_df = pd.DataFrame(data, columns=["txn", "item"])
+        pd_df = pd.DataFrame(data, columns=pd.Index(["txn", "item"]))
 
         spark_result = from_transactions(spark_df).toPandas()
         pd_result = from_transactions(pd_df)

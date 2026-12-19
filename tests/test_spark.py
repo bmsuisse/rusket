@@ -283,9 +283,9 @@ def test_rules_grouped(spark_session) -> None:
 
 
 def test_recommend_batches(spark_session) -> None:
+    from rusket.integrations.spark import recommend_batches
     from rusket.recommenders.als import ALS
     from rusket.recommenders.recommend import Recommender
-    from rusket.integrations.spark import recommend_batches
 
     # Train a quick ALS model locally
     train_df = pd.DataFrame(

@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 import pyarrow as pa
+
 from rusket.miners.streaming import FPMiner
 
 

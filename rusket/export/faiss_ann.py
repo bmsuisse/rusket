@@ -154,9 +154,7 @@ class FAISSIndex:
         if vectors.ndim != 2:
             raise ValueError(f"Expected 1D or 2D query array, got shape {vectors.shape}.")
         if vectors.shape[1] != self._dim:
-            raise ValueError(
-                f"Query dimension mismatch: expected {self._dim}, got {vectors.shape[1]}."
-            )
+            raise ValueError(f"Query dimension mismatch: expected {self._dim}, got {vectors.shape[1]}.")
         if self.normalize:
             vectors = self._l2_normalize(vectors)
         scores, ids = self._index.search(vectors, k)

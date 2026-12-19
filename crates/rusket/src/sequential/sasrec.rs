@@ -173,7 +173,7 @@ impl SasRec {
         if self.factors == 0 {
             return Err(Error::InvalidParameter("factors must be >= 1".into()));
         }
-        if self.n_heads == 0 || self.factors % self.n_heads != 0 {
+        if self.n_heads == 0 || !self.factors.is_multiple_of(self.n_heads) {
             return Err(Error::InvalidParameter(
                 "n_heads must be >= 1 and divide factors evenly".into(),
             ));

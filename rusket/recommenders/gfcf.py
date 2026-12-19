@@ -69,10 +69,7 @@ class GFCF(ImplicitRecommender):
         self.fitted: bool = False
 
     def __repr__(self) -> str:
-        return (
-            f"GFCF(factors={self.factors}, alpha={self.alpha}, "
-            f"n_iter={self.n_iter}, seed={self.seed})"
-        )
+        return f"GFCF(factors={self.factors}, alpha={self.alpha}, n_iter={self.n_iter}, seed={self.seed})"
 
     def fit(self, interactions: Any = None) -> GFCF:
         """Fit the GF-CF graph filter model on the user-item interaction matrix.

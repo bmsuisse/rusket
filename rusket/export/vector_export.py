@@ -549,10 +549,7 @@ def _export_pgvector(
                 cur.execute(sql_mod.SQL("DROP TABLE IF EXISTS {}").format(quoted))
                 cur.execute(
                     sql_mod.SQL(
-                        "CREATE TABLE {} ("
-                        "id TEXT PRIMARY KEY, "
-                        "embedding vector({}), "
-                        "payload JSONB DEFAULT '{{}}')"
+                        "CREATE TABLE {} (id TEXT PRIMARY KEY, embedding vector({}), payload JSONB DEFAULT '{{}}')"
                     ).format(quoted, sql_mod.Literal(dim))
                 )
             else:
@@ -746,10 +743,14 @@ def _export_elasticsearch(
             pass
         client.indices.create(
             index=index_name,
-            body={"mappings": {"properties": {
-                "embedding": {"type": "dense_vector", "dims": d, "index": True, "similarity": "dot_product"},
-                "payload": {"type": "object", "enabled": False},
-            }}},
+            body={
+                "mappings": {
+                    "properties": {
+                        "embedding": {"type": "dense_vector", "dims": d, "index": True, "similarity": "dot_product"},
+                        "payload": {"type": "object", "enabled": False},
+                    }
+                }
+            },
         )
 
     for start in range(0, n, batch_size):

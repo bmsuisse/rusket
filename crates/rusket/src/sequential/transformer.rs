@@ -534,7 +534,7 @@ impl TransformerBlock {
         dropout: f32,
         seed: u64,
     ) -> Self {
-        assert!(d_model > 0 && n_heads > 0 && d_model % n_heads == 0);
+        assert!(d_model > 0 && n_heads > 0 && d_model.is_multiple_of(n_heads));
         let scale_attn = (2.0 / (d_model + d_model) as f32).sqrt();
         let scale_ffn = (2.0 / (d_model + d_ff) as f32).sqrt();
 

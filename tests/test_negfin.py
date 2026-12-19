@@ -1,9 +1,9 @@
 import numpy as np
 import pandas as pd
-from rusket.miners.negfin import NegFIN
 from scipy import sparse
 
 from rusket.miners.mine import mine
+from rusket.miners.negfin import NegFIN
 
 # Simple dataset 1
 TRANSACTIONS = [
@@ -34,7 +34,7 @@ def test_negfin_basic():
     assert "itemsets" in res.columns
 
     # 'bread' appears in 4/5 transactions
-    sup_bread = res[res["itemsets"].apply(lambda x: tuple(x) == ("bread",))]["support"].values[0]
+    sup_bread = float(np.asarray(res[res["itemsets"].apply(lambda x: tuple(x) == ("bread",))]["support"])[0])
     assert sup_bread == 0.8
 
 
@@ -61,7 +61,7 @@ def test_negfin_sparse():
     assert "support" in res.columns
     assert "itemsets" in res.columns
 
-    sup_diaper = res[res["itemsets"].apply(lambda x: tuple(x) == ("diaper",))]["support"].values[0]
+    sup_diaper = float(np.asarray(res[res["itemsets"].apply(lambda x: tuple(x) == ("diaper",))]["support"])[0])
     assert np.isclose(sup_diaper, 0.8)
 
 

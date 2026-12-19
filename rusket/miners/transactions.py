@@ -654,7 +654,11 @@ def from_transactions_csr(
         n_rows = max(0, len(indptr) - 1)
         n_cols = len(col_labels)
         csr = sp.csr_matrix(
-            (np.ones(len(indices), dtype=np.int8), np.asarray(indices, dtype=np.int64), np.asarray(indptr, dtype=np.int64)),
+            (
+                np.ones(len(indices), dtype=np.int8),
+                np.asarray(indices, dtype=np.int64),
+                np.asarray(indptr, dtype=np.int64),
+            ),
             shape=(n_rows, n_cols),
         )
         csr.data = np.minimum(csr.data, 1)

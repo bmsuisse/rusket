@@ -1,5 +1,6 @@
 """Tests for global CUDA enable/disable configuration."""
 
+import rusket
 from rusket._internal._config import (
     _auto_detect_cuda,
     _resolve_cuda,
@@ -7,8 +8,6 @@ from rusket._internal._config import (
     enable_cuda,
     is_cuda_enabled,
 )
-
-import rusket
 
 
 def test_default_without_cuda_hardware():
@@ -121,8 +120,9 @@ def _stub_cupy_with_device(monkeypatch, device_count: int = 1):
     import importlib.machinery
     import sys
     import types
+    from typing import Any
 
-    cupy = types.ModuleType("cupy")
+    cupy: Any = types.ModuleType("cupy")
     cupy.__spec__ = importlib.machinery.ModuleSpec("cupy", loader=None)
     cupy.cuda = types.SimpleNamespace(runtime=types.SimpleNamespace(getDeviceCount=lambda: device_count))
     monkeypatch.setitem(sys.modules, "cupy", cupy)

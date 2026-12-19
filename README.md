@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://pypi.org/project/rusket/"><img src="https://img.shields.io/pypi/v/rusket?color=%2334D058&logo=pypi&logoColor=white" alt="PyPI"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-blue?logo=python&logoColor=white" alt="Python"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust" alt="Rust"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust" alt="Rust"></a>
   <a href="https://crates.io/crates/rusket"><img src="https://img.shields.io/crates/v/rusket.svg?color=%23DEA584&logo=rust" alt="crates.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
   <a href="https://bmsuisse.github.io/rusket/"><img src="https://img.shields.io/badge/docs-Zensical-blue" alt="Docs"></a>
@@ -1041,7 +1041,7 @@ To pass the "1 Billion Row" threshold without OOM crashes, `rusket` employs a ze
 
 ### Prerequisites
 
-- **Rust** 1.85+ (`rustup update`)
+- **Rust** 1.88+ (`rustup update`)
 - **Python** 3.10+
 - [**uv**](https://docs.astral.sh/uv/) (recommended package manager)
 

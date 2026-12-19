@@ -41,7 +41,7 @@ class TestBERT4Rec:
 
         df = pd.DataFrame(
             [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (1, 4)],
-            columns=["user_id", "item_id"],
+            columns=pd.Index(["user_id", "item_id"]),
         )
         model = rusket.BERT4Rec.from_transactions(
             df,

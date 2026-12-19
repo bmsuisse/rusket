@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+
 from rusket.sequential.sasrec import SASRec
 
 

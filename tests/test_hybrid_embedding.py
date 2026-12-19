@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from rusket.recommenders.als import ALS
+
 from rusket.export.hybrid_embedding import HybridEmbeddingIndex, fuse_embeddings
+from rusket.recommenders.als import ALS
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 

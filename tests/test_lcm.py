@@ -1,5 +1,6 @@
 import pandas as pd
 import pytest
+
 from rusket.miners.lcm import LCM
 
 

@@ -31,7 +31,7 @@ def small_interactions() -> list[tuple[int, int]]:
 def interactions_df(small_interactions):
     import pandas as pd
 
-    return pd.DataFrame(small_interactions, columns=["user_id", "item_id"])
+    return pd.DataFrame(small_interactions, columns=pd.Index(["user_id", "item_id"]))
 
 
 # ─── LightGCN ────────────────────────────────────────────────────────────────
@@ -170,7 +170,7 @@ class TestSASRec:
 
         df = pd.DataFrame(
             [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (1, 4)],
-            columns=["user_id", "item_id"],
+            columns=pd.Index(["user_id", "item_id"]),
         )
         model = rusket.SASRec.from_transactions(
             df,

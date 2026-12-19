@@ -52,6 +52,7 @@ def test_rule_based_recommender_dataframe(sample_data):
 
     model = RuleBasedRecommender.from_transactions(sample_data, rules=rules_df, user_col="user", item_col="item").fit()
 
+    assert model._user_labels is not None and model.item_names is not None
     user_id = model._user_labels.index(1)
 
     ids, scores = model.recommend_items(user_id=user_id, n=2, exclude_seen=True)
@@ -104,6 +105,7 @@ def test_rule_based_unknown_items(sample_data):
 
     model = RuleBasedRecommender.from_transactions(sample_data, rules=rules, user_col="user", item_col="item").fit()
 
+    assert model._user_labels is not None and model.item_names is not None
     user_id = model._user_labels.index(1)
     ids, scores = model.recommend_items(user_id=user_id, n=2, exclude_seen=True)
     recs = [model.item_names[i] for i in ids]
@@ -127,6 +129,7 @@ def test_missing_score_column(sample_data):
         sample_data, rules=rules_df, default_score=4.2, user_col="user", item_col="item"
     ).fit()
 
+    assert model._user_labels is not None and model.item_names is not None
     user_id = model._user_labels.index(1)
     ids, scores = model.recommend_items(user_id=user_id, n=1, exclude_seen=True)
     recs = [model.item_names[i] for i in ids]
