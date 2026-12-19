@@ -1358,7 +1358,7 @@
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="n">knn</span>  <span class="o">=</span> <span class="n">rusket</span><span class="o">.</span><span class="n">ItemKNN</span><span class="p">(</span><span class="n">use_gpu</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>        <span class="c1"># → GPU (explicit override)</span>
 </span></code></pre></div>
 <h2 id="supported-models">Supported Models<a class="headerlink" href="#supported-models" title="Permanent link">&para;</a></h2>
-<p>All 12 recommender models respect the global GPU flag:</p>
+<p>All models accept the <code>use_cuda</code> / <code>use_gpu</code> flag (or inherit the global flag from <code>rusket.enable_gpu()</code> / <code>rusket.enable_cuda()</code>). Model <strong>training</strong> runs in compiled multi-threaded Rust; GPU acceleration is currently applied to <strong>scoring/inference</strong> on the models below:</p>
 <table>
 <thead>
 <tr>
@@ -1369,43 +1369,39 @@
 <tbody>
 <tr>
 <td><strong>ALS / eALS</strong></td>
-<td>Gramian computation, Cholesky factor solve, batch recommendation scoring</td>
+<td>User/item scoring &amp; batch recommendation (<code>gpu_score_user</code>)</td>
 </tr>
 <tr>
 <td><strong>BPR</strong></td>
-<td>SGD factor updates, batch recommend</td>
+<td>User/item scoring (<code>gpu_score_user</code>)</td>
 </tr>
 <tr>
 <td><strong>SVD</strong></td>
-<td>Factor updates, batch scoring</td>
-</tr>
-<tr>
-<td><strong>EASE</strong></td>
-<td>Gram matrix inversion (Cholesky)</td>
-</tr>
-<tr>
-<td><strong>ItemKNN / UserKNN</strong></td>
-<td>Similarity computation and scoring</td>
-</tr>
-<tr>
-<td><strong>LightGCN</strong></td>
-<td>Graph convolution layers, scoring</td>
-</tr>
-<tr>
-<td><strong>FM</strong></td>
-<td>Prediction scores</td>
-</tr>
-<tr>
-<td><strong>FPMC</strong></td>
-<td>Factor updates</td>
-</tr>
-<tr>
-<td><strong>SASRec / BERT4Rec</strong></td>
-<td>Self-attention forward pass, scoring</td>
+<td>User/item scoring (<code>gpu_score_user</code>)</td>
 </tr>
 <tr>
 <td><strong>NMF</strong></td>
-<td>Multiplicative update rules</td>
+<td>User/item scoring (<code>gpu_score_user</code>)</td>
+</tr>
+<tr>
+<td><strong>LightGCN</strong></td>
+<td>User/item scoring (<code>gpu_score_user</code>)</td>
+</tr>
+<tr>
+<td><strong>FPMC</strong></td>
+<td>User/item scoring (<code>gpu_score_user</code>)</td>
+</tr>
+<tr>
+<td><strong>EASE</strong></td>
+<td>Sparse-dense scoring matmul (<code>gpu_sparse_dense_matmul</code>)</td>
+</tr>
+<tr>
+<td><strong>ItemKNN</strong></td>
+<td>Optional CUDA scoring path</td>
+</tr>
+<tr>
+<td><strong>UserKNN / FM / SASRec / BERT4Rec</strong></td>
+<td>Flag accepted for API consistency; executes on Rust CPU backend</td>
 </tr>
 </tbody>
 </table>
