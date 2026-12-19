@@ -92,7 +92,7 @@ jobs:
       # Deliberately not `uv run` -- it would implicitly sync pyproject.toml's
       # dev group and defeat the point of an isolated zero-deps check.
       - run: |
-          .venv-zero-deps/bin/python -c '
+          .venv-zero-deps/bin/python -I -c '
           import sys
           import rusket
 
