@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
+
+from rusket._internal._dependencies import import_optional_dependency
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -73,12 +76,8 @@ def mine_grouped(
     if not use_colnames:
         raise ValueError("mine_grouped requires use_colnames=True to safely manage PySpark schemas across partitions.")
 
-    # We defer the pyspark imports so we don't crash if pyspark is not installed
-    from rusket._dependencies import import_optional_dependency
-
+    # Defer optional deps until execution so importing rusket never requires pyspark
     pa = import_optional_dependency("pyarrow")
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     # 1. Define the output schema for the Spark UDF
@@ -92,9 +91,18 @@ def mine_grouped(
     )
 
     # 2. Define the grouped arrow execution function
-    def _mine_group(table: pa.Table) -> pa.Table:
+    def _mine_group(table: Any) -> Any:
         """Runs within each Spark Task (Node) on an Arrow Table."""
-        # Extract the group identity (safe to grab from row 0)
+        expected_schema = pa.schema(
+            [
+                (group_col, pa.string()),
+                ("support", pa.float64()),
+                ("itemsets", pa.list_(pa.string())),
+            ]
+        )
+        if table.num_rows == 0:
+            return pa.Table.from_batches([], schema=expected_schema)
+
         group_id = str(table.column(group_col)[0].as_py())
 
         # Drop the group column using native PyArrow — input is Arrow, stay in Arrow
@@ -112,31 +120,14 @@ def mine_grouped(
 
         # If no itemsets were found
         if len(result_pd) == 0:
-            return pa.Table.from_batches(
-                [],
-                schema=pa.schema(
-                    [
-                        (group_col, pa.string()),
-                        ("support", pa.float64()),
-                        ("itemsets", pa.list_(pa.string())),
-                    ]
-                ),
-            )
+            return pa.Table.from_batches([], schema=expected_schema)
 
         # Re-attach the group identifier for PySpark tracking
         result_pd.insert(0, group_col, group_id)
 
-        # Yield back as pyarrow table, ensuring we cast to the exact expected schema
-        # PySpark expects `string` and not `large_string` which pandas might create
-        out_table = pa.Table.from_pandas(result_pd)
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("support", pa.float64()),
-                ("itemsets", pa.list_(pa.string())),
-            ]
-        )
-        return out_table.cast(expected_schema)
+        # Yield back as pyarrow table, casting to the exact expected schema
+        # (PySpark expects `string`, not `large_string`).
+        return pa.Table.from_pandas(result_pd).cast(expected_schema)
 
     # 3. Apply the grouped Native Arrow UDF across the PySpark Cluster
     if hasattr(df.groupby(group_col), "applyInArrow"):
@@ -198,11 +189,7 @@ def prefixspan_grouped(
         - `support` (long/int64)
         - `sequence` (array of strings)
     """
-    from rusket._dependencies import import_optional_dependency
-
     pa = import_optional_dependency("pyarrow")
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     schema = T.StructType(
@@ -213,8 +200,18 @@ def prefixspan_grouped(
         ]
     )
 
-    def _prefixspan_group(table: pa.Table) -> pa.Table:
+    def _prefixspan_group(table: Any) -> Any:
         from rusket.miners.prefixspan import PrefixSpan
+
+        expected_schema = pa.schema(
+            [
+                (group_col, pa.string()),
+                ("support", pa.int64()),
+                ("sequence", pa.list_(pa.string())),
+            ]
+        )
+        if table.num_rows == 0:
+            return pa.Table.from_batches([], schema=expected_schema)
 
         group_id = str(table.column(group_col)[0].as_py())
 
@@ -236,28 +233,10 @@ def prefixspan_grouped(
             result_pd["sequence"] = result_pd["sequence"].apply(lambda seq: [str(x) for x in seq])
 
         if len(result_pd) == 0:
-            return pa.Table.from_batches(
-                [],
-                schema=pa.schema(
-                    [
-                        (group_col, pa.string()),
-                        ("support", pa.int64()),
-                        ("sequence", pa.list_(pa.string())),
-                    ]
-                ),
-            )
+            return pa.Table.from_batches([], schema=expected_schema)
 
         result_pd.insert(0, group_col, group_id)
-
-        out_table = pa.Table.from_pandas(result_pd)
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("support", pa.int64()),
-                ("sequence", pa.list_(pa.string())),
-            ]
-        )
-        return out_table.cast(expected_schema)
+        return pa.Table.from_pandas(result_pd).cast(expected_schema)
 
     if hasattr(df.groupby(group_col), "applyInArrow"):
         return df.groupby(group_col).applyInArrow(_prefixspan_group, schema=schema)
@@ -325,12 +304,7 @@ def hupm_grouped(
         - `utility` (double/float64)
         - `itemset` (array of longs/int64)
     """
-    from rusket._dependencies import import_optional_dependency
-
     pa = import_optional_dependency("pyarrow")
-
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     schema = T.StructType(
@@ -341,8 +315,18 @@ def hupm_grouped(
         ]
     )
 
-    def _hupm_group(table: pa.Table) -> pa.Table:
+    def _hupm_group(table: Any) -> Any:
         from rusket.miners.hupm import HUPM
+
+        expected_schema = pa.schema(
+            [
+                (group_col, pa.string()),
+                ("utility", pa.float64()),
+                ("itemset", pa.list_(pa.int64())),
+            ]
+        )
+        if table.num_rows == 0:
+            return pa.Table.from_batches([], schema=expected_schema)
 
         group_id = str(table.column(group_col)[0].as_py())
 
@@ -364,28 +348,10 @@ def hupm_grouped(
             result_pd["itemset"] = result_pd["itemset"].apply(lambda seq: [int(x) for x in seq])
 
         if len(result_pd) == 0:
-            return pa.Table.from_batches(
-                [],
-                schema=pa.schema(
-                    [
-                        (group_col, pa.string()),
-                        ("utility", pa.float64()),
-                        ("itemset", pa.list_(pa.int64())),
-                    ]
-                ),
-            )
+            return pa.Table.from_batches([], schema=expected_schema)
 
         result_pd.insert(0, group_col, group_id)
-
-        out_table = pa.Table.from_pandas(result_pd)
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("utility", pa.float64()),
-                ("itemset", pa.list_(pa.int64())),
-            ]
-        )
-        return out_table.cast(expected_schema)
+        return pa.Table.from_pandas(result_pd).cast(expected_schema)
 
     if hasattr(df.groupby(group_col), "applyInArrow"):
         return df.groupby(group_col).applyInArrow(_hupm_group, schema=schema)
@@ -446,14 +412,8 @@ def rules_grouped(
         A DataFrame containing antecedents, consequents, and all rule metrics,
         prepended with the `group_col`.
     """
-    from rusket._dependencies import import_optional_dependency
-
     pd = import_optional_dependency("pandas")
-    from rusket._dependencies import import_optional_dependency
-
     pa = import_optional_dependency("pyarrow")
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     all_metrics = [
@@ -462,6 +422,7 @@ def rules_grouped(
         "support",
         "confidence",
         "lift",
+        "representativity",
         "leverage",
         "conviction",
         "zhangs_metric",
@@ -480,8 +441,20 @@ def rules_grouped(
 
     schema = T.StructType(schema_fields)
 
-    def _rules_group(table: pa.Table) -> pa.Table:
-        from rusket.association_rules import association_rules
+    def _rules_group(table: Any) -> Any:
+        from rusket.miners.association_rules import association_rules
+
+        schema_pa = [
+            (group_col, pa.string()),
+            ("antecedents", pa.list_(pa.string())),
+            ("consequents", pa.list_(pa.string())),
+        ]
+        for m in all_metrics:
+            schema_pa.append((m, pa.float64()))
+        expected_schema = pa.schema(schema_pa)
+
+        if table.num_rows == 0:
+            return pa.Table.from_batches([], schema=expected_schema)
 
         group_id = str(table.column(group_col)[0].as_py())
 
@@ -494,7 +467,6 @@ def rules_grouped(
         if num_tx is None:
             num_tx = 0
 
-        # Input is Arrow — convert directly to pandas, no Polars hop needed
         pdf = table.to_pandas()
 
         res_df = association_rules(
@@ -512,24 +484,14 @@ def rules_grouped(
             res_df = pd.DataFrame(columns=["antecedents", "consequents"] + all_metrics)  # type: ignore[reportArgumentType]
 
         res_df.insert(0, group_col, group_id)
-
-        # Ensure correct PyArrow schema types
-        schema_pa = [
-            (group_col, pa.string()),
-            ("antecedents", pa.list_(pa.string())),
-            ("consequents", pa.list_(pa.string())),
-        ]
-        for m in all_metrics:
-            schema_pa.append((m, pa.float64()))
-
-        return pa.Table.from_pandas(res_df).cast(pa.schema(schema_pa))
+        return pa.Table.from_pandas(res_df).cast(expected_schema)
 
     if hasattr(df.groupby(group_col), "applyInArrow"):
         return df.groupby(group_col).applyInArrow(_rules_group, schema=schema)
     else:
 
         def _rules_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.association_rules import association_rules
+            from rusket.miners.association_rules import association_rules
 
             group_id = str(pdf[group_col].iloc[0])
 
@@ -591,16 +553,12 @@ def recommend_batches(
         - `user_col`
         - `recommended_items` (array of longs/int64)
     """
-    from rusket._dependencies import import_optional_dependency
-
     pd = import_optional_dependency("pandas")
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     # If it's a raw ALS model, wrap it
     try:
-        from rusket.recommend import Recommender
+        from rusket.recommenders.recommend import Recommender
 
         recommender = model if isinstance(model, Recommender) else Recommender(model=model)
     except Exception:
@@ -620,13 +578,11 @@ def recommend_batches(
     def _recommend_row(row):
         import numpy as np
 
-        # row is a pyspark.sql.Row
         df_single = pd.DataFrame([row.asDict()])
         rec = b_recommender.value
         res = rec.predict_next_chunk(df_single, user_col=user_col, k=k)
         u_id = str(res.iloc[0][user_col])
 
-        # Ensure native Python integers for Spark ArrayType
         seq = res.iloc[0]["recommended_items"]
         if isinstance(seq, np.ndarray):
             items = [int(x) for x in seq]
@@ -635,9 +591,14 @@ def recommend_batches(
 
         return (u_id, items)
 
-    # Using RDD map avoids the PyArrow ListType serialization bugs entirely
-    rdd = df.rdd.map(_recommend_row)
-    return df.sparkSession.createDataFrame(rdd, schema=schema)
+    # Using RDD map avoids the PyArrow ListType serialization bugs entirely.
+    # Unpersist broadcast after materializing results in a finally block.
+    try:
+        rdd = df.rdd.map(_recommend_row)
+        result_df = df.sparkSession.createDataFrame(rdd, schema=schema)
+        return result_df.localCheckpoint(eager=True)
+    finally:
+        b_recommender.unpersist()
 
 
 def als_grouped(
@@ -695,14 +656,8 @@ def als_grouped(
           those labels may be non-numeric or wider than int32, so they are carried
           as strings rather than truncated/cast to an integer type)
     """
-    from rusket._dependencies import import_optional_dependency
-
     pd = import_optional_dependency("pandas")
-    from rusket._dependencies import import_optional_dependency
-
     pa = import_optional_dependency("pyarrow")
-    from rusket._dependencies import import_optional_dependency
-
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
     schema = T.StructType(
@@ -713,37 +668,39 @@ def als_grouped(
         ]
     )
 
-    def _als_group(table: pa.Table) -> pa.Table:
-        from rusket.als import ALS
+    def _als_group(table: Any) -> Any:
+        from rusket.recommenders.als import ALS
+
+        expected_schema = pa.schema(
+            [
+                (group_col, pa.string()),
+                (user_col, pa.string()),
+                ("recommended_items", pa.list_(pa.string())),
+            ]
+        )
+        if table.num_rows == 0:
+            return pa.Table.from_batches([], schema=expected_schema)
 
         group_id = str(table.column(group_col)[0].as_py())
-
-        # Input is Arrow — convert directly to pandas for the algorithm
         input_pd = table.to_pandas()
 
         try:
-            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                model = ALS(
+                    factors=factors,
+                    regularization=regularization,
+                    alpha=alpha,
+                    iterations=iterations,
+                    **kwargs,
+                )
+                model.fit_transactions(
+                    data=input_pd,
+                    user_col=user_col,
+                    item_col=item_col,
+                    rating_col=rating_col,
+                )
 
-            warnings.simplefilter("ignore", DeprecationWarning)
-            model = ALS(
-                factors=factors,
-                regularization=regularization,
-                alpha=alpha,
-                iterations=iterations,
-                **kwargs,
-            )
-            # Use fit_transactions to fit mapping dictionaries and model
-            model.fit_transactions(
-                data=input_pd,
-                user_col=user_col,
-                item_col=item_col,
-                rating_col=rating_col,
-            )
-
-            # Recommend for all users in this group partition in one Rayon-parallel
-            # Rust call (instead of one Python->Rust FFI call per user). `format="pandas"`
-            # goes through the numpy/pandas path so Spark workers aren't forced to
-            # import polars.
             user_labels = model._user_labels or list(range(model._n_users))
             all_user_ids = [str(u) for u in user_labels]
 
@@ -767,59 +724,37 @@ def als_grouped(
             raise RuntimeError(f"als_grouped worker failed for group {group_id!r}: {e}") from e
 
         if len(res_df) == 0:
-            return pa.Table.from_batches(
-                [],
-                schema=pa.schema(
-                    [
-                        (group_col, pa.string()),
-                        (user_col, pa.string()),
-                        ("recommended_items", pa.list_(pa.string())),
-                    ]
-                ),
-            )
+            return pa.Table.from_batches([], schema=expected_schema)
 
         res_df.insert(0, group_col, group_id)
-
-        out_table = pa.Table.from_pandas(res_df)
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                (user_col, pa.string()),
-                ("recommended_items", pa.list_(pa.string())),
-            ]
-        )
-        return out_table.cast(expected_schema)
+        return pa.Table.from_pandas(res_df).cast(expected_schema)
 
     if hasattr(df.groupby(group_col), "applyInArrow"):
         return df.groupby(group_col).applyInArrow(_als_group, schema=schema)
     else:
 
         def _als_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.als import ALS
+            from rusket.recommenders.als import ALS
 
             group_id = str(pdf[group_col].iloc[0])
 
             try:
-                import warnings
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    model = ALS(
+                        factors=factors,
+                        regularization=regularization,
+                        alpha=alpha,
+                        iterations=iterations,
+                        **kwargs,
+                    )
+                    model.fit_transactions(
+                        data=pdf,
+                        user_col=user_col,
+                        item_col=item_col,
+                        rating_col=rating_col,
+                    )
 
-                warnings.simplefilter("ignore", DeprecationWarning)
-                model = ALS(
-                    factors=factors,
-                    regularization=regularization,
-                    alpha=alpha,
-                    iterations=iterations,
-                    **kwargs,
-                )
-                model.fit_transactions(
-                    data=pdf,
-                    user_col=user_col,
-                    item_col=item_col,
-                    rating_col=rating_col,
-                )
-
-                # Recommend for all users in one Rayon-parallel Rust call instead of one
-                # Python->Rust FFI call per user. format="pandas" avoids forcing a polars
-                # import on the Spark worker.
                 user_labels = model._user_labels or list(range(model._n_users))
                 all_user_ids = [str(u) for u in user_labels]
 
@@ -839,8 +774,8 @@ def als_grouped(
                     }
                 )  # type: ignore[reportArgumentType]
 
-            except Exception:
-                res_df = pd.DataFrame(columns=[user_col, "recommended_items"])  # type: ignore[reportArgumentType]
+            except Exception as e:
+                raise RuntimeError(f"als_grouped worker failed for group {group_id!r}: {e}") from e
 
             res_df.insert(0, group_col, group_id)
             return res_df

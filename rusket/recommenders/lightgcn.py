@@ -179,7 +179,9 @@ class LightGCN(ImplicitRecommender):
             csr = csr.tocsr()
 
         csr.eliminate_zeros()
-        n_users, n_items = csr.shape
+        assert csr.shape is not None
+        shape = csr.shape
+        n_users, n_items = int(shape[0]), int(shape[1])
 
         # Build CSR (user → items) and CSC-as-CSR (item → users)
         ui_csr = csr
@@ -221,6 +223,11 @@ class LightGCN(ImplicitRecommender):
 
         self._fit_indptr = u_indptr
         self._fit_indices = u_indices
+        if not self._user_map:
+            self._user_map = {i: i for i in range(n_users)}
+        if not self._rev_item_map:
+            self._item_map = {i: i for i in range(n_items)}
+            self._rev_item_map = {i: i for i in range(n_items)}
         self.fitted = True
 
         return self
@@ -303,16 +310,18 @@ class LightGCN(ImplicitRecommender):
                     backend,
                     lib,
                 )
+                scores = np.asarray(scores, dtype=np.float32).copy()
                 if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
                     start_idx = self._fit_indptr[uid]
                     end_idx = self._fit_indptr[uid + 1]
                     seen_items = self._fit_indices[start_idx:end_idx]
                     scores[seen_items] = -np.inf
                 top_idx = np.argsort(scores)[::-1][:n]
-                original_ids = np.array([self._rev_item_map[i] for i in top_idx], dtype=np.int64)
+                top_idx = top_idx[np.isfinite(scores[top_idx])]
+                original_ids = np.array([self._rev_item_map[i] for i in top_idx])
                 return original_ids, scores[top_idx]
 
-        scores = self._user_factors[uid] @ self._item_factors.T
+        scores = (self._user_factors[uid] @ self._item_factors.T).astype(np.float32, copy=True)
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
             start_idx = self._fit_indptr[uid]
@@ -321,7 +330,8 @@ class LightGCN(ImplicitRecommender):
             scores[seen_items] = -np.inf
 
         top_idx = np.argsort(scores)[::-1][:n]
-        original_ids = np.array([self._rev_item_map[i] for i in top_idx], dtype=np.int64)
+        top_idx = top_idx[np.isfinite(scores[top_idx])]
+        original_ids = np.array([self._rev_item_map[i] for i in top_idx])
         return original_ids, scores[top_idx]
 
     @property

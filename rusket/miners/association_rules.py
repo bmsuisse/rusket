@@ -33,7 +33,7 @@ def association_rules(
     support_only: bool = False,
     return_metrics: list[str] = _ALL_METRICS,
 ) -> pd.DataFrame:
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -62,21 +62,18 @@ def association_rules(
         if "num_itemsets" in df.attrs:
             num_itemsets = int(df.attrs["num_itemsets"])
         else:
-            # Infer from max support: the most frequent 1-item set has support == count/n,
-            # so n = round(max_support_of_singleton / max_support).  A simpler robust
-            # approach: n = round(1 / min_positive_support) is unreliable.  Instead,
-            # look for singles (len==1) and use their max support as an approximation.
             singles = df[df["itemsets"].apply(len) == 1]
             if not singles.empty:
                 max_support: float = singles["support"].astype(float).max()  # type: ignore[assignment]
-                num_itemsets = round(1.0 / max_support)
             else:
-                # Last resort: use the single highest support row as proxy
                 max_support = df["support"].astype(float).max()  # type: ignore[assignment]
-                num_itemsets = round(1.0 / max_support)
+            if max_support <= 0.0:
+                raise ValueError(
+                    "Cannot infer `num_itemsets`: maximum support is 0. Pass `num_itemsets` explicitly."
+                )
+            num_itemsets = max(1, round(1.0 / max_support))
 
-    first_iset = next(iter(df["itemsets"]))
-    has_string_labels = any(isinstance(x, str) for x in first_iset)
+    has_string_labels = any(isinstance(x, str) for iset in df["itemsets"] for x in iset)
 
     if has_string_labels:
         all_labels = []

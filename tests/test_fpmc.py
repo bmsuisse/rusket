@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from rusket.fpmc import FPMC
+from rusket.sequential.fpmc import FPMC
 
 
 @pytest.mark.skip(reason="Failing in YOLO release, needs investigation")

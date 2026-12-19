@@ -57,7 +57,7 @@ class OptunaPruningCallback:
     """
 
     def __init__(self, trial: optuna.Trial, report_interval: int = 50) -> None:
-        from rusket._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         optuna = import_optional_dependency("optuna")
 
@@ -69,9 +69,25 @@ class OptunaPruningCallback:
     def __call__(self, epoch: int, metric_score: float) -> bool:
         """Report intermediate score to Optuna. Returns `True` if trial should be pruned."""
         self._trial.report(metric_score, step=epoch)
-        if self._trial.should_prune():
-            return True
-        return False
+        return bool(self._trial.should_prune())
+
+
+def _run_pruning_callbacks(callbacks: list[Any] | None, step: int, score: float) -> None:
+    """Invoke pruning callbacks and raise ``TrialPruned`` when any requests pruning."""
+    if not callbacks:
+        return
+    for cb in callbacks:
+        if cb(step, score):
+            exc_cls = getattr(cb, "_optuna_pruned_exc_class", None)
+            if exc_cls is not None:
+                raise exc_cls()
+            try:
+                from .._internal._dependencies import import_optional_dependency
+
+                optuna = import_optional_dependency("optuna")
+                raise optuna.TrialPruned()
+            except ImportError as exc:
+                raise RuntimeError(f"Trial pruned at step {step} with score {score:.4f}.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -318,11 +334,9 @@ def _cross_validate_rust_generic(
     """Rust-accelerated cross-validation for BPR, SVD, LightGCN."""
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     _pd = import_optional_dependency("pandas")
-
-    from .. import _rusket
 
     # --- Factorise user/item labels to 0-based codes ---
     u_data = df[user_col]
@@ -461,6 +475,9 @@ def _cross_validate_rust_generic(
 
     best_params = param_combinations[best_idx]
 
+    if callbacks:
+        _run_pruning_callbacks(callbacks, max(iterations_list, default=1), float(best_mean))
+
     if verbose:
         logger.info(f"Best: {metric}@{k}={best_mean:.4f}  params={best_params}")
 
@@ -505,7 +522,7 @@ def _cross_validate_rust(
     """Rust-accelerated cross-validation for ALS/eALS models."""
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     _pd = import_optional_dependency("pandas")
 
@@ -618,6 +635,9 @@ def _cross_validate_rust(
 
     best_params = param_combinations[best_idx]
 
+    if callbacks:
+        _run_pruning_callbacks(callbacks, max(iterations_list, default=1), float(best_mean))
+
     if verbose:
         logger.info(f"Best: {metric}@{k}={best_mean:.4f}  params={best_params}")
 
@@ -716,13 +736,9 @@ def _cross_validate_python(
 
             # --- Check Pruning ---
             if callbacks:
-                # Trigger callback for epoch=iterations for pruning early stops
-                # Since pure-Python path doesn't yield during fit, we only check at fold end
-                iters = params.get("iterations", 1)  # Or some generic epoch identifier
-                for cb in callbacks:
-                    if cb(iters, primary):
-                        # Signal Early Stopping
-                        pass
+                # Report fold-level progress and abort trial when a callback signals prune.
+                step = params.get("iterations", 1) * (fi + 1)
+                _run_pruning_callbacks(callbacks, step, primary)
 
             if verbose:
                 primary = scores.get(metric, 0.0)

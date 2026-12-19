@@ -2,23 +2,47 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
-# Presence check ONLY — must not actually import mlflow at module scope, since
-# that pulls in the full mlflow package (and its own heavy deps) just from
-# ``import rusket``. The real import happens lazily inside the functions below.
-HAS_MLFLOW = importlib.util.find_spec("mlflow") is not None
+from rusket._internal._dependencies import import_optional_dependency
 
 logger = logging.getLogger(__name__)
 
 _AUTOLOG_ENABLED = False
-_ORIG_FIT_METHODS: dict[Any, Callable[..., Any]] = {}
+_ORIG_FIT_METHODS: dict[type, Callable[..., Any]] = {}
 
 _rusket_wrapper_cls: type | None = None
+
+
+def _has_mlflow() -> bool:
+    """Dynamically check whether ``mlflow`` is importable without importing it."""
+    return importlib.util.find_spec("mlflow") is not None
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HAS_MLFLOW":
+        return _has_mlflow()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _build_user_to_idx(model: Any) -> dict[Any, int] | None:
+    """Build a mapping from external user labels to 0-based internal indices."""
+    user_labels = getattr(model, "_user_labels", None)
+    if user_labels is None:
+        return None
+    mapping: dict[Any, int] = {}
+    for idx, lbl in enumerate(user_labels):
+        mapping[lbl] = idx
+        try:
+            mapping[int(lbl)] = idx
+        except (ValueError, TypeError):
+            pass
+    return mapping
 
 
 def _get_rusket_wrapper_cls() -> type:
@@ -31,8 +55,6 @@ def _get_rusket_wrapper_cls() -> type:
     if _rusket_wrapper_cls is not None:
         return _rusket_wrapper_cls
 
-    from rusket._internal._dependencies import import_optional_dependency
-
     mlflow = import_optional_dependency("mlflow")
     import_optional_dependency("mlflow.pyfunc", "mlflow")
 
@@ -44,14 +66,13 @@ def _get_rusket_wrapper_cls() -> type:
 
             model_path = context.artifacts["model_path"]
             self.model = load_model(model_path)
+            self._user_to_idx = _build_user_to_idx(self.model)
 
-        def predict(self, context: Any, model_input):
+        def predict(self, context: Any, model_input: Any) -> Any:
             """Predict recommendations for a dataframe of users.
 
             Input dataframe should have a 'user' column (or user inputs directly).
             """
-            from rusket._internal._dependencies import import_optional_dependency
-
             pd = import_optional_dependency("pandas")
 
             if isinstance(model_input, pd.DataFrame):
@@ -64,32 +85,16 @@ def _get_rusket_wrapper_cls() -> type:
             else:
                 users = list(model_input)
 
-            # ``recommend_items`` expects an internal 0-based row index, but a
-            # model built via ``from_transactions()`` lives in an external
-            # label space (customer ids, SKUs, strings, ...). Resolve labels
-            # to indices the same way ``evaluate()`` does
-            # (rusket/evaluation/metrics.py), and map results back to
-            # external item labels via ``_item_labels``.
-            user_labels = getattr(self.model, "_user_labels", None)
             item_labels = getattr(self.model, "_item_labels", None)
-
-            user_to_idx = None
-            if user_labels is not None:
-                user_to_idx = {}
-                for idx, lbl in enumerate(user_labels):
-                    user_to_idx[lbl] = idx
-                    try:
-                        user_to_idx[int(lbl)] = idx
-                    except (ValueError, TypeError):
-                        pass
+            user_to_idx = getattr(self, "_user_to_idx", None)
+            if user_to_idx is None and not hasattr(self, "_user_to_idx"):
+                user_to_idx = _build_user_to_idx(self.model)
 
             results = []
             for u in users:
                 if user_to_idx is not None:
                     user_idx = user_to_idx.get(u)
                     if user_idx is None:
-                        # Unknown/cold-start external user id — no recommendations
-                        # rather than a serving failure.
                         results.append({"user": u, "items": [], "scores": []})
                         continue
                 else:
@@ -98,10 +103,6 @@ def _get_rusket_wrapper_cls() -> type:
                 try:
                     items, scores = self.model.recommend_items(user_idx, n=10, exclude_seen=True)  # type: ignore
                 except ValueError:
-                    # Unknown/out-of-range user id (e.g. cold-start) — recommend_items
-                    # raises ValueError for this; treat it as "no recommendations"
-                    # rather than a serving failure. Anything else (a genuine bug)
-                    # is intentionally left to propagate.
                     results.append({"user": u, "items": [], "scores": []})
                     continue
 
@@ -119,13 +120,11 @@ def _get_rusket_wrapper_cls() -> type:
 
 def save_model(model: Any, path: str, **kwargs: Any) -> None:
     """Save a rusket model as an MLflow pyfunc model."""
-    if not HAS_MLFLOW:
+    if not _has_mlflow():
         raise ImportError("MLflow is not installed. Install it with: pip install mlflow")
 
     import os
     import tempfile
-
-    from rusket._internal._dependencies import import_optional_dependency
 
     mlflow = import_optional_dependency("mlflow")
     wrapper_cls = _get_rusket_wrapper_cls()
@@ -135,19 +134,16 @@ def save_model(model: Any, path: str, **kwargs: Any) -> None:
         model.save(local_model_path)
 
         artifacts = {"model_path": local_model_path}
-
         mlflow.pyfunc.save_model(path=path, python_model=wrapper_cls(), artifacts=artifacts, **kwargs)
 
 
 def log_model(model: Any, artifact_path: str, **kwargs: Any) -> Any:
     """Log a rusket model as an MLflow pyfunc artifact."""
-    if not HAS_MLFLOW:
+    if not _has_mlflow():
         raise ImportError("MLflow is not installed. Install it with: pip install mlflow")
 
     import os
     import tempfile
-
-    from rusket._internal._dependencies import import_optional_dependency
 
     mlflow = import_optional_dependency("mlflow")
     wrapper_cls = _get_rusket_wrapper_cls()
@@ -157,7 +153,6 @@ def log_model(model: Any, artifact_path: str, **kwargs: Any) -> Any:
         model.save(local_model_path)
 
         artifacts = {"model_path": local_model_path}
-
         return mlflow.pyfunc.log_model(
             artifact_path=artifact_path, python_model=wrapper_cls(), artifacts=artifacts, **kwargs
         )
@@ -166,7 +161,7 @@ def log_model(model: Any, artifact_path: str, **kwargs: Any) -> Any:
 def _get_hyperparameters(model: Any) -> dict[str, Any]:
     """Extract hyperparameters from a model instance."""
     params = {}
-    items = [
+    for key in (
         "factors",
         "regularization",
         "learning_rate",
@@ -176,35 +171,28 @@ def _get_hyperparameters(model: Any) -> dict[str, Any]:
         "k",
         "min_support",
         "max_len",
-    ]
-    for key in items:
+    ):
         if hasattr(model, key):
             params[key] = getattr(model, key)
     return params
 
 
 def _patch_fit(cls: type) -> None:
-    """Monkey-patch the fit method of a class to add MLflow tracking."""
-    if cls in _ORIG_FIT_METHODS:
-        return  # already patched
-
-    if not hasattr(cls, "fit"):
+    """Monkey-patch the ``fit`` method of a class to add MLflow tracking."""
+    if cls in _ORIG_FIT_METHODS or "fit" not in cls.__dict__:
         return
 
-    orig_fit = cls.fit
+    orig_fit = cls.__dict__["fit"]
     _ORIG_FIT_METHODS[cls] = orig_fit
 
+    @functools.wraps(orig_fit)
     def patched_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not _AUTOLOG_ENABLED:
             return orig_fit(self, *args, **kwargs)
 
-        from rusket._internal._dependencies import import_optional_dependency
-
         mlflow = import_optional_dependency("mlflow")
-
         params = _get_hyperparameters(self)
 
-        # Determine if we should end the run automatically (if we started it)
         active_run = mlflow.active_run()
         end_run = False
         if not active_run:
@@ -228,7 +216,7 @@ def _patch_fit(cls: type) -> None:
 
 
 def _unpatch_fit(cls: type) -> None:
-    """Restore the original fit method of a class."""
+    """Restore the original ``fit`` method of a class."""
     if cls in _ORIG_FIT_METHODS:
         cls.fit = _ORIG_FIT_METHODS.pop(cls)
 
@@ -241,7 +229,7 @@ def autolog(disable: bool = False) -> None:
     - Training duration
     to the currently active MLflow run.
     """
-    if not HAS_MLFLOW:
+    if not _has_mlflow():
         if not disable:
             logger.warning("MLflow is not installed. Autologging cannot be enabled.")
         return
@@ -249,7 +237,6 @@ def autolog(disable: bool = False) -> None:
     global _AUTOLOG_ENABLED
     _AUTOLOG_ENABLED = not disable
 
-    # Patch or unpatch models
     from ..miners.eclat import Eclat
     from ..miners.fpgrowth import FPGrowth
     from ..miners.prefixspan import PrefixSpan

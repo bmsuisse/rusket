@@ -98,7 +98,7 @@ class RuleBasedRecommender(ImplicitRecommender):
         targets: list[int] = []
         scores: list[float] = []
 
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         _pd = import_optional_dependency("pandas")
 
@@ -127,7 +127,7 @@ class RuleBasedRecommender(ImplicitRecommender):
         elif isinstance(self.rules_input, _pd.DataFrame):
             # Format: DataFrame with antecedent, consequent, and optional score
             for row in self.rules_input.itertuples(index=False):  # type: ignore
-                row_dict = row._asdict()
+                row_dict = row._asdict()  # type: ignore[attr-defined]
                 src = row_dict[self.antecedent_col]
                 tgt = row_dict[self.consequent_col]
                 score = (
@@ -228,6 +228,7 @@ class RuleBasedRecommender(ImplicitRecommender):
 
         # All arrays below were already cast to their exact Rust dtypes once in
         # fit() (or constructed with those dtypes above), so this is zero-copy.
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
         ids, scores = _rust.itemknn_recommend_items(  # type: ignore[attr-defined]
             self.w_indptr,
             self.w_indices,

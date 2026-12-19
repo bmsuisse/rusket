@@ -43,7 +43,7 @@ class EmbeddingMixin:
             norms = np.linalg.norm(factors, axis=1, keepdims=True)
             factors = factors / np.clip(norms, a_min=1e-10, a_max=None)
 
-        coords: np.ndarray = pca(factors, n_components=n_components)
+        coords: Any = pca(factors, n_components=n_components)
         return ProjectedSpace(coords, self._item_labels)  # type: ignore[attr-defined]
 
     def pacmap(self, n_components: int = 2, normalize: bool = True, **kwargs: Any) -> Any:
@@ -82,7 +82,7 @@ class EmbeddingMixin:
             norms = np.linalg.norm(factors, axis=1, keepdims=True)
             factors = factors / np.clip(norms, a_min=1e-10, a_max=None)
 
-        coords: np.ndarray = pacmap(factors, n_components=n_components, **kwargs)
+        coords: Any = pacmap(factors, n_components=n_components, **kwargs)
         return ProjectedSpace(coords, self._item_labels)  # type: ignore[attr-defined]
 
     def pacmap2(self, normalize: bool = True, **kwargs: Any) -> Any:

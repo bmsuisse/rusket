@@ -59,7 +59,7 @@ def customer_saturation(
     if category_col is None and item_col is None:
         raise ValueError("Must provide either category_col or item_col.")
 
-    from rusket._dependencies import import_optional_dependency
+    from ._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 

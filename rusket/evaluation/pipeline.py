@@ -60,8 +60,9 @@ class Pipeline:
         A function ``(item_ids, scores) -> (filtered_ids, filtered_scores)``
         applied at the very end.  Use for block lists, category restrictions,
         recency filters, NSFW removal, etc.
-    merge_strategy : {'max', 'mean', 'sum'}, default='max'
+    merge_strategy : {'max', 'mean', 'sum', 'rrf'}, default='max'
         How to combine scores when multiple retrievers return the same item.
+        ``'rrf'`` uses Reciprocal Rank Fusion with ``k=60``.
 
     Examples
     --------
@@ -83,7 +84,7 @@ class Pipeline:
         rerank: Any | None = None,
         rules: Any | list[Any] | None = None,
         filter: Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None = None,
-        merge_strategy: Literal["max", "mean", "sum"] = "max",
+        merge_strategy: Literal["max", "mean", "sum", "rrf"] = "max",
     ) -> None:
         if retrieve is None:
             raise ValueError("At least one retriever model is required.")
@@ -289,16 +290,23 @@ class Pipeline:
                 try:
                     ruf = self.reranker.user_factors
                     rif = self.reranker.item_factors
-                    if isinstance(ruf, np.ndarray) and isinstance(rif, np.ndarray):
-                        reranker_uf = np.ascontiguousarray(ruf, dtype=np.float32)
-                        reranker_if = np.ascontiguousarray(rif, dtype=np.float32)
-                        n_reranker_items = rif.shape[0]
-                        k_rerank = rif.shape[1]
                 except (AttributeError, NotImplementedError):
-                    pass
+                    return None
+                if not (isinstance(ruf, np.ndarray) and isinstance(rif, np.ndarray)):
+                    return None
+                reranker_uf = np.ascontiguousarray(ruf, dtype=np.float32)
+                reranker_if = np.ascontiguousarray(rif, dtype=np.float32)
+                n_reranker_items = rif.shape[0]
+                k_rerank = rif.shape[1]
 
-            merge_map = {"max": 0, "sum": 1, "mean": 2}
-            merge_code = merge_map.get(self.merge_strategy, 0)
+            merge_map = {"max": 0, "sum": 1, "mean": 2, "rrf": 3}
+            if self.merge_strategy not in merge_map:
+                return None
+            merge_code = merge_map[self.merge_strategy]
+
+            # Request a wider pool before truncation when rules or filter_fn run
+            # after Rust scoring so filtering doesn't unnecessarily starve top-n.
+            rust_top_k = max(n, retrieve_k) if (self.filter_fn is not None or self.rules) else n
 
             from .. import _rusket as _rust  # type: ignore[attr-defined]
 
@@ -308,7 +316,7 @@ class Pipeline:
                 n_users,
                 n_items_list,
                 k_factors_list,
-                n,
+                rust_top_k,
                 retrieve_k,
                 merge_code,
                 indptr,
@@ -374,7 +382,7 @@ class Pipeline:
 
             return records
 
-        except Exception:
+        except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
             return None
 
     @staticmethod
@@ -384,13 +392,13 @@ class Pipeline:
             return records
 
         if format == "polars":
-            from rusket._dependencies import import_optional_dependency
+            from .._internal._dependencies import import_optional_dependency
 
             pl = import_optional_dependency("polars")
 
             return pl.DataFrame(records)
 
-        from rusket._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -409,18 +417,24 @@ class Pipeline:
         Returns a dict of ``{item_id: merged_score}``.
         """
         merged: dict[int, list[float]] = {}
+        rrf_scores: dict[int, float] = {}
+        rrf_k = 60.0
 
         for model in self.retrievers:
             try:
                 ids, scores = model.recommend_items(user_id=user_id, n=k, exclude_seen=exclude_seen)
-            except Exception:
+            except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
                 continue
 
-            for item_id, score in zip(ids, scores, strict=False):
+            for rank, (item_id, score) in enumerate(zip(ids, scores, strict=False), start=1):
                 item_key = int(item_id)
-                if item_key not in merged:
-                    merged[item_key] = []
-                merged[item_key].append(float(score))
+                if self.merge_strategy == "rrf":
+                    rrf_scores[item_key] = rrf_scores.get(item_key, 0.0) + 1.0 / (rrf_k + rank)
+                else:
+                    merged.setdefault(item_key, []).append(float(score))
+
+        if self.merge_strategy == "rrf":
+            return rrf_scores
 
         # Aggregate per merge strategy
         result: dict[int, float] = {}

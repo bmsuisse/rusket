@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from rusket._config import disable_cuda
-from rusket.cuda import (
+from rusket._internal._config import disable_cuda
+from rusket.integrations.cuda import (
     check_cuda_available,
     gpu_batch_recommend,
     gpu_gramian,
@@ -171,7 +171,7 @@ class TestModelCUDACodepaths:
 
 class TestExportVectors:
     def test_unsupported_client_raises_typeerror(self) -> None:
-        from rusket.vector_export import export_vectors
+        from rusket.export.vector_export import export_vectors
 
         with pytest.raises(TypeError, match="Unsupported client type"):
             export_vectors(np.zeros((5, 3), dtype=np.float32), client="not_a_client")
@@ -190,7 +190,7 @@ class TestExportVectors:
                 "qdrant_client.models": mock_models,
             },
         ):
-            from rusket.vector_export import export_vectors
+            from rusket.export.vector_export import export_vectors
 
             n = export_vectors(np.random.randn(5, 3).astype(np.float32), client=mock_client)
             assert n == 5
@@ -201,7 +201,7 @@ class TestExportVectors:
         mock_client.__class__.__module__ = "meilisearch.client"
         mock_client.__class__.__qualname__ = "Client"
 
-        from rusket.vector_export import export_vectors
+        from rusket.export.vector_export import export_vectors
 
         n = export_vectors(np.random.randn(5, 3).astype(np.float32), client=mock_client)
         assert n == 5
@@ -218,7 +218,7 @@ class TestExportVectors:
         ).encode()
         mock_conn.cursor.return_value = mock_cursor
 
-        from rusket.vector_export import export_vectors
+        from rusket.export.vector_export import export_vectors
 
         n = export_vectors(np.random.randn(5, 3).astype(np.float32), client=mock_conn)
         assert n == 5
@@ -230,7 +230,7 @@ class TestExportVectors:
         mock_client.__class__.__module__ = "chromadb.api.client"
         mock_client.__class__.__qualname__ = "Client"
 
-        from rusket.vector_export import export_vectors
+        from rusket.export.vector_export import export_vectors
 
         n = export_vectors(np.random.randn(5, 3).astype(np.float32), client=mock_client)
         assert n == 5
@@ -250,7 +250,7 @@ class TestExportVectors:
         ).encode()
         mock_conn.cursor.return_value = mock_cursor
 
-        from rusket.vector_export import export_vectors
+        from rusket.export.vector_export import export_vectors
 
         n = export_vectors(np.random.randn(3, 2).astype(np.float32), client=mock_conn)
         assert n == 3

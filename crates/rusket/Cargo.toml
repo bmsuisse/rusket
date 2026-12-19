@@ -29,10 +29,8 @@ evaluation = ["recommend"]
 embed = ["dep:faer"]
 parallel = ["dep:rayon"]
 serde = ["dep:serde"]
-safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:bytemuck"]
-arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
-ndarray = ["dep:ndarray"]
-accelerate = ["dep:cblas", "dep:accelerate-src"]
+safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:bytemuck", "recommend"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "mining"]
 full = [
     "mining",
     "recommend",
@@ -57,9 +55,6 @@ safetensors = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
 arrow-buffer = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
-ndarray = { workspace = true, optional = true }
-cblas = { workspace = true, optional = true }
-accelerate-src = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

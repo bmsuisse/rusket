@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from rusket.fin import FIN
+from rusket.miners.fin import FIN
 
 
 @pytest.fixture

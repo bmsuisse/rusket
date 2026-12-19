@@ -75,7 +75,15 @@ class PaCMAP:
         self._fitted: bool = False
 
     def __repr__(self) -> str:
-        return f"PaCMAP(n_components={self.n_components}, n_neighbors={self.n_neighbors}, num_iters={self.num_iters})"
+        return (
+            f"PaCMAP(n_components={self.n_components}, n_neighbors={self.n_neighbors}, "
+            f"num_iters={self.num_iters}, fitted={self._fitted})"
+        )
+
+    @property
+    def fitted(self) -> bool:
+        """Whether ``fit()`` has been called."""
+        return self._fitted
 
     def fit(self, X: npt.NDArray[Any]) -> PaCMAP:
         """Fit PaCMAP on the data matrix *X*.

@@ -142,7 +142,7 @@ class TestFakerAnalytics:
     """customer_saturation with Faker-generated purchase data."""
 
     def test_saturation_basic(self) -> None:
-        from rusket.analytics import customer_saturation
+        from rusket._internal.analytics import customer_saturation
 
         df = _make_purchase_log(n_customers=40, n_categories=10)
         sat = customer_saturation(df, user_col="customer", category_col="category")
@@ -162,7 +162,7 @@ class TestFakerAnalytics:
         assert (sat["decile"] <= 10).all()
 
     def test_saturation_with_many_categories(self) -> None:
-        from rusket.analytics import customer_saturation
+        from rusket._internal.analytics import customer_saturation
 
         df = _make_purchase_log(n_customers=80, n_categories=50, seed=55)
         sat = customer_saturation(df, user_col="customer", category_col="category")
@@ -172,7 +172,7 @@ class TestFakerAnalytics:
     def test_find_substitutes_faker(self) -> None:
         """Build rules from Faker data and check find_substitutes doesn't crash."""
         import numpy as np
-        from rusket.analytics import find_substitutes
+        from rusket._internal.analytics import find_substitutes
 
         from rusket import fpgrowth
 

@@ -104,7 +104,7 @@ class SASRec(SequentialRecommender):
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
 
-        n_items = max(max(s) for s in sequences if s) + 1 if any(sequences) else 0
+        n_items = max(max(s) for s in sequences if s) if any(sequences) else 0
         seed = self.seed if self.seed is not None else int(np.random.randint(1 << 31))
 
         self._item_emb, time_emb_opt = sasrec_fit(
@@ -201,7 +201,6 @@ class SASRec(SequentialRecommender):
         item_map = {it: i + 1 for i, it in enumerate(unique_items)}  # 1-indexed; 0 = pad
         rev_item_map = {i: it for it, i in item_map.items()}
 
-        model = cls(verbose=verbose, **kwargs)
         model._item_map = item_map
         model._rev_item_map = rev_item_map
 
@@ -287,8 +286,14 @@ class SASRec(SequentialRecommender):
         valid_ids = top_ids[valid_mask]
         valid_scores = top_scores[valid_mask]
 
-        original_ids = np.array([self._rev_item_map.get(int(i), int(i)) for i in valid_ids], dtype=np.int64)
+        original_ids = np.array([self._rev_item_map.get(int(i), int(i)) for i in valid_ids])
         return original_ids, valid_scores
+
+    @property
+    def item_factors(self) -> Any:
+        """Item embedding matrix (n_items + 1, factors). Row 0 is padding."""
+        self._check_fitted()
+        return self._item_emb
 
     def _check_fitted(self) -> None:
         if not self.fitted:

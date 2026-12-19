@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, overload
 
 from .._internal._compat import to_dataframe
-from .._internal._type_utils import detect_dataframe_type
+from .._internal._type_utils import detect_dataframe_type, try_import_polars
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -131,14 +131,14 @@ def from_transactions(
     _is_arrow = detect_dataframe_type(data) == "pyarrow"
 
     if _is_arrow:
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         _pd = import_optional_dependency("pandas")
         _pl = import_optional_dependency("polars")
         _pa = import_optional_dependency("pyarrow")
 
-        pl_df = _pl.from_arrow(typing.cast("_pa.Table", data))
-        pandas_df = typing.cast("_pd.DataFrame", pl_df.to_pandas())
+        pl_df = _pl.from_arrow(typing.cast("Any", data))
+        pandas_df = typing.cast("Any", pl_df.to_pandas())
         result_pd = _from_dataframe(
             pandas_df, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose
         )
@@ -151,7 +151,7 @@ def from_transactions(
         if min_item_count > 1:
             if verbose:
                 print(f"[{time.strftime('%X')}] Spark: Filtering items with < {min_item_count} occurrences...")
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             F = import_optional_dependency("pyspark.sql.functions", "pyspark")
 
@@ -162,7 +162,7 @@ def from_transactions(
             data = spark_df.join(valid_items, on=_itm_c, how="inner").select(*spark_df.columns)
 
         if hasattr(data, "toArrow"):
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
@@ -172,7 +172,7 @@ def from_transactions(
 
         result_pd = _from_dataframe(pandas_df, transaction_col, item_col, min_item_count=1, verbose=verbose)
         # Convert back via Arrow for efficiency
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         _pa = import_optional_dependency("pyarrow")
 
@@ -186,22 +186,25 @@ def from_transactions(
     if isinstance(data, (list, tuple)):
         return _from_list(data, min_item_count=min_item_count, verbose=verbose)
 
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
-    _pd = import_optional_dependency("pandas")
-    _pl = import_optional_dependency("polars")
+    _pl, _has_polars = try_import_polars()
 
     # --- Polars ---
-    if isinstance(data, _pl.DataFrame):
-        pandas_df = data.to_pandas()
+    if _has_polars and isinstance(data, _pl.DataFrame):
+        pandas_df = data.to_pandas()  # type: ignore[union-attr]
         result_pd = _from_dataframe(
             pandas_df, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose
         )
         return _pl.from_pandas(result_pd.astype(bool))
 
+    _pd = import_optional_dependency("pandas")
+
     # --- Pandas ---
     if isinstance(data, _pd.DataFrame):
-        return _from_dataframe(data, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose)
+        return _from_dataframe(
+            typing.cast("Any", data), transaction_col, item_col, min_item_count=min_item_count, verbose=verbose
+        )
 
     raise TypeError(f"Expected a Pandas/Polars/Spark/PyArrow DataFrame or list of lists, got {type(data)}")
 
@@ -269,14 +272,89 @@ def from_ratings(
     min_item_count: int = 1,
     verbose: int = 0,
 ) -> Any:
-    """Alias for :func:`from_transactions`. Conveinent for implicit/explicit models."""
-    return from_transactions(
-        data=data,
-        transaction_col=user_col,
-        item_col=item_col,
-        min_item_count=min_item_count,
-        verbose=verbose,
-    )
+    """Convert long-format user/item/rating data to a matrix.
+
+    When ``rating_col`` is ``None``, behaves like :func:`from_transactions`
+    and returns a boolean one-hot matrix. When ``rating_col`` is specified,
+    returns a float32 user-by-item matrix populated with the rating values
+    (summing duplicate user-item entries).
+    """
+    if rating_col is None:
+        return from_transactions(
+            data=data,
+            transaction_col=user_col,
+            item_col=item_col,
+            min_item_count=min_item_count,
+            verbose=verbose,
+        )
+
+    import numpy as np
+    from scipy import sparse as sp
+
+    from rusket._internal._dependencies import import_optional_dependency
+
+    _pd = import_optional_dependency("pandas")
+    df_type = detect_dataframe_type(data)
+
+    pandas_df: Any
+    if df_type == "pyarrow":
+        _pa = import_optional_dependency("pyarrow")
+        pandas_df = typing.cast("Any", data).to_pandas()
+    elif df_type == "spark":
+        if hasattr(data, "toArrow"):
+            pandas_df = typing.cast("Any", data).toArrow().to_pandas(types_mapper=_pd.ArrowDtype)
+        else:
+            pandas_df = typing.cast("Any", data).toPandas()
+    elif df_type == "polars":
+        pandas_df = typing.cast("Any", data).to_pandas()
+    elif isinstance(data, _pd.DataFrame):
+        pandas_df = typing.cast("Any", data)
+    else:
+        raise TypeError(f"Expected a Pandas/Polars/Spark/PyArrow DataFrame, got {type(data)}")
+
+    cols = list(pandas_df.columns)
+    if len(cols) < 3:
+        raise ValueError(f"DataFrame must have at least 3 columns when rating_col is set, got {len(cols)}: {cols}")
+    u_col = user_col or str(cols[0])
+    i_col = item_col or str(cols[1])
+    if u_col not in pandas_df.columns:
+        raise ValueError(f"User column '{u_col}' not found. Available columns: {cols}")
+    if i_col not in pandas_df.columns:
+        raise ValueError(f"Item column '{i_col}' not found. Available columns: {cols}")
+    if rating_col not in pandas_df.columns:
+        raise ValueError(f"Rating column '{rating_col}' not found. Available columns: {cols}")
+
+    if min_item_count > 1:
+        raw_counts = pandas_df[i_col].value_counts()
+        valid_items_idx = typing.cast("Any", raw_counts[raw_counts >= min_item_count].index)
+        pandas_df = pandas_df.loc[pandas_df[i_col].isin(valid_items_idx)]
+
+    if pandas_df.empty:
+        result_pd = _pd.DataFrame()
+    else:
+        u_codes, u_uniques = _pd.factorize(pandas_df[u_col], sort=False)
+        i_codes, i_uniques = _pd.factorize(pandas_df[i_col], sort=True)
+        vals = pandas_df[rating_col].to_numpy(dtype=np.float32, copy=False)
+        csr = sp.csr_matrix(
+            (vals, (u_codes.astype(np.int64), i_codes.astype(np.int64))),
+            shape=(len(u_uniques), len(i_uniques)),
+        )
+        csr.sum_duplicates()
+        result_pd = _pd.DataFrame.sparse.from_spmatrix(
+            csr,
+            columns=[str(c) for c in i_uniques],
+        )
+
+    if df_type == "pyarrow":
+        _pa = import_optional_dependency("pyarrow")
+        return _pa.Table.from_pandas(result_pd)
+    if df_type == "polars":
+        _pl = import_optional_dependency("polars")
+        return _pl.from_pandas(result_pd)
+    if df_type == "spark":
+        _pa = import_optional_dependency("pyarrow")
+        return data.sparkSession.createDataFrame(_pa.Table.from_pandas(result_pd))  # type: ignore[union-attr]
+    return result_pd
 
 
 def from_pandas(
@@ -313,7 +391,13 @@ def from_spark(
     verbose: int = 0,
 ) -> SparkDataFrame:
     """Shorthand for ``from_transactions(df, transaction_col, item_col)``."""
-    return from_transactions(df, transaction_col=transaction_col, item_col=item_col, min_item_count=min_item_count)
+    return from_transactions(
+        df,
+        transaction_col=transaction_col,
+        item_col=item_col,
+        min_item_count=min_item_count,
+        verbose=verbose,
+    )
 
 
 def from_arrow(
@@ -363,7 +447,7 @@ def _from_list(
 ) -> pd.DataFrame:
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
     from scipy import sparse as sp
@@ -438,7 +522,7 @@ def _from_dataframe(
 ) -> pd.DataFrame:
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
     from scipy import sparse as sp
@@ -466,13 +550,16 @@ def _from_dataframe(
             print(f"[{time.strftime('%X')}] Pandas: Filtering items with < {min_item_count} occurrences...")
         raw_counts = df[itm_col].value_counts()
         counts: Any = raw_counts
-        valid_items_idx = typing.cast("pd.Index", counts[counts >= min_item_count].index)
-        df = df.loc[df[itm_col].isin(valid_items_idx)]
+        valid_items_idx = typing.cast("Any", counts[counts >= min_item_count].index)
+        df = df.loc[df[itm_col].isin(list(valid_items_idx))]
+
+    if df.empty:
+        return pd.DataFrame()
 
     txn_codes, _txn_uniques = pd.factorize(df[txn_col], sort=False)
     item_codes, item_uniques = pd.factorize(df[itm_col], sort=True)
 
-    n_txn = int(txn_codes.max()) + 1
+    n_txn = int(txn_codes.max()) + 1 if len(txn_codes) > 0 else 0
     n_items = len(item_uniques)
 
     data = np.ones(len(txn_codes), dtype=np.int8)
@@ -547,16 +634,35 @@ def from_transactions_csr(
     from pathlib import Path
 
     import numpy as np
-
-    from rusket._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
     from scipy import sparse as sp
+
+    from .. import _rusket as _rust
 
     data = to_dataframe(data)
 
     if isinstance(data, (str, Path)):
         return _from_parquet_csr(str(data), transaction_col, item_col, chunk_size)
+
+    # Fast Rust path for any Arrow PyCapsule stream (PyArrow, Polars, etc.)
+    if hasattr(data, "__arrow_c_stream__"):
+        df_type = detect_dataframe_type(data)
+        d_any: Any = data
+        cols = list(d_any.column_names) if df_type == "pyarrow" else list(d_any.columns)
+        txn_col = transaction_col or str(cols[0])
+        itm_col = item_col or str(cols[1])
+        indptr, indices, vals, _row_labels, col_labels = _rust.arrow_to_csr(data, txn_col, itm_col, None)
+        n_rows = max(0, len(indptr) - 1)
+        n_cols = len(col_labels)
+        csr = sp.csr_matrix(
+            (np.ones(len(indices), dtype=np.int8), np.asarray(indices, dtype=np.int64), np.asarray(indptr, dtype=np.int64)),
+            shape=(n_rows, n_cols),
+        )
+        csr.data = np.minimum(csr.data, 1)
+        return csr, list(col_labels)
+
+    from rusket._internal._dependencies import import_optional_dependency
+
+    pd = import_optional_dependency("pandas")
 
     if detect_dataframe_type(data) == "polars":
         data = data.to_pandas()  # type: ignore[union-attr]
@@ -566,33 +672,45 @@ def from_transactions_csr(
     txn_col = transaction_col or str(cols[0])
     itm_col = item_col or str(cols[1])
 
+    if df.empty:
+        return sp.csr_matrix((0, 0), dtype=np.int8), []
+
+    # Global ID maps across chunks so transactions spanning chunk boundaries are merged
+    txn_map: dict[Any, int] = {}
     item_codes_global, item_uniques = pd.factorize(df[itm_col], sort=True)
     n_items = len(item_uniques)
     item_names = [str(c) for c in item_uniques]
 
     n = len(df)
-    csr_parts: list[sp.csr_matrix] = []
+    row_parts: list[np.ndarray] = []
+    col_parts: list[np.ndarray] = []
 
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
-        chunk_txn = df[txn_col].iloc[start:end].values
+        chunk_txn = df[txn_col].iloc[start:end].to_numpy()
         chunk_item_codes = item_codes_global[start:end]
 
-        local_codes, _local_uniques = pd.factorize(chunk_txn, sort=False)
-        n_txn_chunk = int(local_codes.max()) + 1 if len(local_codes) > 0 else 0
+        row_ids = np.empty(len(chunk_txn), dtype=np.int64)
+        for idx, t in enumerate(chunk_txn):
+            mapped = txn_map.get(t)
+            if mapped is None:
+                mapped = len(txn_map)
+                txn_map[t] = mapped
+            row_ids[idx] = mapped
 
-        data_arr = np.ones(len(local_codes), dtype=np.int8)
-        chunk_csr = sp.csr_matrix(
-            (
-                data_arr,
-                (local_codes.astype(np.int64), chunk_item_codes.astype(np.int64)),
-            ),
-            shape=(n_txn_chunk, n_items),
-        )
-        chunk_csr.data = np.minimum(chunk_csr.data, 1)
-        csr_parts.append(chunk_csr)
+        row_parts.append(row_ids)
+        col_parts.append(chunk_item_codes.astype(np.int64, copy=False))
 
-    final_csr = sp.vstack(csr_parts, format="csr")
+    all_rows = np.concatenate(row_parts) if row_parts else np.empty(0, dtype=np.int64)
+    all_cols = np.concatenate(col_parts) if col_parts else np.empty(0, dtype=np.int64)
+    n_txn = len(txn_map)
+
+    final_csr = sp.csr_matrix(
+        (np.ones(len(all_rows), dtype=np.int8), (all_rows, all_cols)),
+        shape=(n_txn, n_items),
+    )
+    final_csr.sum_duplicates()
+    final_csr.data = np.minimum(final_csr.data, 1)
     return final_csr, item_names
 
 
@@ -603,46 +721,30 @@ def _from_parquet_csr(
     chunk_size: int,
 ) -> tuple[Any, list[str]]:
     import numpy as np
-
-    from rusket._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
-    pq = import_optional_dependency("pyarrow.parquet", "pyarrow")
     from scipy import sparse as sp
 
-    table = pq.read_table(path)
-    cols = table.column_names
+    from rusket._internal._dependencies import import_optional_dependency
+
+    pa = import_optional_dependency("pyarrow")
+    pq = import_optional_dependency("pyarrow.parquet", "pyarrow")
+    from .. import _rusket as _rust
+
+    pf = pq.ParquetFile(path)
+    cols = pf.schema_arrow.names
     txn_col_name = transaction_col or cols[0]
     itm_col_name = item_col or cols[1]
 
-    item_series = table.column(itm_col_name).to_pandas()
-    _item_codes_all, item_uniques = pd.factorize(item_series, sort=True)
-    n_items = len(item_uniques)
-    item_to_idx = {v: i for i, v in enumerate(item_uniques)}
-    item_names = [str(c) for c in item_uniques]
-    del item_series
+    # Stream record batches without loading the entire Parquet file into memory
+    batch_iter = pf.iter_batches(batch_size=chunk_size, columns=[txn_col_name, itm_col_name])
+    schema = pa.schema([pf.schema_arrow.field(txn_col_name), pf.schema_arrow.field(itm_col_name)])
+    reader = pa.RecordBatchReader.from_batches(schema, batch_iter)
 
-    df_full = table.select([txn_col_name, itm_col_name]).to_pandas()
-    del table
-
-    n = len(df_full)
-    csr_parts: list[sp.csr_matrix] = []
-
-    for start in range(0, n, chunk_size):
-        end = min(start + chunk_size, n)
-        chunk = df_full.iloc[start:end]
-
-        txn_codes, _txn_uniques = pd.factorize(chunk[txn_col_name], sort=False)
-        item_codes = chunk[itm_col_name].map(item_to_idx).values
-        n_txn_chunk = int(txn_codes.max()) + 1 if len(txn_codes) > 0 else 0
-
-        data_arr = np.ones(len(txn_codes), dtype=np.int8)
-        chunk_csr = sp.csr_matrix(
-            (data_arr, (txn_codes.astype(np.int64), item_codes.astype(np.int64))),
-            shape=(n_txn_chunk, n_items),
-        )
-        chunk_csr.data = np.minimum(chunk_csr.data, 1)
-        csr_parts.append(chunk_csr)
-
-    final_csr = sp.vstack(csr_parts, format="csr")
-    return final_csr, item_names
+    indptr, indices, _vals, _row_labels, col_labels = _rust.arrow_to_csr(reader, txn_col_name, itm_col_name, None)
+    n_rows = max(0, len(indptr) - 1)
+    n_cols = len(col_labels)
+    final_csr = sp.csr_matrix(
+        (np.ones(len(indices), dtype=np.int8), np.asarray(indices, dtype=np.int64), np.asarray(indptr, dtype=np.int64)),
+        shape=(n_rows, n_cols),
+    )
+    final_csr.data = np.minimum(final_csr.data, 1)
+    return final_csr, list(col_labels)

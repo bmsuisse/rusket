@@ -181,7 +181,7 @@ def optuna_optimize(
     )
 
     try:
-        from rusket._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         optuna = import_optional_dependency("optuna")
     except ImportError as e:
@@ -278,8 +278,11 @@ def optuna_optimize(
 
     def _progress_callback(study: Any, trial: Any) -> None:  # noqa: ARG001
         if _pbar is not None:
-            best = study.best_trial
-            _pbar.set_postfix_str(f"best trial: {best.number}, best value: {best.value:.6f}")
+            try:
+                best = study.best_trial
+                _pbar.set_postfix_str(f"best trial: {best.number}, best value: {best.value:.6f}")
+            except ValueError:
+                _pbar.set_postfix_str("no completed trials yet")
             _pbar.update(1)
 
     if _pbar is not None:
@@ -301,8 +304,17 @@ def optuna_optimize(
             _pbar.close()
         optuna.logging.set_verbosity(original_verbosity)
 
-    best_params = study.best_trial.params
-    best_score = study.best_trial.value or 0.0
+    try:
+        best_params = study.best_trial.params
+        best_score = study.best_trial.value or 0.0
+    except ValueError:
+        logger.warning("Optuna study finished with no completed trials (all trials were pruned or failed).")
+        return CrossValidationResult(
+            best_params={},
+            best_score=0.0,
+            results=all_trial_results,
+            best_model=None,
+        )
 
     if verbose:
         logger.info(f"Best: {metric}@{k}={best_score:.4f}  params={best_params}")

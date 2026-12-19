@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..model import Miner
+from ..model import Miner, RuleMinerMixin
 
 if TYPE_CHECKING:
     import pandas as pd
 
 
-class NegFIN(Miner):
+class NegFIN(Miner, RuleMinerMixin):
     """NegFIN algorithm for frequent itemset mining.
 
     NegFIN is highly optimized for very dense datasets. It operates natively

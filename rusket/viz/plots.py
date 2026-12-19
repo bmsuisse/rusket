@@ -8,10 +8,7 @@ from typing import Any
 if typing.TYPE_CHECKING:
     import networkx  # type: ignore
     import numpy as np
-
-    from rusket._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
+    import pandas as pd
 
 
 def to_networkx(
@@ -147,7 +144,7 @@ def to_networkxr(
     >>> G = rusket.viz.to_networkxr(rules, edge_attr="lift")
     """
     try:
-        import networkxr as nxr
+        import networkxr as nxr  # type: ignore[import-not-found]
     except ImportError as err:
         raise ImportError(
             "The 'networkxr' library is required to use `to_networkxr()`. "
@@ -214,7 +211,7 @@ def compute_pca_3d(data: np.ndarray) -> np.ndarray:
     """
     from .pca import pca3
 
-    return pca3(data)
+    return pca3(data)  # type: ignore[return-value]
 
 
 def visualize_latent_space(
@@ -240,7 +237,7 @@ def visualize_latent_space(
     """
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -260,7 +257,7 @@ def visualize_latent_space(
     norms = np.linalg.norm(factors, axis=1, keepdims=True)
     factors_norm = factors / np.clip(norms, a_min=1e-10, a_max=None)
 
-    pca_coords = compute_pca_3d(factors_norm)
+    pca_coords = np.asarray(compute_pca_3d(factors_norm))
 
     df_viz = pd.DataFrame(
         {
@@ -363,7 +360,7 @@ def plot_pca(
 
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 

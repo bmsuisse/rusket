@@ -62,6 +62,7 @@ class FAISSIndex:
         nlist: int = 100,
         nprobe: int = 10,
         pq_m: int = 8,
+        normalize: bool = False,
     ) -> None:
         self.index_type = index_type
         self.hnsw_m = hnsw_m
@@ -70,8 +71,16 @@ class FAISSIndex:
         self.nlist = nlist
         self.nprobe = nprobe
         self.pq_m = pq_m
+        self.normalize = normalize
         self._index: Any = None
         self._dim: int = 0
+
+    @staticmethod
+    def _l2_normalize(arr: np.ndarray) -> np.ndarray:
+        """Return a float32 C-contiguous copy with unit-norm rows."""
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        norms = np.where(norms == 0.0, 1.0, norms)
+        return np.ascontiguousarray(arr / norms, dtype=np.float32)
 
     def build(self, factors: np.ndarray) -> FAISSIndex:
         """Build the FAISS index from a factor matrix.
@@ -87,6 +96,8 @@ class FAISSIndex:
         """
         faiss = _import_faiss()
         factors = np.ascontiguousarray(factors, dtype=np.float32)
+        if self.normalize:
+            factors = self._l2_normalize(factors)
         n, d = factors.shape
         self._dim = d
 
@@ -114,7 +125,7 @@ class FAISSIndex:
                 f"Unknown index_type: '{self.index_type}'. Must be one of: 'flat', 'hnsw', 'ivfflat', 'ivfpq'."
             )
 
-        # Normalize for inner product search (FAISS METRIC_INNER_PRODUCT)
+        # Add (optionally L2-normalized) vectors for FAISS METRIC_INNER_PRODUCT
         self._index.add(factors)
         return self
 
@@ -140,6 +151,14 @@ class FAISSIndex:
         vectors = np.ascontiguousarray(vectors, dtype=np.float32)
         if vectors.ndim == 1:
             vectors = vectors.reshape(1, -1)
+        if vectors.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D query array, got shape {vectors.shape}.")
+        if vectors.shape[1] != self._dim:
+            raise ValueError(
+                f"Query dimension mismatch: expected {self._dim}, got {vectors.shape[1]}."
+            )
+        if self.normalize:
+            vectors = self._l2_normalize(vectors)
         scores, ids = self._index.search(vectors, k)
         return ids.astype(np.int32), scores.astype(np.float32)
 
@@ -150,12 +169,14 @@ class FAISSIndex:
             raise RuntimeError("Index not built. Call build() first.")
         faiss.write_index(self._index, path)
 
-    def load(self, path: str) -> FAISSIndex:
-        """Load an index from disk."""
+    @classmethod
+    def load(cls, path: str, *, normalize: bool = False) -> FAISSIndex:
+        """Load a serialized FAISS index from disk."""
         faiss = _import_faiss()
-        self._index = faiss.read_index(path)
-        self._dim = self._index.d
-        return self
+        instance = cls(normalize=normalize)
+        instance._index = faiss.read_index(path)
+        instance._dim = instance._index.d
+        return instance
 
 
 def build_faiss_index(

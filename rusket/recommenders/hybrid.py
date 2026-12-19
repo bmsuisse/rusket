@@ -83,41 +83,43 @@ class HybridRecommender:
         if n_items == 0:
             raise RuntimeError("Cannot determine item space size from constituent models.")
 
-        blended = np.zeros(n_items, dtype=np.float64)
+        blended_scores: dict[int, float] = {}
 
         # Ask each model for a generous candidate pool
         pool_size = min(n * 3, n_items)
 
         for (model, _), weight in zip(self.models_and_weights, self._normalised_weights, strict=False):
-            try:
-                ids, scores = model.recommend_items(user_id, n=pool_size, exclude_seen=exclude_seen)
-                ids = np.asarray(ids)
-                scores = np.asarray(scores, dtype=np.float64)
+            ids, scores = model.recommend_items(user_id, n=pool_size, exclude_seen=exclude_seen)
+            ids = np.asarray(ids)
+            scores = np.asarray(scores, dtype=np.float64)
 
-                # Filter out -inf scores (items excluded by the model)
-                valid = np.isfinite(scores)
-                ids = ids[valid]
-                scores = scores[valid]
+            # Filter out non-finite scores (items excluded by the model)
+            valid = np.isfinite(scores)
+            ids = ids[valid]
+            scores = scores[valid]
 
-                if len(scores) == 0:
-                    continue
-
-                # Min-max normalise scores per model to [0, 1]
-                s_min, s_max = scores.min(), scores.max()
-                if s_max > s_min:
-                    scores = (scores - s_min) / (s_max - s_min)
-                else:
-                    scores = np.ones_like(scores)
-
-                for item_id, score in zip(ids, scores, strict=False):
-                    if 0 <= item_id < n_items:
-                        blended[item_id] += weight * score
-            except Exception:
-                # If a model fails for a user, skip it gracefully
+            if len(scores) == 0:
                 continue
 
-        top_n = np.argsort(blended)[::-1][:n]
-        return top_n.astype(np.intp), blended[top_n].astype(np.float32)
+            # Min-max normalise scores per model to [0, 1]
+            s_min, s_max = scores.min(), scores.max()
+            if s_max > s_min:
+                scores = (scores - s_min) / (s_max - s_min)
+            else:
+                scores = np.ones_like(scores)
+
+            for item_id, score in zip(ids, scores, strict=False):
+                iid = int(item_id)
+                if 0 <= iid < n_items:
+                    blended_scores[iid] = blended_scores.get(iid, 0.0) + weight * float(score)
+
+        if not blended_scores:
+            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
+
+        ranked = sorted(blended_scores.items(), key=lambda kv: kv[1], reverse=True)[:n]
+        top_ids = np.array([k for k, _ in ranked], dtype=np.intp)
+        top_scores = np.array([v for _, v in ranked], dtype=np.float32)
+        return top_ids, top_scores
 
     def fit(self) -> HybridRecommender:
         """No-op — constituent models must be pre-fitted."""

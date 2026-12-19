@@ -54,8 +54,8 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         user_col = kwargs.pop("user_col", transaction_col)
         rating_col = kwargs.pop("rating_col", None)
-        model = cls(verbose=bool(verbose), **kwargs)
-        return model._prepare_transactions(data, user_col, item_col, rating_col)
+        model = cls(verbose=verbose, **kwargs)
+        return model._prepare_transactions(data, user_col, item_col, rating_col)  # type: ignore[return-value]
 
     def fit_transactions(
         self,
@@ -81,7 +81,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """Prepare interaction matrix from a long-format DataFrame without fitting."""
         import numpy as np
 
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         _pd = import_optional_dependency("pandas")
         from scipy import sparse as sp

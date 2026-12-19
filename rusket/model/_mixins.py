@@ -48,13 +48,15 @@ class RuleMinerMixin:
         if return_metrics is None:
             return_metrics = _ALL_METRICS
 
-        # self.fit() / self.mine() must be implemented by the subclass
-        df_freq = self.fit().predict()  # type: ignore
+        # Reuse cached mining result if already fitted; otherwise run fit() once.
+        df_freq = getattr(self, "_result", None)
+        if df_freq is None:
+            df_freq = self.fit().predict()  # type: ignore
 
         is_empty = is_dataframe_empty(df_freq)
 
         if is_empty:
-            from rusket._internal._dependencies import import_optional_dependency
+            from .._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
@@ -149,10 +151,11 @@ class RuleMinerMixin:
         a re-computation after re-mining.
         """
         cache_key = ("lift", 1.0)
-        if self._rules_cache is None:
-            self._rules_cache = {}
-        if cache_key not in self._rules_cache:
-            self._rules_cache[cache_key] = self.association_rules(metric="lift", min_threshold=1.0)
+        if self._rules_cache is None or cache_key not in self._rules_cache:
+            rules = self.association_rules(metric="lift", min_threshold=1.0)
+            if self._rules_cache is None:
+                self._rules_cache = {}
+            self._rules_cache[cache_key] = rules
 
         rules_df = self._rules_cache[cache_key]
 
@@ -162,7 +165,7 @@ class RuleMinerMixin:
             return []
 
         # Ensure we are working with Pandas for recommend_for_cart logic since we use .apply()
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 

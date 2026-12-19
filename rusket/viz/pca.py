@@ -196,10 +196,24 @@ class ProjectedSpace:
         Optional labels corresponding to each point.
     """
 
-    def __init__(self, data: npt.NDArray[np.float32], labels: list[Any] | None = None) -> None:
-        self.data = np.asarray(data)
+    def __init__(self, data: npt.NDArray[np.float32] | ProjectedSpace, labels: list[Any] | None = None) -> None:
+        if isinstance(data, ProjectedSpace):
+            self.data = data.data
+            if labels is None:
+                labels = data.labels
+        else:
+            self.data = np.asarray(data)
         self.labels = [str(lbl) for lbl in labels] if labels is not None else None
         self.n_components = self.data.shape[1] if self.data.ndim == 2 else 0
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.data[key]
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        return np.asarray(self.data, dtype=dtype) if not copy else np.array(self.data, dtype=dtype, copy=True)
 
     def __getattr__(self, name: str) -> Any:
         # Proxy attributes like `.shape` directly to the underlying np.ndarray

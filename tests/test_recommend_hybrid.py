@@ -1,6 +1,6 @@
 import numpy as np
-from rusket.als import ALS
-from rusket.recommend import Recommender
+from rusket.recommenders.als import ALS
+from rusket.recommenders.recommend import Recommender
 
 
 def test_hybrid_recommender():

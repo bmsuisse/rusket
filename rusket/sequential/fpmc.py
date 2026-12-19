@@ -118,6 +118,9 @@ class FPMC(SequentialRecommender):
             raise TypeError("Expected a list of lists of integers representing sequences.")
 
         self._n_users = len(sequences)
+        min_item_in_data = min((min(seq) for seq in sequences if seq), default=0)
+        if min_item_in_data < 0:
+            raise ValueError(f"Item IDs must be non-negative, got {min_item_in_data}.")
         max_item_in_data = max((max(seq) for seq in sequences if seq), default=-1)
         self._n_items = max_item_in_data + 1 if n_items is None else n_items
 
@@ -130,10 +133,16 @@ class FPMC(SequentialRecommender):
         flat_timestamps = [] if self.time_aware and timestamps is not None else None
 
         if self.time_aware and timestamps is not None:
-            for u, (seq, ts_seq) in enumerate(zip(sequences, timestamps, strict=False)):
+            for u, (seq, ts_seq) in enumerate(zip(sequences, timestamps, strict=True)):
+                if len(seq) != len(ts_seq):
+                    raise ValueError(
+                        f"Sequence {u} has length {len(seq)} but timestamps sequence has length {len(ts_seq)}."
+                    )
                 if seq:
+                    assert self._user_last_items is not None
                     self._user_last_items[u] = seq[-1]
-                    self._user_last_timestamps[u] = ts_seq[-1] if self._user_last_timestamps is not None else None
+                    if self._user_last_timestamps is not None:
+                        self._user_last_timestamps[u] = ts_seq[-1]
                     self._user_seen_items[u] = np.unique(seq)
                     indices.extend(seq)
                     flat_timestamps.extend(ts_seq)  # type: ignore
@@ -141,6 +150,7 @@ class FPMC(SequentialRecommender):
         else:
             for u, seq in enumerate(sequences):
                 if seq:
+                    assert self._user_last_items is not None
                     self._user_last_items[u] = seq[-1]
                     self._user_seen_items[u] = np.unique(seq)
                     indices.extend(seq)
@@ -257,14 +267,18 @@ class FPMC(SequentialRecommender):
     def from_transactions(
         cls,
         data: Any,
-        user_col: str = "user_id",
+        user_col: str | None = None,
         item_col: str = "item_id",
         timestamp_col: str | None = None,
+        transaction_col: str | None = None,
         verbose: int = 0,
         **kwargs: Any,
     ) -> FPMC:
         """Instantiate from transaction DataFrame."""
         import numpy as np
+
+        if user_col is None:
+            user_col = transaction_col or "user_id"
 
         users = data[user_col].values
         items = data[item_col].values
@@ -307,13 +321,13 @@ class FPMC(SequentialRecommender):
         ts_dict: dict[int, list[int]] = {i: [] for i in range(len(unique_users))}
 
         if timestamps is not None and sorted_ts is not None:
-            for u, it, ts in zip(sorted_users, sorted_items, sorted_ts, strict=False):
+            for u, it, ts in zip(sorted_users, sorted_items, sorted_ts, strict=True):
                 u_idx = user_map[u]
                 sequences[u_idx].append(item_map[it])
                 ts_dict[u_idx].append(int(ts))
             model._pending_timestamps = list(ts_dict.values())
         else:
-            for u, it in zip(sorted_users, sorted_items, strict=False):
+            for u, it in zip(sorted_users, sorted_items, strict=True):
                 sequences[user_map[u]].append(item_map[it])
             model._pending_timestamps = None
 

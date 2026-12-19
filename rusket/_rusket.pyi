@@ -1,23 +1,86 @@
+from typing import Any
+
 import numpy as np
 import numpy.typing as npt
 
+# ── Arrow PyCapsule bridge ──────────────────────────────────────────────────
+
+class Table:
+    @property
+    def num_rows(self) -> int: ...
+    @property
+    def num_columns(self) -> int: ...
+    @property
+    def column_names(self) -> list[str]: ...
+    def __arrow_c_stream__(self, requested_schema: Any | None = None) -> Any: ...
+
+def arrow_to_csr(
+    stream_obj: Any,
+    row_col: str,
+    col_col: str,
+    val_col: str | None = None,
+) -> tuple[
+    npt.NDArray[np.int64],
+    npt.NDArray[np.int32],
+    npt.NDArray[np.float32],
+    list[str],
+    list[str],
+]: ...
+def make_recommendations_table(
+    user_ids: list[str],
+    item_ids: list[str],
+    scores: list[float],
+) -> Table: ...
+
+# ── Mining ──────────────────────────────────────────────────────────────────
+
 def fpgrowth_from_dense(
-    data: npt.NDArray[np.uint8], min_count: int, max_len: int | None = None
+    data: npt.NDArray[np.uint8] | Any, min_count: int, max_len: int | None = None
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
 def fpgrowth_from_csr(
     indptr: npt.NDArray[np.int32],
     indices: npt.NDArray[np.int32],
-    n_cols: int,
+    n_items: int,
     min_count: int,
     max_len: int | None = None,
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
 def eclat_from_dense(
-    data: npt.NDArray[np.uint8], min_count: int, max_len: int | None = None
+    data: npt.NDArray[np.uint8] | Any, min_count: int, max_len: int | None = None
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
 def eclat_from_csr(
     indptr: npt.NDArray[np.int32],
     indices: npt.NDArray[np.int32],
-    n_cols: int,
+    n_items: int,
+    min_count: int,
+    max_len: int | None = None,
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def fin_from_dense(
+    data: npt.NDArray[np.uint8] | Any, min_count: int, max_len: int | None = None
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def fin_from_csr(
+    indptr: npt.NDArray[np.int32],
+    indices: npt.NDArray[np.int32],
+    n_items: int,
+    min_count: int,
+    max_len: int | None = None,
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def negfin_from_dense(
+    data: npt.NDArray[np.uint8] | Any, min_count: int, max_len: int | None = None
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def negfin_from_csr(
+    indptr: npt.NDArray[np.int32],
+    indices: npt.NDArray[np.int32],
+    n_items: int,
+    min_count: int,
+    max_len: int | None = None,
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def lcm_from_dense(
+    data: npt.NDArray[np.uint8] | Any, min_count: int, max_len: int | None = None
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+def lcm_from_csr(
+    indptr: npt.NDArray[np.int32],
+    indices: npt.NDArray[np.int32],
+    n_items: int,
     min_count: int,
     max_len: int | None = None,
 ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
@@ -30,6 +93,55 @@ def association_rules_inner(
     support_only: bool,
     return_metrics: list[str],
 ) -> tuple[list[list[int]], list[list[int]], list[list[float]]]: ...
+def hupm_mine_py(
+    items_list: list[list[int]],
+    utils_list: list[list[float]],
+    min_utility: float,
+    max_len: int | None = None,
+) -> tuple[list[float], list[list[int]]]: ...
+def prefixspan_mine_py(
+    indptr: npt.NDArray[np.uintp],
+    indices: npt.NDArray[np.uint32],
+    min_count: int,
+    max_len: int | None = None,
+) -> tuple[list[int], list[list[int]]]: ...
+
+class FPMiner:
+    @property
+    def n_rows(self) -> int: ...
+    @property
+    def n_items(self) -> int: ...
+    @property
+    def n_transactions(self) -> int: ...
+    @property
+    def max_ram_mb(self) -> int | None: ...
+    def __init__(
+        self,
+        n_items: int,
+        max_ram_mb: int | None = None,
+        hint_n_transactions: int | None = None,
+    ) -> None: ...
+    def add_chunk(self, txn_ids: npt.NDArray[np.int64], item_ids: npt.NDArray[np.int32]) -> None: ...
+    def add_arrow_stream(self, stream_obj: Any, txn_col: str, item_col: str) -> None: ...
+    def mine_fpgrowth(
+        self, min_support: float, max_len: int | None = None
+    ) -> tuple[int, npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+    def mine_eclat(
+        self, min_support: float, max_len: int | None = None
+    ) -> tuple[int, npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+    def mine_fin(
+        self, min_support: float, max_len: int | None = None
+    ) -> tuple[int, npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+    def mine_negfin(
+        self, min_support: float, max_len: int | None = None
+    ) -> tuple[int, npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+    def mine_lcm(
+        self, min_support: float, max_len: int | None = None
+    ) -> tuple[int, npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
+    def reset(self) -> None: ...
+
+# ── Recommenders ────────────────────────────────────────────────────────────
+
 def als_fit_implicit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -42,7 +154,7 @@ def als_fit_implicit(
     iterations: int,
     seed: int,
     verbose: bool,
-    cg_iters: int = 3,
+    cg_iters: int = 10,
     use_cholesky: bool = False,
     anderson_m: int = 0,
     use_eals: bool = False,
@@ -50,11 +162,11 @@ def als_fit_implicit(
     item_pop_weights: npt.NDArray[np.float32] | None = None,
     use_biases: bool = False,
 ) -> tuple[
-    npt.NDArray[np.float32],  # user_factors
-    npt.NDArray[np.float32],  # item_factors
-    float,  # global_bias
-    npt.NDArray[np.float32],  # user_biases
-    npt.NDArray[np.float32],  # item_biases
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    float,
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
 ]: ...
 def als_recalculate_user(
     item_factors: npt.NDArray[np.float32],
@@ -62,7 +174,7 @@ def als_recalculate_user(
     data: npt.NDArray[np.float32],
     regularization: float,
     alpha: float,
-    cg_iters: int = 3,
+    cg_iters: int = 10,
     use_cholesky: bool = False,
     use_eals: bool = False,
     eals_iters: int = 1,
@@ -73,8 +185,8 @@ def als_recommend_items(
     item_factors: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exclude_indptr: npt.NDArray[np.int64],
-    exclude_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
     global_bias: float = 0.0,
     user_biases: npt.NDArray[np.float32] | None = None,
     item_biases: npt.NDArray[np.float32] | None = None,
@@ -83,8 +195,8 @@ def als_recommend_all(
     user_factors: npt.NDArray[np.float32],
     item_factors: npt.NDArray[np.float32],
     n: int,
-    exclude_indptr: npt.NDArray[np.int64],
-    exclude_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
     global_bias: float = 0.0,
     user_biases: npt.NDArray[np.float32] | None = None,
     item_biases: npt.NDArray[np.float32] | None = None,
@@ -110,95 +222,87 @@ def bpr_fit_implicit(
     seed: int,
     verbose: bool,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
-def hupm_mine_py(
-    items_list: list[list[int]],
-    utils_list: list[list[float]],
-    min_utility: float,
-    max_len: int | None = None,
-) -> tuple[list[float], list[list[int]]]: ...
-def prefixspan_mine_py(
-    sequences: list[list[int]],
-    min_count: int,
-    max_len: int | None = None,
-) -> tuple[list[int], list[list[int]]]: ...
-def fin_from_dense(
-    data: npt.NDArray[np.uint8], min_count: int, max_len: int | None = None
-) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
-def fin_from_csr(
-    indptr: npt.NDArray[np.int32],
+def ease_fit(
+    indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
-    n_cols: int,
-    min_count: int,
-    max_len: int | None = None,
-) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
-def lcm_from_dense(
-    data: npt.NDArray[np.uint8], min_count: int, max_len: int | None = None
-) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
-def lcm_from_csr(
-    indptr: npt.NDArray[np.int32],
-    indices: npt.NDArray[np.int32],
-    n_cols: int,
-    min_count: int,
-    max_len: int | None = None,
-) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint32], npt.NDArray[np.uint32]]: ...
-
-class FPMiner:
-    n_rows: int
-    n_items: int
-    n_transactions: int
-    max_ram_mb: int | None
-
-    def __init__(self, n_items: int, max_ram_mb: int | None = None, hint_n_transactions: int | None = None) -> None: ...
-    def add_chunk(self, txn_ids: npt.NDArray[np.int64], item_ids: npt.NDArray[np.int32]) -> None: ...
-    def mine_fpgrowth(self, min_support: float, max_len: int | None) -> tuple[int, list[int], list[int], list[int]]: ...
-    def mine_eclat(self, min_support: float, max_len: int | None) -> tuple[int, list[int], list[int], list[int]]: ...
-    def reset(self) -> None: ...
-
+    data: npt.NDArray[np.float32],
+    n_items: int,
+    regularization: float,
+) -> npt.NDArray[np.float32]: ...
 def ease_recommend_items(
-    item_weights: npt.NDArray[np.float32],
-    fit_indptr: npt.NDArray[np.int64],
-    fit_indices: npt.NDArray[np.int32],
-    fit_data: npt.NDArray[np.float32],
+    weights: npt.NDArray[np.float32],
+    user_indptr: npt.NDArray[np.int64],
+    user_indices: npt.NDArray[np.int32],
+    user_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def itemknn_top_k(
-    indptr: npt.NDArray[np.int64], indices: npt.NDArray[np.int32], data: npt.NDArray[np.float32], k: int
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
+    k: int,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def itemknn_gram_top_k(
+    a_indptr: npt.NDArray[np.int64],
+    a_indices: npt.NDArray[np.int32],
+    a_data: npt.NDArray[np.float32],
+    b_indptr: npt.NDArray[np.int64],
+    b_indices: npt.NDArray[np.int32],
+    b_data: npt.NDArray[np.float32],
+    n_users: int,
+    n_items: int,
+    k: int,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def itemknn_recommend_items(
     w_indptr: npt.NDArray[np.int64],
     w_indices: npt.NDArray[np.int32],
     w_data: npt.NDArray[np.float32],
-    fit_indptr: npt.NDArray[np.int64],
-    fit_indices: npt.NDArray[np.int32],
+    user_indptr: npt.NDArray[np.int64],
+    user_indices: npt.NDArray[np.int32],
     user_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
     n_items: int,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def userknn_top_k(
-    indptr: npt.NDArray[np.int64], indices: npt.NDArray[np.int32], data: npt.NDArray[np.float32], k: int
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
+    k: int,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def userknn_gram_top_k(
+    a_indptr: npt.NDArray[np.int64],
+    a_indices: npt.NDArray[np.int32],
+    a_data: npt.NDArray[np.float32],
+    b_indptr: npt.NDArray[np.int64],
+    b_indices: npt.NDArray[np.int32],
+    b_data: npt.NDArray[np.float32],
+    n_users: int,
+    n_items: int,
+    k: int,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def userknn_recommend_items(
     w_indptr: npt.NDArray[np.int64],
     w_indices: npt.NDArray[np.int32],
     w_data: npt.NDArray[np.float32],
-    fit_indptr: npt.NDArray[np.int64],
-    fit_indices: npt.NDArray[np.int32],
+    user_indptr: npt.NDArray[np.int64],
+    user_indices: npt.NDArray[np.int32],
     user_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
     n_items: int,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
-def fpmc_fit(
+def svd_fit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
     n_users: int,
     n_items: int,
     factors: int,
@@ -207,7 +311,102 @@ def fpmc_fit(
     iterations: int,
     seed: int,
     verbose: bool,
-) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    float,
+]: ...
+def svd_recommend_items(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    user_id: int,
+    n: int,
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def svd_recommend_users(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    item_id: int,
+    n: int,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def svd_recommend_all(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    n: int,
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def svdpp_fit(
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
+    n_users: int,
+    n_items: int,
+    factors: int,
+    learning_rate: float,
+    regularization: float,
+    iterations: int,
+    seed: int,
+    verbose: bool,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    float,
+]: ...
+def svdpp_recommend_items(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    y_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    user_id: int,
+    n: int,
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
+    interact_indptr: npt.NDArray[np.int64],
+    interact_indices: npt.NDArray[np.int32],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def svdpp_recommend_users(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    y_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    item_id: int,
+    n: int,
+    interact_indptr: npt.NDArray[np.int64],
+    interact_indices: npt.NDArray[np.int32],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def svdpp_recommend_all(
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    y_factors: npt.NDArray[np.float32],
+    user_biases: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32],
+    global_mean: float,
+    n: int,
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
+    interact_indptr: npt.NDArray[np.int64],
+    interact_indices: npt.NDArray[np.int32],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def fm_fit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -220,6 +419,7 @@ def fm_fit(
     iterations: int,
     seed: int,
     verbose: bool,
+    data: npt.NDArray[np.float32] | None = None,
 ) -> tuple[float, npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
 def fm_predict(
     indptr: npt.NDArray[np.int64],
@@ -229,6 +429,7 @@ def fm_predict(
     v: npt.NDArray[np.float32],
     factors: int,
     n_samples: int,
+    data: npt.NDArray[np.float32] | None = None,
 ) -> npt.NDArray[np.float32]: ...
 def lightgcn_fit(
     u_indptr: npt.NDArray[np.int64],
@@ -248,22 +449,68 @@ def lightgcn_fit(
     seed: int,
     verbose: bool,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
+def nmf_fit(
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float64],
+    n_users: int,
+    n_items: int,
+    factors: int,
+    iterations: int,
+    regularization: float,
+    seed: int,
+    verbose: bool,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
+def tfidf_cosine_similarity(
+    texts: list[str],
+    max_features: int,
+    ngram_min: int,
+    ngram_max: int,
+) -> npt.NDArray[np.float32]: ...
+
+# ── Sequential ──────────────────────────────────────────────────────────────
+
+def fpmc_fit(
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    timestamps: npt.NDArray[np.int64] | None,
+    n_users: int,
+    n_items: int,
+    factors: int,
+    max_time_steps: int,
+    learning_rate: float,
+    regularization: float,
+    iterations: int,
+    seed: int,
+    verbose: bool,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32] | None,
+]: ...
 def sasrec_fit(
     sequences: list[list[int]],
+    timestamps: list[list[int]] | None,
     n_items: int,
     factors: int,
     n_layers: int,
     max_seq: int,
+    max_time_steps: int,
     learning_rate: float,
     lambda_: float,
     iterations: int,
     seed: int,
     verbose: bool,
-) -> npt.NDArray[np.float32]: ...
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32] | None]: ...
 def sasrec_predict(
     item_emb_matrix: npt.NDArray[np.float32],
+    time_emb_matrix: npt.NDArray[np.float32] | None,
     sequences: list[list[int]],
+    timestamps: list[list[int]] | None,
     max_seq: int,
+    max_time_steps: int,
     exclude_seen: bool,
     n_items: int,
     k: int,
@@ -289,78 +536,53 @@ def bert4rec_predict(
     n_items: int,
     k: int,
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]: ...
-def ndcg_at_k(actual: list[int], pred: list[int], k: int) -> float: ...
-def precision_at_k(actual: list[int], pred: list[int], k: int) -> float: ...
-def recall_at_k(actual: list[int], pred: list[int], k: int) -> float: ...
-def hit_rate_at_k(actual: list[int], pred: list[int], k: int) -> float: ...
+
+# ── Evaluation ──────────────────────────────────────────────────────────────
+
+def ndcg_at_k(actual: list[int], predicted: list[int], k: int) -> float: ...
+def precision_at_k(actual: list[int], predicted: list[int], k: int) -> float: ...
+def recall_at_k(actual: list[int], predicted: list[int], k: int) -> float: ...
+def hit_rate_at_k(actual: list[int], predicted: list[int], k: int) -> float: ...
 def metrics_batch(
     actual_indptr: npt.NDArray[np.int64],
     actual_flat: npt.NDArray[np.int32],
     pred: npt.NDArray[np.int32],
     k: int,
 ) -> tuple[
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
 ]: ...
-def train_test_split(ids: list[int], test_size: float) -> tuple[list[int], list[int]]: ...
 def leave_one_out(
-    user_ids: list[int], item_ids: list[int], timestamps: list[float] | None
+    user_ids: list[int],
+    item_ids: list[int],
+    timestamps: list[float] | None = None,
+    seed: int = 42,
 ) -> tuple[list[int], list[int]]: ...
-def pca_fit(
-    data: npt.NDArray[np.float32],
-    n_components: int,
-    svd_solver: str,
-) -> tuple[
-    npt.NDArray[np.float32],  # components (n_components, n_features)
-    npt.NDArray[np.float32],  # explained_variance (n_components,)
-    npt.NDArray[np.float32],  # explained_variance_ratio (n_components,)
-    npt.NDArray[np.float32],  # singular_values (n_components,)
-    npt.NDArray[np.float32],  # mean (n_features,)
-]: ...
-def pca_transform(
-    data: npt.NDArray[np.float32],
-    mean: npt.NDArray[np.float32],
-    components: npt.NDArray[np.float32],
-) -> npt.NDArray[np.float32]: ...
-def nn_descent_build(
-    data: npt.NDArray[np.float32],
-    k: int,
-    max_iters: int = 12,
-    delta: float = 0.001,
+def train_test_split(
+    user_ids: list[int],
+    test_ratio: float,
     seed: int = 42,
-) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.float32]]: ...
-def pacmap_fit(
-    data: npt.NDArray[np.float32],
-    n_components: int = 2,
-    n_neighbors: int = 10,
-    mn_ratio: float = 0.5,
-    fp_ratio: float = 2.0,
-    num_iters: int = 450,
-    lr: float = 1.0,
-    seed: int = 42,
-) -> npt.NDArray[np.float32]: ...
-
-class AnnIndex:
-    def __init__(self, data: npt.NDArray[np.float32], n_trees: int, leaf_size: int, seed: int) -> None: ...
-    def kneighbors(
-        self,
-        queries: npt.NDArray[np.float32],
-        n_neighbors: int,
-        search_k: int | None = None,
-    ) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.float32]]: ...
-
-class RustIncrementalPCA:
-    n_components: int
-    n_features: int
-    n_samples_seen: int
-    def __init__(self, n_components: int, n_features: int) -> None: ...
-    def partial_fit(self, data: npt.NDArray[np.float32]) -> None: ...
-    def get_components(self) -> npt.NDArray[np.float32]: ...
-    def get_singular_values(self) -> npt.NDArray[np.float32]: ...
-    def get_mean(self) -> npt.NDArray[np.float32]: ...
-
+) -> tuple[list[int], list[int]]: ...
+def pipeline_batch_recommend(
+    retriever_user_factors_list: list[npt.NDArray[np.float32]],
+    retriever_item_factors_list: list[npt.NDArray[np.float32]],
+    n_users: int,
+    n_items_list: list[int],
+    k_factors_list: list[int],
+    top_k: int,
+    retrieve_k: int,
+    merge_strategy: int,
+    exclude_indptr: npt.NDArray[np.int64],
+    exclude_indices: npt.NDArray[np.int32],
+    reranker_user_factors: npt.NDArray[np.float32] | None = None,
+    reranker_item_factors: npt.NDArray[np.float32] | None = None,
+    n_reranker_items: int = 0,
+    k_rerank: int = 0,
+    user_ids: npt.NDArray[np.uintp] | None = None,
+    budget_bytes: int = 67_108_864,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def cross_validate_als(
     users: list[int],
     items: list[int],
@@ -376,6 +598,9 @@ def cross_validate_als(
     cg_iters_list: list[int],
     use_cholesky_list: list[bool],
     seed_list: list[int],
+    anderson_m_list: list[int],
+    popularity_weighting_list: list[str],
+    use_biases_list: list[bool],
     n_folds: int,
     k: int,
     metric: str,
@@ -398,6 +623,9 @@ def cross_validate_generic(
     eals_iters_list: list[int],
     cg_iters_list: list[int],
     use_cholesky_list: list[bool],
+    anderson_m_list: list[int],
+    popularity_weighting_list: list[str],
+    use_biases_list: list[bool],
     learning_rate_list: list[float],
     k_layers_list: list[int],
     n_folds: int,
@@ -406,28 +634,75 @@ def cross_validate_generic(
     fold_seed: int,
     verbose: bool,
 ) -> tuple[int, float, list[list[float]], list[list[float]], list[list[list[float]]]]: ...
-def nmf_fit(
-    indptr: npt.NDArray[np.int64],
-    indices: npt.NDArray[np.int32],
-    data: npt.NDArray[np.float64],
-    n_users: int,
-    n_items: int,
-    factors: int,
-    iterations: int,
-    regularization: float,
-    seed: int,
-    verbose: bool,
-) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
-def ease_fit(
-    indptr: npt.NDArray[np.int64],
-    indices: npt.NDArray[np.int32],
+
+# ── Embed ───────────────────────────────────────────────────────────────────
+
+def pca_fit(
     data: npt.NDArray[np.float32],
-    n_items: int,
-    regularization: float,
+    n_components: int,
+    svd_solver: str = "auto",
+    n_iter: int = 4,
+    seed: int = 42,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+]: ...
+def pca_transform(
+    data: npt.NDArray[np.float32],
+    mean: npt.NDArray[np.float32],
+    components: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]: ...
-def tfidf_cosine_similarity(
-    texts: list[str],
-    max_features: int,
-    ngram_min: int,
-    ngram_max: int,
+def nn_descent_build(
+    data: npt.NDArray[np.float32],
+    k: int,
+    max_iters: int = 12,
+    delta: float = 0.001,
+    seed: int = 42,
+    n_candidates: int = 50,
+) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.float32]]: ...
+def pacmap_fit(
+    data: npt.NDArray[np.float32],
+    n_components: int = 2,
+    n_neighbors: int = 10,
+    mn_ratio: float = 0.5,
+    fp_ratio: float = 2.0,
+    num_iters: int = 450,
+    lr: float = 1.0,
+    seed: int = 42,
 ) -> npt.NDArray[np.float32]: ...
+
+class AnnIndex:
+    def __init__(
+        self,
+        data: npt.NDArray[np.float32],
+        n_trees: int = 10,
+        leaf_size: int = 16,
+        seed: int = 42,
+        metric: str = "euclidean",
+    ) -> None: ...
+    def kneighbors(
+        self,
+        queries: npt.NDArray[np.float32],
+        n_neighbors: int,
+        search_k: int | None = None,
+    ) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.float32]]: ...
+
+class RustIncrementalPCA:
+    def __init__(self, n_components: int, n_features: int) -> None: ...
+    def partial_fit(self, data: npt.NDArray[np.float32]) -> None: ...
+    def transform(self, data: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]: ...
+    @property
+    def components(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def singular_values(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def mean(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def explained_variance(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def explained_variance_ratio(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def n_samples_seen(self) -> int: ...

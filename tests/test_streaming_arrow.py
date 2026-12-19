@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
 import pyarrow as pa
-from rusket.streaming import FPMiner
+from rusket.miners.streaming import FPMiner
 
 
 def test_add_arrow_batch():

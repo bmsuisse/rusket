@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from rusket.lcm import LCM
+from rusket.miners.lcm import LCM
 
 
 @pytest.fixture

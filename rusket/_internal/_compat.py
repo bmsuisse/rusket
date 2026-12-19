@@ -27,7 +27,7 @@ def to_dataframe(data: Any) -> Any:
 
     # PyArrow Table → Polars (zero-copy via Arrow memory)
     if type(data).__name__ == "Table" and mod.startswith("pyarrow"):
-        from rusket._dependencies import import_optional_dependency
+        from ._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 
@@ -35,7 +35,7 @@ def to_dataframe(data: Any) -> Any:
 
     # We want Spark DataFrames to stay in Arrow memory, saving GC pauses
     if type(data).__name__ == "DataFrame" and mod.startswith("pyspark"):
-        from rusket._dependencies import import_optional_dependency
+        from ._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
         pa = import_optional_dependency("pyarrow")

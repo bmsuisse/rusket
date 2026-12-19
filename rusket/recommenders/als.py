@@ -354,7 +354,8 @@ class ALS(ImplicitRecommender):
                     lib,
                 )
                 # Add biases
-                scores = scores + self._global_bias + self._user_biases[user_id] + self._item_biases
+                if self._user_biases is not None and self._item_biases is not None:
+                    scores = scores + self._global_bias + self._user_biases[user_id] + self._item_biases
                 if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
                     start = self._fit_indptr[user_id]
                     end = self._fit_indptr[user_id + 1]
@@ -524,7 +525,7 @@ class ALS(ImplicitRecommender):
             # round-tripping through polars — callers that only have pandas
             # installed (e.g. Spark UDF workers) shouldn't be forced to import
             # polars just to immediately call .to_pandas() on the result.
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
@@ -536,7 +537,7 @@ class ALS(ImplicitRecommender):
                 item_ids_out = np.asarray(self._item_labels, dtype=object)[i_ids_arr]
             return pd.DataFrame({"user_id": user_ids_out, "item_id": item_ids_out, "score": scores_arr})
 
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 
@@ -553,7 +554,7 @@ class ALS(ImplicitRecommender):
         if format == "polars":
             return df
         elif format == "spark":
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
             SparkSession = pyspark_sql.SparkSession

@@ -40,12 +40,12 @@ def is_dataframe_empty(df: Any) -> bool:
 
 
 def to_list_if_collection(x: Any) -> Any:
-    """Convert *x* to a ``list`` if it is a ``tuple`` or ``set``, else return as-is.
+    """Convert *x* to a ``list`` if it is a ``tuple``, ``set``, or ``frozenset``, else return as-is.
 
     Used when building DataFrames for Arrow or Polars which do not
     natively support ``frozenset`` / ``tuple`` values.
     """
-    if isinstance(x, (tuple, set)):
+    if isinstance(x, (tuple, set, frozenset)):
         return list(x)
     return x
 
@@ -85,7 +85,7 @@ def try_import_polars() -> tuple[Any, bool]:
         ``(polars_module, True)`` if available, else ``(None, False)``.
     """
     try:
-        from rusket._dependencies import import_optional_dependency
+        from ._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
         return pl, True

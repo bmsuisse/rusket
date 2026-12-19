@@ -26,6 +26,12 @@ pub mod evaluation;
 #[cfg(feature = "embed")]
 pub mod embed;
 
+#[cfg(feature = "safetensors")]
+pub mod io;
+
+#[cfg(feature = "arrow")]
+pub mod arrow;
+
 pub use data::{CsrMatrix, CsrView, DenseView, Sequences, Transactions};
 pub use error::{Error, Result};
 pub use progress::{NoopProgress, ProgressObserver};

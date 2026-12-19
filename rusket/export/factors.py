@@ -1,17 +1,92 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    pass
+from rusket._internal._dependencies import import_optional_dependency
 
 from .._internal.typing import SupportsItemFactors, SupportsUserFactors
 
 
-def export_item_factors(
-    model: SupportsItemFactors, include_labels: bool = True, normalize: bool = False, format: str = "pandas"
+def _export_factors(
+    factors: Any,
+    labels: Any,
+    id_col: str,
+    label_col: str,
+    include_labels: bool,
+    normalize: bool,
+    format: str,
 ) -> Any:
-    """Exports latent item factors as a DataFrame for Vector DBs.
+    """Build a factor table directly in the requested format."""
+    import numpy as np
+
+    if factors is None:
+        raise ValueError("Model has not been fitted yet.")
+
+    factors = np.ascontiguousarray(factors, dtype=np.float32)
+    n, d = factors.shape
+
+    if normalize:
+        norms = np.linalg.norm(factors, axis=1, keepdims=True)
+        norms[norms == 0] = 1e-9
+        factors = factors / norms
+
+    ids = np.arange(n, dtype=np.int32)
+    has_labels = include_labels and labels is not None and len(labels) == n
+
+    if format == "polars":
+        pl = import_optional_dependency("polars")
+        data: dict[str, Any] = {id_col: ids}
+        if has_labels:
+            data[label_col] = list(labels)
+        data["vector"] = pl.Series("vector", factors, dtype=pl.Array(pl.Float32, d))
+        return pl.DataFrame(data)
+
+    if format == "arrow":
+        pa = import_optional_dependency("pyarrow")
+        arrays: list[Any] = [pa.array(ids, type=pa.int32())]
+        names: list[str] = [id_col]
+        if has_labels:
+            arrays.append(pa.array(list(labels)))
+            names.append(label_col)
+        vec_arr = pa.FixedSizeListArray.from_arrays(pa.array(factors.ravel(), type=pa.float32()), d)
+        arrays.append(vec_arr)
+        names.append("vector")
+        return pa.table(dict(zip(names, arrays, strict=True)))
+
+    if format == "pandas":
+        pd = import_optional_dependency("pandas")
+        df_data: dict[str, Any] = {id_col: ids, "vector": list(factors)}
+        cols = [id_col]
+        if has_labels:
+            df_data[label_col] = labels
+            cols.append(label_col)
+        cols.append("vector")
+        return pd.DataFrame(df_data, columns=cols)
+
+    if format == "spark":
+        pd = import_optional_dependency("pandas")
+        pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
+        spark = pyspark_sql.SparkSession.getActiveSession()
+        if spark is None:
+            raise RuntimeError("No active SparkSession found.")
+        df_data = {id_col: ids, "vector": list(factors)}
+        cols = [id_col]
+        if has_labels:
+            df_data[label_col] = labels
+            cols.append(label_col)
+        cols.append("vector")
+        return spark.createDataFrame(pd.DataFrame(df_data, columns=cols))
+
+    raise ValueError(f"Unknown format: {format}")
+
+
+def export_item_factors(
+    model: SupportsItemFactors,
+    include_labels: bool = True,
+    normalize: bool = False,
+    format: str = "pandas",
+) -> Any:
+    """Exports latent item factors as a DataFrame or Arrow table for Vector DBs.
 
     This format is ideal for ingesting into FAISS, Pinecone, or Qdrant for
     Retrieval-Augmented Generation (RAG) and semantic search.
@@ -26,14 +101,14 @@ def export_item_factors(
     normalize : bool, default=False
         Whether to L2-normalize the factors before export.
     format : str, default="pandas"
-        The DataFrame format to return. One of "pandas", "polars", or "spark".
+        The output format to return. One of ``"pandas"``, ``"polars"``,
+        ``"arrow"``, or ``"spark"``.
 
     Returns
     -------
     Any
-        A DataFrame where each row is an item with columns ``item_id``,
-        optionally ``item_label``, and ``vector`` (a dense 1-D numpy array
-        of the item's latent factors).
+        A DataFrame (or ``pyarrow.Table``) where each row is an item with
+        columns ``item_id``, optionally ``item_label``, and ``vector``.
 
     Examples
     --------
@@ -42,66 +117,24 @@ def export_item_factors(
     >>> # Ingest into FAISS / Pinecone / Qdrant
     >>> vectors = np.stack(df["vector"].values)
     """
-    import numpy as np
-
-    from rusket._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
-
-    factors = model.item_factors
-    if factors is None:
-        raise ValueError("Model has not been fitted yet.")
-
-    n_items = factors.shape[0]
-
-    if normalize:
-        norms = np.linalg.norm(factors, axis=1, keepdims=True)
-        norms[norms == 0] = 1e-9
-        factors = factors / norms
-
-    df_data = {
-        "item_id": np.arange(n_items, dtype=np.int32),
-        "vector": list(factors),  # List of 1D numpy arrays
-    }
-
-    if include_labels and hasattr(model, "_item_labels") and model._item_labels is not None:
-        if len(model._item_labels) == n_items:
-            df_data["item_label"] = model._item_labels
-
-    # Ordering columns nicely
-    cols = ["item_id"]
-    if "item_label" in df_data:
-        cols.append("item_label")
-    cols.append("vector")
-
-    df = pd.DataFrame(df_data, columns=cols)
-
-    if format == "pandas":
-        return df
-    elif format == "polars":
-        from rusket._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        return pl.from_pandas(df)
-    elif format == "spark":
-        from rusket._dependencies import import_optional_dependency
-
-        pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
-        SparkSession = pyspark_sql.SparkSession
-
-        spark = SparkSession.getActiveSession()
-        if spark is None:
-            raise RuntimeError("No active SparkSession found.")
-        return spark.createDataFrame(df)
-    else:
-        raise ValueError(f"Unknown format: {format}")
+    return _export_factors(
+        factors=model.item_factors,
+        labels=getattr(model, "_item_labels", None),
+        id_col="item_id",
+        label_col="item_label",
+        include_labels=include_labels,
+        normalize=normalize,
+        format=format,
+    )
 
 
 def export_user_factors(
-    model: SupportsUserFactors, include_labels: bool = True, normalize: bool = False, format: str = "pandas"
+    model: SupportsUserFactors,
+    include_labels: bool = True,
+    normalize: bool = False,
+    format: str = "pandas",
 ) -> Any:
-    """Exports latent user factors as a DataFrame.
+    """Exports latent user factors as a DataFrame or Arrow table.
 
     Parameters
     ----------
@@ -112,64 +145,21 @@ def export_user_factors(
     normalize : bool, default=False
         Whether to L2-normalize the factors before export.
     format : str, default="pandas"
-        The DataFrame format to return. One of "pandas", "polars", or "spark".
+        The output format to return. One of ``"pandas"``, ``"polars"``,
+        ``"arrow"``, or ``"spark"``.
 
     Returns
     -------
     Any
-        A DataFrame where each row is a user with columns ``user_id``,
-        optionally ``user_label``, and ``vector``.
+        A DataFrame (or ``pyarrow.Table``) where each row is a user with
+        columns ``user_id``, optionally ``user_label``, and ``vector``.
     """
-    import numpy as np
-
-    from rusket._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
-
-    factors = model.user_factors
-    if factors is None:
-        raise ValueError("Model has not been fitted yet.")
-
-    n_users = factors.shape[0]
-
-    if normalize:
-        norms = np.linalg.norm(factors, axis=1, keepdims=True)
-        norms[norms == 0] = 1e-9
-        factors = factors / norms
-
-    df_data = {
-        "user_id": np.arange(n_users, dtype=np.int32),
-        "vector": list(factors),
-    }
-
-    if include_labels and hasattr(model, "_user_labels") and model._user_labels is not None:
-        if len(model._user_labels) == n_users:
-            df_data["user_label"] = model._user_labels
-
-    cols = ["user_id"]
-    if "user_label" in df_data:
-        cols.append("user_label")
-    cols.append("vector")
-
-    df = pd.DataFrame(df_data, columns=cols)
-
-    if format == "pandas":
-        return df
-    elif format == "polars":
-        from rusket._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        return pl.from_pandas(df)
-    elif format == "spark":
-        from rusket._dependencies import import_optional_dependency
-
-        pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
-        SparkSession = pyspark_sql.SparkSession
-
-        spark = SparkSession.getActiveSession()
-        if spark is None:
-            raise RuntimeError("No active SparkSession found.")
-        return spark.createDataFrame(df)
-    else:
-        raise ValueError(f"Unknown format: {format}")
+    return _export_factors(
+        factors=model.user_factors,
+        labels=getattr(model, "_user_labels", None),
+        id_col="user_id",
+        label_col="user_label",
+        include_labels=include_labels,
+        normalize=normalize,
+        format=format,
+    )

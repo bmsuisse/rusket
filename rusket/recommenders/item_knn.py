@@ -53,16 +53,20 @@ def _tfidf_weight(X: sp.csr_matrix) -> sp.csr_matrix:
 
 
 def _cosine_weight(X: sp.csr_matrix) -> sp.csr_matrix:
-    """Normalize rows for cosine similarity."""
+    """L2-normalize columns (items) for item-item cosine similarity X^T X."""
     import numpy as np
     import scipy.sparse as sp
 
-    row_norms = np.array(X.multiply(X).sum(axis=1)).flatten()
-    row_norms = np.sqrt(row_norms)
-    row_norms[row_norms == 0] = 1.0
+    assert X.shape is not None
+    if X.shape[0] == 0 or X.shape[1] == 0 or X.nnz == 0:
+        return X.copy()
+
+    col_norms = np.asarray(X.multiply(X).sum(axis=0)).ravel()
+    col_norms = np.sqrt(col_norms)
+    col_norms[col_norms == 0] = 1.0
 
     X_coo = X.tocoo()
-    data = X_coo.data / row_norms[X_coo.row]
+    data = X_coo.data / col_norms[X_coo.col]
     return sp.csr_matrix((data, (X_coo.row, X_coo.col)), shape=X.shape)
 
 
@@ -144,9 +148,9 @@ class ItemKNN(ImplicitRecommender):
         # Compute item-item similarity W = X^T * X (or X^T * interactions), fused with
         # the top-K prune in Rust so the full n_items x n_items Gram matrix (which can
         # be tens of GB dense-equivalent) is never materialised in Python/scipy.
-        # For Cosine, both operands are the row-normalized X_weighted; for the other
-        # methods, the right-hand operand is the raw (unweighted) interactions, same
-        # asymmetry as the old scipy path.
+        # For Cosine, both operands are the column-normalized X_weighted so X^T X
+        # computes exact item-item cosine similarity; for the other methods, the
+        # right-hand operand is the raw (unweighted) interactions.
         if self.method == "cosine":
             b = X_weighted
         else:

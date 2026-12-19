@@ -45,7 +45,12 @@ def import_optional_dependency(
     }
     install_name = install_mapping.get(package_name, package_name)
 
-    spec = importlib.util.find_spec(name)
+    try:
+        spec = importlib.util.find_spec(package_name)
+        if spec is not None and package_name != name:
+            spec = importlib.util.find_spec(name)
+    except ModuleNotFoundError:
+        spec = None
     if spec is None:
         msg = f"Missing optional dependency '{package_name}'. Use pip or conda to install {install_name}."
         if extra:

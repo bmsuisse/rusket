@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 pyspark = pytest.importorskip("pyspark")
-from rusket.spark import mine_grouped, to_spark  # noqa: E402
+from rusket.integrations.spark import mine_grouped, to_spark  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +71,7 @@ def test_mine_grouped(spark_session) -> None:
 
 
 def test_spark_als(spark_session) -> None:
-    from rusket.als import ALS
+    from rusket.recommenders.als import ALS
 
     df = pd.DataFrame(
         {
@@ -96,7 +96,7 @@ def test_spark_als(spark_session) -> None:
 
 
 def test_spark_bpr(spark_session) -> None:
-    from rusket.bpr import BPR
+    from rusket.recommenders.bpr import BPR
 
     df = pd.DataFrame(
         {
@@ -151,7 +151,7 @@ def test_spark_prefixspan(spark_session) -> None:
 
 
 def test_prefixspan_grouped(spark_session) -> None:
-    from rusket.spark import prefixspan_grouped
+    from rusket.integrations.spark import prefixspan_grouped
 
     df = pd.DataFrame(
         {
@@ -193,7 +193,7 @@ def test_prefixspan_grouped(spark_session) -> None:
 
 
 def test_hupm_grouped(spark_session) -> None:
-    from rusket.spark import hupm_grouped
+    from rusket.integrations.spark import hupm_grouped
 
     df = pd.DataFrame(
         {
@@ -233,7 +233,7 @@ def test_hupm_grouped(spark_session) -> None:
 
 
 def test_rules_grouped(spark_session) -> None:
-    from rusket.spark import mine_grouped, rules_grouped
+    from rusket.integrations.spark import mine_grouped, rules_grouped
 
     df = pd.DataFrame(
         {
@@ -283,9 +283,9 @@ def test_rules_grouped(spark_session) -> None:
 
 
 def test_recommend_batches(spark_session) -> None:
-    from rusket.als import ALS
-    from rusket.recommend import Recommender
-    from rusket.spark import recommend_batches
+    from rusket.recommenders.als import ALS
+    from rusket.recommenders.recommend import Recommender
+    from rusket.integrations.spark import recommend_batches
 
     # Train a quick ALS model locally
     train_df = pd.DataFrame(
@@ -340,7 +340,7 @@ def test_recommend_batches(spark_session) -> None:
 
 
 def test_als_grouped(spark_session) -> None:
-    from rusket.spark import als_grouped
+    from rusket.integrations.spark import als_grouped
 
     df = pd.DataFrame(
         {

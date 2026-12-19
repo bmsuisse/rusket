@@ -45,6 +45,7 @@ class SVD(ImplicitRecommender):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        super().__init__(**kwargs)
         self.factors = factors
         self.learning_rate = learning_rate
         self.regularization = regularization
@@ -59,6 +60,12 @@ class SVD(ImplicitRecommender):
         self._item_factors = None
         self._user_biases = None
         self._item_biases = None
+        self._user_factors_flat = None
+        self._item_factors_flat = None
+        self._user_biases_f32 = None
+        self._item_biases_f32 = None
+        self._n_users = 0
+        self._n_items = 0
         self._global_mean: float = 0.0
         self._interactions = None
 
@@ -106,13 +113,13 @@ class SVD(ImplicitRecommender):
         else:
             # Try pandas or polars DataFrame
             try:
-                from rusket._dependencies import import_optional_dependency
+                from rusket._internal._dependencies import import_optional_dependency
 
                 pd = import_optional_dependency("pandas")
             except ImportError:
                 pd = None  # type: ignore
             try:
-                from rusket._dependencies import import_optional_dependency
+                from rusket._internal._dependencies import import_optional_dependency
 
                 pl = import_optional_dependency("polars")
             except ImportError:
@@ -148,6 +155,7 @@ class SVD(ImplicitRecommender):
                 raise TypeError(f"Cannot convert {type(interactions).__name__} to CSR matrix.")
 
         csr = csr.astype(np.float32)
+        assert csr.shape is not None
         n_users, n_items = csr.shape
 
         indptr = np.asarray(csr.indptr, dtype=np.int64)
@@ -168,10 +176,16 @@ class SVD(ImplicitRecommender):
             self.verbose > 0,
         )
 
-        self._user_factors = uf
-        self._item_factors = itf
-        self._user_biases = ub
-        self._item_biases = ib
+        self._user_factors = np.asarray(uf, dtype=np.float32)
+        self._item_factors = np.asarray(itf, dtype=np.float32)
+        self._user_biases = np.asarray(ub, dtype=np.float32)
+        self._item_biases = np.asarray(ib, dtype=np.float32)
+        self._user_factors_flat = np.ascontiguousarray(self._user_factors.ravel(), dtype=np.float32)
+        self._item_factors_flat = np.ascontiguousarray(self._item_factors.ravel(), dtype=np.float32)
+        self._user_biases_f32 = np.ascontiguousarray(self._user_biases, dtype=np.float32)
+        self._item_biases_f32 = np.ascontiguousarray(self._item_biases, dtype=np.float32)
+        self._n_users = n_users
+        self._n_items = n_items
         self._global_mean = gm
         self._interactions = csr
         self._fitted = True
@@ -200,6 +214,8 @@ class SVD(ImplicitRecommender):
             (item_ids, scores)
         """
         self._check_fitted()
+        if user_id < 0 or user_id >= self._n_users:
+            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
         import numpy as np
 
         if self.use_cuda:
@@ -226,15 +242,14 @@ class SVD(ImplicitRecommender):
             indptr = np.asarray(self._interactions.indptr, dtype=np.int64)
             indices = np.asarray(self._interactions.indices, dtype=np.int32)
         else:
-            n_users = self._user_factors.shape[0]  # type: ignore
-            indptr = np.zeros(n_users + 1, dtype=np.int64)
+            indptr = np.zeros(self._n_users + 1, dtype=np.int64)
             indices = np.array([], dtype=np.int32)
 
         return _rust.svd_recommend_items(  # type: ignore
-            self._user_factors.ravel().astype(np.float32),  # type: ignore
-            self._item_factors.ravel().astype(np.float32),  # type: ignore
-            self._user_biases.astype(np.float32),  # type: ignore
-            self._item_biases.astype(np.float32),  # type: ignore
+            self._user_factors_flat,  # type: ignore
+            self._item_factors_flat,  # type: ignore
+            self._user_biases_f32,  # type: ignore
+            self._item_biases_f32,  # type: ignore
             self._global_mean,
             user_id,
             n,
@@ -258,6 +273,10 @@ class SVD(ImplicitRecommender):
             Predicted rating.
         """
         self._check_fitted()
+        if user_id < 0 or user_id >= self._n_users:
+            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if item_id < 0 or item_id >= self._n_items:
+            raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
         import numpy as np
 
         pu = self._user_factors[user_id]  # type: ignore
@@ -300,10 +319,10 @@ class SVD(ImplicitRecommender):
             indices = np.array([], dtype=np.int32)
 
         u_ids, i_ids, scores = _rust.svd_recommend_all(  # type: ignore
-            self._user_factors.ravel().astype(np.float32),  # type: ignore
-            self._item_factors.ravel().astype(np.float32),  # type: ignore
-            self._user_biases.astype(np.float32),  # type: ignore
-            self._item_biases.astype(np.float32),  # type: ignore
+            self._user_factors_flat,  # type: ignore
+            self._item_factors_flat,  # type: ignore
+            self._user_biases_f32,  # type: ignore
+            self._item_biases_f32,  # type: ignore
             self._global_mean,
             n,
             indptr,
@@ -318,7 +337,7 @@ class SVD(ImplicitRecommender):
 
         if format == "polars":
             try:
-                from rusket._dependencies import import_optional_dependency
+                from rusket._internal._dependencies import import_optional_dependency
 
                 pl = import_optional_dependency("polars")
 
@@ -326,7 +345,7 @@ class SVD(ImplicitRecommender):
             except ImportError:
                 pass
 
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -335,13 +354,14 @@ class SVD(ImplicitRecommender):
     def recommend_users(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
         """Top-N users for an item."""
         self._check_fitted()
-        import numpy as np
+        if item_id < 0 or item_id >= self._n_items:
+            raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
 
         return _rust.svd_recommend_users(  # type: ignore
-            self._user_factors.ravel().astype(np.float32),  # type: ignore
-            self._item_factors.ravel().astype(np.float32),  # type: ignore
-            self._user_biases.astype(np.float32),  # type: ignore
-            self._item_biases.astype(np.float32),  # type: ignore
+            self._user_factors_flat,  # type: ignore
+            self._item_factors_flat,  # type: ignore
+            self._user_biases_f32,  # type: ignore
+            self._item_biases_f32,  # type: ignore
             self._global_mean,
             item_id,
             n,

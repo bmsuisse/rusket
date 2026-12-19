@@ -79,7 +79,7 @@ class HUPM(Miner):
         data = to_dataframe(data)
 
         try:
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pl = import_optional_dependency("polars")
 
@@ -88,7 +88,7 @@ class HUPM(Miner):
             is_polars = False
 
         if is_polars:
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pl = import_optional_dependency("polars")
 
@@ -98,7 +98,7 @@ class HUPM(Miner):
             transactions = grouped["items"].to_list()
             utilities = grouped["utils"].to_list()
         else:
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
@@ -120,7 +120,7 @@ class HUPM(Miner):
         """
         from typing import cast
 
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -220,7 +220,7 @@ def hupm(
         "rusket.hupm() is deprecated. Use HUPM.from_transactions() instead.", DeprecationWarning, stacklevel=2
     )
 
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -276,7 +276,7 @@ def mine_hupm(
     warnings.warn(
         "rusket.mine_hupm() is deprecated. Use HUPM.from_transactions() instead.", DeprecationWarning, stacklevel=2
     )
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -285,7 +285,7 @@ def mine_hupm(
     data = to_dataframe(data)
 
     try:
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 
@@ -294,7 +294,7 @@ def mine_hupm(
         is_polars = False
 
     if is_polars:
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 

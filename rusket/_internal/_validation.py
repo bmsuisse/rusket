@@ -20,7 +20,7 @@ def valid_input_check(df: pd.DataFrame, null_values: bool = False) -> None:
     """
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from ._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 

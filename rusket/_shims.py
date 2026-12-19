@@ -90,6 +90,7 @@ def install() -> None:
     module body (and its heavy imports) only runs on first attribute access.
     """
     rusket_pkg = _sys.modules.get("rusket")
+    lazy_names = set(getattr(rusket_pkg, "_LAZY_IMPORTS", ())) if rusket_pkg is not None else set()
     for old_name, canonical in LEGACY_MODULE_MAP.items():
         full_name = f"rusket.{old_name}"
         if full_name in _sys.modules:
@@ -100,7 +101,7 @@ def install() -> None:
             # Cheap case: __init__.py (or something it imported) already
             # loaded the canonical module — just alias it, no extra work.
             _sys.modules[full_name] = already_loaded
-            if rusket_pkg is not None and not hasattr(rusket_pkg, old_name):
+            if rusket_pkg is not None and old_name not in rusket_pkg.__dict__ and old_name not in lazy_names:
                 setattr(rusket_pkg, old_name, already_loaded)
             continue
 
@@ -124,7 +125,7 @@ def install() -> None:
         # `import rusket.integrations.grouped`, which works either way) would
         # raise AttributeError. Bind both ourselves, matching what a normal
         # import statement would have done.
-        if rusket_pkg is not None:
+        if rusket_pkg is not None and old_name not in rusket_pkg.__dict__ and old_name not in lazy_names:
             setattr(rusket_pkg, old_name, module)
 
         canonical_parent_name, _, canonical_base = canonical.rpartition(".")

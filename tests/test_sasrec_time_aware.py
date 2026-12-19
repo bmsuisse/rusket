@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from rusket.sasrec import SASRec
+from rusket.sequential.sasrec import SASRec
 
 
 def test_sasrec_recommend_items_excludes_pad_id():

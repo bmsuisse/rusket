@@ -10,11 +10,17 @@ if TYPE_CHECKING:
 from .. import _rusket
 
 
+def _validate_test_size(test_size: float) -> None:
+    if not (0.0 < test_size < 1.0):
+        raise ValueError(f"test_size must be strictly between 0.0 and 1.0, got {test_size}.")
+
+
 def train_test_split(
     df: pd.DataFrame,
     user_col: str,
     item_col: str,
     test_size: float = 0.2,
+    seed: int = 42,
     random_state: int | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split interactions into random train and test sets.
@@ -28,26 +34,42 @@ def train_test_split(
     item_col : str
         Name of the item column.
     test_size : float, default=0.2
-        Percentage of data to put in the test set.
+        Percentage of data to put in the test set (must satisfy ``0 < test_size < 1``).
+    seed : int, default=42
+        Random seed passed to the Rust backend.
     random_state : int, optional
-        Set random seed (currently not used by Rust backend, but reserved for future).
+        Deprecated alias for ``seed``. If provided, overrides ``seed``.
 
     Returns
     -------
     tuple[pd.DataFrame, pd.DataFrame]
         train_df, test_df
     """
+    import warnings
+
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     _pd = import_optional_dependency("pandas")
 
     if not isinstance(df, _pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
 
+    _validate_test_size(test_size)
+
+    if random_state is not None:
+        warnings.warn(
+            "random_state is deprecated and will be removed in a future release; use seed instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        effective_seed = int(random_state)
+    else:
+        effective_seed = int(seed)
+
     dummy_ids = np.zeros(len(df), dtype=np.int32)
-    train_idx, test_idx = _rusket.train_test_split(list(dummy_ids), test_size)  # type: ignore
+    train_idx, test_idx = _rusket.train_test_split(list(dummy_ids), test_size, effective_seed)  # type: ignore
 
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 
@@ -57,6 +79,7 @@ def leave_one_out_split(
     user_col: str,
     item_col: str,
     timestamp_col: str | None = None,
+    seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Leave exactly one interaction per user for the test set.
 
@@ -73,6 +96,8 @@ def leave_one_out_split(
         Name of the item column.
     timestamp_col : str, optional
         Name of the timestamp or ordering column.
+    seed : int, default=42
+        Random seed passed to the Rust backend when ``timestamp_col`` is None.
 
     Returns
     -------
@@ -81,7 +106,7 @@ def leave_one_out_split(
     """
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from .._internal._dependencies import import_optional_dependency
 
     _pd = import_optional_dependency("pandas")
 
@@ -99,11 +124,11 @@ def leave_one_out_split(
     timestamps = None
     if timestamp_col is not None:
         try:
-            timestamps = list(df[timestamp_col].values.astype(np.float32))
+            timestamps = np.asarray(df[timestamp_col].values, dtype=np.float64).tolist()
         except ValueError as e:
             raise ValueError(f"Column {timestamp_col} must be numeric float to use leave_one_out_split.") from e
 
-    train_idx, test_idx = _rusket.leave_one_out(list(user_ids), list(item_ids), timestamps)  # type: ignore
+    train_idx, test_idx = _rusket.leave_one_out(list(user_ids), list(item_ids), timestamps, int(seed))  # type: ignore
 
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 
@@ -132,6 +157,7 @@ def chronological_split(
     tuple[pd.DataFrame, pd.DataFrame]
         train_df, test_df
     """
+    _validate_test_size(test_size)
     df_sorted = df.sort_values(by=timestamp_col)
     split_idx = int(len(df_sorted) * (1 - test_size))
     train_df = df_sorted.iloc[:split_idx].copy().reset_index(drop=True)
@@ -173,6 +199,7 @@ def user_stratified_split(
     """
     import numpy as np
 
+    _validate_test_size(test_size)
     rng = np.random.default_rng(random_state)
 
     # Shuffle the dataframe

@@ -1,5 +1,5 @@
 import pandas as pd
-from rusket.analytics import customer_saturation, find_substitutes
+from rusket._internal.analytics import customer_saturation, find_substitutes
 
 
 def test_find_substitutes():

@@ -106,7 +106,9 @@ class BPR(ImplicitRecommender):
         if not isinstance(csr, sp.csr_matrix):
             csr = csr.tocsr()
 
+        csr.sum_duplicates()
         csr.eliminate_zeros()
+        csr.sort_indices()
 
         n_users, n_items = typing.cast(tuple[int, int], csr.shape)
         indptr = np.asarray(csr.indptr, dtype=np.int64)

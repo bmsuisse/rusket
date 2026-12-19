@@ -65,7 +65,7 @@ class FPMiner:
 
     @property
     def max_ram_mb(self) -> int | None:
-        """The maximum RAM allowed for memory chunks before spilling to disk."""
+        """Configured RAM budget in MB (in-memory accumulator; disk spill is not yet active)."""
         return self._inner.max_ram_mb
 
     @property
@@ -118,13 +118,24 @@ class FPMiner:
 
         return self.add_chunk(txn_array, item_array)
 
+    def add_arrow_stream(self, table_or_reader: Any, txn_col: str, item_col: str) -> FPMiner:
+        """Feed an Arrow Table, RecordBatchReader, or PyCapsule stream directly into Rust.
+
+        Handles null values cleanly in Rust by skipping rows where either
+        ``txn_col`` or ``item_col`` is null.
+        """
+        n_before = self._inner.n_rows
+        self._inner.add_arrow_stream(table_or_reader, txn_col, item_col)
+        self._n_rows += int(self._inner.n_rows) - int(n_before)
+        return self
+
     def mine(
         self,
         min_support: float = 0.5,
         max_len: int | None = None,
         use_colnames: bool = True,
         column_names: list[str] | None = None,
-        method: typing.Literal["fpgrowth", "eclat"] = "fpgrowth",
+        method: typing.Literal["fpgrowth", "eclat", "fin", "negfin", "lcm"] = "fpgrowth",
         verbose: int = 0,
     ) -> pd.DataFrame:
         """Mine frequent itemsets from all accumulated transactions.
@@ -139,7 +150,7 @@ class FPMiner:
             If ``True``, itemsets contain column names instead of indices.
         column_names : list[str] | None
             Column names to use when ``use_colnames=True``.
-        method : "fpgrowth" | "eclat"
+        method : "fpgrowth" | "eclat" | "fin" | "negfin" | "lcm"
             Mining algorithm to use.
         verbose : int
             Level of verbosity: >0 prints progress logs and times.
@@ -149,8 +160,12 @@ class FPMiner:
         pd.DataFrame
             Columns ``support`` and ``itemsets``.
         """
+        valid_methods = ("fpgrowth", "eclat", "fin", "negfin", "lcm")
+        if method not in valid_methods:
+            raise ValueError(f"Unknown method {method!r}. Expected one of {valid_methods}.")
+
         if self._n_rows == 0:
-            from rusket._dependencies import import_optional_dependency
+            from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
@@ -166,8 +181,14 @@ class FPMiner:
         chosen_method = method
         if method == "fpgrowth":
             result_tuple = self._inner.mine_fpgrowth(min_support, max_len)
-        else:
+        elif method == "eclat":
             result_tuple = self._inner.mine_eclat(min_support, max_len)
+        elif method == "fin":
+            result_tuple = self._inner.mine_fin(min_support, max_len)
+        elif method == "negfin":
+            result_tuple = self._inner.mine_negfin(min_support, max_len)
+        else:
+            result_tuple = self._inner.mine_lcm(min_support, max_len)
 
         if verbose:
             t1 = time.perf_counter()
@@ -245,31 +266,46 @@ def mine_spark(
     item_col: str,
     min_support: float = 0.5,
     max_len: int | None = None,
+    batch_size: int = 100_000,
 ) -> pd.DataFrame:
     """Stream natively from a PySpark DataFrame on Databricks via Arrow.
 
-    Uses `toLocalIterator()` to fetch Arrow chunks incrementally directly
-    to the driver node, avoiding massive memory spikes.
+    Uses ``toArrow()`` when available and falls back to batched
+    ``toLocalIterator()`` chunks.
     """
-    miner = FPMiner(n_items=n_items)
+    import numpy as np
 
-    # Enable Arrow-based data transfers implicitly via spark-pandas interop
-    # Spark 3.3+ supports fetching Arrow batches via mapInArrow/toLocalIterator
+    miner = FPMiner(n_items=n_items)
+    selected = spark_df.select(txn_col, item_col)
 
     try:
-        # Databricks DBR 13+ / PySpark 3.4+ native Arrow stream
-        batches = spark_df.select(txn_col, item_col).toArrow()
-        # Returns an Arrow Table
-        for batch in batches.to_batches():
-            miner.add_arrow_batch(batch, txn_col, item_col)
+        arrow_data = selected.toArrow()
+        if hasattr(arrow_data, "to_batches"):
+            miner.add_arrow_stream(arrow_data, txn_col, item_col)
+        else:
+            for batch in arrow_data:
+                miner.add_arrow_batch(batch, txn_col, item_col)
     except Exception:
-        # Fallback to older spark iterator
-        for row_chunk in spark_df.select(txn_col, item_col).toLocalIterator():
-            import numpy as np
-
-            if hasattr(row_chunk, "asDict"):
-                txn = np.array([row_chunk[txn_col]], dtype=np.int64)
-                item = np.array([row_chunk[item_col]], dtype=np.int32)
-                miner.add_chunk(txn, item)
+        txn_buf: list[int] = []
+        item_buf: list[int] = []
+        for row in selected.toLocalIterator():
+            t = row[txn_col]
+            it = row[item_col]
+            if t is None or it is None:
+                continue
+            txn_buf.append(int(t))
+            item_buf.append(int(it))
+            if len(txn_buf) >= batch_size:
+                miner.add_chunk(
+                    np.asarray(txn_buf, dtype=np.int64),
+                    np.asarray(item_buf, dtype=np.int32),
+                )
+                txn_buf.clear()
+                item_buf.clear()
+        if txn_buf:
+            miner.add_chunk(
+                np.asarray(txn_buf, dtype=np.int64),
+                np.asarray(item_buf, dtype=np.int32),
+            )
 
     return miner.mine(min_support=min_support, max_len=max_len)

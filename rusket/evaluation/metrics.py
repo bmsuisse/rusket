@@ -53,7 +53,7 @@ def evaluate(
     import numpy as np
 
     try:
-        from rusket._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
     except ImportError:
@@ -62,8 +62,24 @@ def evaluate(
     if pd is not None and isinstance(test_interactions, pd.DataFrame):
         if "user" not in test_interactions.columns or "item" not in test_interactions.columns:
             raise ValueError("When passing a DataFrame to evaluate(), it must contain 'user' and 'item' columns.")
-        users = test_interactions["user"].values
-        items = test_interactions["item"].values
+        users = test_interactions["user"].to_numpy()
+        items = test_interactions["item"].to_numpy()
+    elif hasattr(test_interactions, "columns") and hasattr(test_interactions, "__getitem__"):
+        # Polars / Arrow-compatible DataFrame
+        cols = test_interactions.columns
+        if "user" not in cols or "item" not in cols:
+            raise ValueError("When passing a DataFrame to evaluate(), it must contain 'user' and 'item' columns.")
+        user_col = test_interactions["user"]
+        item_col = test_interactions["item"]
+        users = user_col.to_numpy() if hasattr(user_col, "to_numpy") else np.asarray(user_col)
+        items = item_col.to_numpy() if hasattr(item_col, "to_numpy") else np.asarray(item_col)
+    elif hasattr(test_interactions, "column_names") and hasattr(test_interactions, "column"):
+        # PyArrow Table
+        cols = test_interactions.column_names
+        if "user" not in cols or "item" not in cols:
+            raise ValueError("When passing a Table to evaluate(), it must contain 'user' and 'item' columns.")
+        users = test_interactions.column("user").to_numpy()
+        items = test_interactions.column("item").to_numpy()
     else:
         interactions = np.asarray(test_interactions)
         if interactions.ndim != 2 or interactions.shape[1] < 2:
@@ -71,7 +87,7 @@ def evaluate(
         users = interactions[:, 0]
         items = interactions[:, 1]
 
-    # ── Build label → internal-index lookups ──────────────────────────
+    # ── Build label → internal-index lookups (exact keys only) ────────
     user_labels: list[Any] | None = getattr(model, "_user_labels", None)
     item_labels: list[Any] | None = getattr(model, "_item_labels", None)
     has_label_maps = user_labels is not None and item_labels is not None
@@ -80,23 +96,8 @@ def evaluate(
     item_to_idx: dict[Any, int] | None = None
 
     if has_label_maps:
-        user_to_idx = {}
-        for idx, lbl in enumerate(user_labels):  # type: ignore[arg-type]
-            user_to_idx[lbl] = idx
-            # Also store coerced int variant for dtype robustness
-            try:
-                user_to_idx[int(lbl)] = idx
-            except (ValueError, TypeError):
-                pass
-
-        item_to_idx = {}
-        # _item_labels are stored as str, so also index by numeric form
-        for idx, lbl in enumerate(item_labels):  # type: ignore[arg-type]
-            item_to_idx[lbl] = idx
-            try:
-                item_to_idx[int(lbl)] = idx
-            except (ValueError, TypeError):
-                pass
+        user_to_idx = {lbl: idx for idx, lbl in enumerate(user_labels)}  # type: ignore[arg-type]
+        item_to_idx = {lbl: idx for idx, lbl in enumerate(item_labels)}  # type: ignore[arg-type]
 
     # ── Group test items by user (mapped to internal indices) ─────────
     user_test_items: dict[int, list[int]] = {}
@@ -146,16 +147,19 @@ def evaluate(
         raise TypeError("Model must support `recommend_items(user_id, n, exclude_seen)`.")
 
     # Collect predictions for all users. Prefer a single `batch_recommend()`
-    # call (ALS, SVD) over one `recommend_items()` FFI round trip per user --
-    # ponytail: only taken when there's no label round-trip to redo (i.e. no
-    # _user_labels/_item_labels), keeping this fast path simple and provably
-    # index-safe rather than re-deriving label -> index maps from
-    # batch_recommend's external-id output.
+    # call (ALS, SVD) over one `recommend_items()` FFI round trip per user,
+    # mapping external labels back to internal indices when label maps exist.
     all_pred: list[list[int]] | None = None
-    if not has_label_maps and hasattr(model, "batch_recommend"):
+    if hasattr(model, "batch_recommend"):
         try:
-            all_pred = _predictions_via_batch_recommend(model, unique_users, k)
-        except (TypeError, ValueError, ImportError):
+            all_pred = _predictions_via_batch_recommend(
+                model,
+                unique_users,
+                k,
+                user_to_idx=user_to_idx,
+                item_to_idx=item_to_idx,
+            )
+        except (TypeError, ValueError, ImportError, AttributeError):
             all_pred = None
 
     if all_pred is None:
@@ -202,20 +206,40 @@ def evaluate(
     return results
 
 
-def _predictions_via_batch_recommend(model: Any, unique_users: list[int], k: int) -> list[list[int]]:
+def _predictions_via_batch_recommend(
+    model: Any,
+    unique_users: list[int],
+    k: int,
+    user_to_idx: dict[Any, int] | None = None,
+    item_to_idx: dict[Any, int] | None = None,
+) -> list[list[int]]:
     """Get top-k predictions for `unique_users` via a single `batch_recommend()` call.
 
-    Only called when the model has no label maps, so `user_id`/`item_id`
-    columns returned by `batch_recommend()` are already internal indices
-    (see `ALS.batch_recommend`/`SVD.batch_recommend`, which only remap
-    through `_user_labels`/`_item_labels` when those are set) -- no
-    label -> index round trip is needed here.
+    When the model has label maps (``_user_labels`` / ``_item_labels``),
+    ``user_to_idx`` and ``item_to_idx`` are used to map the external IDs
+    returned by ``batch_recommend()`` back to internal 0-based indices.
     """
     df = model.batch_recommend(n=k, exclude_seen=True, format="pandas")
 
     preds: dict[int, list[int]] = {}
     for u, i in zip(df["user_id"].to_numpy(), df["item_id"].to_numpy(), strict=False):
-        preds.setdefault(int(u), []).append(int(i))
+        if user_to_idx is not None:
+            u_idx = user_to_idx.get(u)
+            if u_idx is None:
+                continue
+        else:
+            u_idx = int(u)
+
+        if item_to_idx is not None:
+            i_idx = item_to_idx.get(i)
+            if i_idx is None and not isinstance(i, str):
+                i_idx = item_to_idx.get(str(i))
+            if i_idx is None:
+                continue
+        else:
+            i_idx = int(i)
+
+        preds.setdefault(u_idx, []).append(i_idx)
 
     return [preds.get(u, []) for u in unique_users]
 

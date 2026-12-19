@@ -25,25 +25,28 @@ def test_bpr_pruning_callback() -> None:
 
     cb = DummyPruningCallback(prune_epoch=3)
 
-    rusket.cross_validate(
-        rusket.ItemKNN,
-        df,
-        user_col="user_id",
-        item_col="item_id",
-        param_grid={"k": [2], "iterations": [5]},
-        n_folds=2,
-        metrics=["precision"],
-        callbacks=[cb],
-        verbose=False,
-    )
+    import optuna
+    import pytest
 
-    # Now the callback is executed during the python loop fallback
+    with pytest.raises(optuna.TrialPruned):
+        rusket.cross_validate(
+            rusket.ItemKNN,
+            df,
+            user_col="user_id",
+            item_col="item_id",
+            param_grid={"k": [2], "iterations": [5]},
+            n_folds=2,
+            metrics=["precision"],
+            callbacks=[cb],
+            verbose=False,
+        )
+
     assert len(cb.epochs_called) > 0
 
 
 def test_optuna_dummy_integration() -> None:
     import optuna
-    from rusket.model_selection import OptunaPruningCallback
+    from rusket.evaluation.model_selection import OptunaPruningCallback
 
     study = optuna.create_study(pruner=optuna.pruners.MedianPruner(n_warmup_steps=0))
 

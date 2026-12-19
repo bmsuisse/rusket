@@ -1,6 +1,6 @@
 """Tests for global CUDA enable/disable configuration."""
 
-from rusket._config import (
+from rusket._internal._config import (
     _auto_detect_cuda,
     _resolve_cuda,
     disable_cuda,

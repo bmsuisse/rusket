@@ -80,6 +80,7 @@ class BERT4Rec(SequentialRecommender):
         self._item_factors: np.ndarray | None = None
         self._item_map: dict[Any, int] = {}
         self._rev_item_map: dict[int, Any] = {}
+        self._user_sequences: dict[int, list[Any]] = {}
         self._n_items: int = 0
         self.fitted: bool = False
 
@@ -192,6 +193,7 @@ class BERT4Rec(SequentialRecommender):
         )
 
         self._item_factors = np.asarray(ei, dtype=np.float32)
+        self._user_sequences = {u: list(seq) for u, seq in enumerate(sequences)}
         self.item_names = [str(it) for it in sorted_items]
         self.fitted = True
 
@@ -210,18 +212,19 @@ class BERT4Rec(SequentialRecommender):
         user_col = user_col or str(data.columns[0])
         item_col = item_col or str(data.columns[1])
 
-        grouped = data.groupby(user_col, sort=False)[item_col].apply(list).tolist()
+        grouped = data.groupby(user_col, sort=False)[item_col].apply(list).tolist()  # type: ignore[union-attr]
         self.fit(grouped)
 
     def recommend_items(
-        self, sequence: Sequence[Any], n: int = 10, exclude_seen: bool = True
+        self, sequence_or_user: Sequence[Any] | int, n: int = 10, exclude_seen: bool = True
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Top-N next-item recommendations for a sequence.
+        """Top-N next-item recommendations for a user ID or interaction sequence.
 
         Parameters
         ----------
-        sequence : Sequence[Any]
-            The user's recent interaction history.
+        sequence_or_user : Sequence[Any] | int
+            Either a user ID (0 to ``len(sequences) - 1`` from :meth:`fit`) or
+            a sequence representing the user's recent interaction history.
         n : int, default=10
             Number of recommendations.
         exclude_seen : bool, default=True
@@ -234,6 +237,11 @@ class BERT4Rec(SequentialRecommender):
         """
         self._check_fitted()
         assert self._item_factors is not None
+
+        if isinstance(sequence_or_user, (int, np.integer)):
+            sequence: Sequence[Any] = self._user_sequences.get(int(sequence_or_user), [])
+        else:
+            sequence = sequence_or_user
 
         encoded_seq = [self._item_map[it] for it in sequence if it in self._item_map]
         encoded_seq_rust = [int(i) for i in encoded_seq]

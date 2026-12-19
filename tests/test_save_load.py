@@ -114,3 +114,41 @@ class TestSaveLoadEdgeCases:
         """Loading a nonexistent file should raise."""
         with pytest.raises(FileNotFoundError):
             ALS.load("/nonexistent/path/model.pkl")
+
+    def test_als_portable_rusket_round_trip(self, als_model):
+        """Saving to a .rusket directory uses manifest.json + safetensors/npz."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "als_model.rusket"
+            als_model.save(path)
+
+            manifest_path = path / "manifest.json"
+            assert manifest_path.is_file()
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            assert manifest["__rusket_version__"] == 2
+            assert manifest["class"] == "ALS"
+            assert (path / manifest["tensor_file"]).is_file()
+
+            loaded = ALS.load(path)
+            assert loaded.fitted
+            np.testing.assert_array_equal(als_model.item_factors, loaded.item_factors)
+            np.testing.assert_array_equal(als_model.user_factors, loaded.user_factors)
+
+    def test_load_model_rejects_untrusted_module(self):
+        """load_model() must refuse to import modules outside 'rusket'."""
+        import pickle
+
+        from rusket.model._persistence import load_model
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "evil.pkl"
+            payload = {
+                "__rusket_version__": 1,
+                "class": "system",
+                "module": "os",
+                "state": {},
+            }
+            path.write_bytes(pickle.dumps(payload))
+            with pytest.raises(ValueError, match="untrusted module"):
+                load_model(path)

@@ -91,7 +91,7 @@ class ContentBased(BaseModel):
         ContentBased
             A ready-to-fit model instance.
         """
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -165,10 +165,12 @@ class ContentBased(BaseModel):
             raise ValueError(f"Item {item!r} not found in the item catalogue.")
 
         idx = self._item_id_to_idx[item]
-        sim_scores = self._similarity_matrix[idx]
-        top_n = np.argsort(sim_scores)[::-1][:n]
-        item_ids = np.array([self._item_ids[i] for i in top_n])
-        return item_ids, sim_scores[top_n]
+        sim_scores = self._similarity_matrix[idx].copy()
+        sim_scores[idx] = -np.inf
+        order = np.argsort(sim_scores)[::-1]
+        order = order[order != idx][:n]
+        item_ids = np.array([self._item_ids[i] for i in order])
+        return item_ids, self._similarity_matrix[idx][order]
 
     # ── helpers ────────────────────────────────────────────────────────
 

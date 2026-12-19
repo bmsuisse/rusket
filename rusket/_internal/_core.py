@@ -34,6 +34,26 @@ _RUST_CSR = {
 }
 
 
+def from_arrow_stream(stream_obj: Any, row_col: str, col_col: str, val_col: str | None = None) -> tuple[Any, list[str], list[str]]:
+    """Convert an Arrow PyCapsule stream (``__arrow_c_stream__``) into a SciPy CSR matrix.
+
+    Returns
+    -------
+    tuple[scipy.sparse.csr_matrix, list[str], list[str]]
+        ``(csr_matrix, row_labels, col_labels)``.
+    """
+    from scipy import sparse as sp
+
+    indptr, indices, data, row_labels, col_labels = _rust.arrow_to_csr(
+        stream_obj, row_col, col_col, val_col
+    )
+    csr = sp.csr_matrix(
+        (data, indices, indptr),
+        shape=(len(row_labels), len(col_labels)),
+    )
+    return csr, list(row_labels), list(col_labels)
+
+
 def _run_dense(
     df: pd.DataFrame,
     min_count: int,
@@ -97,7 +117,7 @@ def _build_result(
     col_names: list | Any,
     use_colnames: bool,
 ) -> pd.DataFrame:
-    from rusket._dependencies import import_optional_dependency
+    from ._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
     pa = import_optional_dependency("pyarrow")
@@ -132,18 +152,44 @@ def _build_result(
     return typing.cast("pd.DataFrame", filtered_df)
 
 
+def _validate_dense_array(arr: np.ndarray, null_values: bool, label: str = "input") -> np.ndarray:
+    """Validate a 2-D numeric/bool numpy array contains only 0/1/bool (and NaN if null_values)."""
+    import numpy as np
+
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D array for {label}, got {arr.ndim}-D array with shape {arr.shape}.")
+    if arr.dtype == np.bool_:
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    if np.issubdtype(arr.dtype, np.floating):
+        has_nan = bool(np.isnan(arr).any())
+        if has_nan and not null_values:
+            raise ValueError(f"NaN values are not permitted in {label} when null_values=False.")
+        invalid = (arr != 0) & (arr != 1) & (~np.isnan(arr))
+        if bool(invalid.any()):
+            bad = arr[invalid][0]
+            raise ValueError(f"The allowed values for {label} are True, False, 0, 1" + (", NaN" if null_values else "") + f". Found value {bad}")
+        if has_nan:
+            arr = np.nan_to_num(arr, nan=0.0)
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    if np.issubdtype(arr.dtype, np.integer):
+        invalid = (arr != 0) & (arr != 1)
+        if bool(invalid.any()):
+            bad = arr[invalid][0]
+            raise ValueError(f"The allowed values for {label} are True, False, 0, 1. Found value {bad}")
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    raise TypeError(f"Unsupported dtype {arr.dtype} for {label}; expected bool, integer 0/1, or float 0.0/1.0.")
+
+
 def _run_polars(
     df: pl.DataFrame,
     min_support: float,
+    null_values: bool,
     use_colnames: bool,
     max_len: int | None,
     method: Method,
+    column_names: list[str] | None = None,
     verbose: int = 0,
 ) -> pd.DataFrame:
-    import time
-
-    import numpy as np
-
     n_rows, n_cols = df.shape
     min_count = math.ceil(min_support * n_rows)
 
@@ -151,7 +197,17 @@ def _run_polars(
     if verbose:
         print(f"[{time.strftime('%X')}] Converting Polars DataFrame to C-contiguous uint8 array...")
         t0 = time.perf_counter()
-    arr = np.ascontiguousarray(df.to_numpy(), dtype=np.uint8)
+
+    # Handle null values in Polars before converting to numpy so nulls never become True
+    if n_rows > 0 and n_cols > 0:
+        has_nulls = any(df[c].null_count() > 0 for c in df.columns)
+        if has_nulls:
+            if not null_values:
+                raise ValueError("Null/NaN values are not permitted in the Polars DataFrame when null_values=False.")
+            df = df.fill_null(False)
+
+    raw_arr = df.to_numpy()
+    arr = _validate_dense_array(raw_arr, null_values=null_values, label="Polars DataFrame")
     if verbose:
         t1 = time.perf_counter()
         print(f"[{time.strftime('%X')}] Done in {t1 - t0:.2f}s. Calling Rust backend ({method})...")
@@ -162,7 +218,11 @@ def _run_polars(
         print(
             f"[{time.strftime('%X')}] Rust mining completed in {time.perf_counter() - t0:.2f}s. Assembling DataFrame..."
         )
-    return _build_result(raw, n_rows, min_support, df.columns, use_colnames)
+    raw_names = getattr(df, "column_names", None)
+    if raw_names is None:
+        raw_names = df.columns
+    col_names = column_names if column_names is not None else list(raw_names)
+    return _build_result(raw, n_rows, min_support, col_names, use_colnames)
 
 
 def dispatch(
@@ -189,10 +249,12 @@ def dispatch(
         return _run_polars(
             typing.cast("pl.DataFrame", df),
             min_support,
+            null_values,
             use_colnames,
             max_len,
             method,
-            verbose,
+            column_names=column_names,
+            verbose=verbose,
         )
 
     if t in ("csr_matrix", "csr_array"):
@@ -202,14 +264,17 @@ def dispatch(
         if verbose:
             print(f"[{time.strftime('%X')}] Extracting CSR arrays from SciPy matrix...")
             t0 = time.perf_counter()
-        csr.eliminate_zeros()
+        # Avoid mutating the caller's CSR matrix in place
+        if csr.has_sorted_indices is False or (hasattr(csr, "data") and np.any(csr.data == 0)):
+            csr = csr.copy()
+            csr.eliminate_zeros()
         indptr = np.asarray(csr.indptr, dtype=np.int32)  # type: ignore[misc]
         indices = np.asarray(csr.indices, dtype=np.int32)  # type: ignore[misc]
         if verbose:
             t1 = time.perf_counter()
             print(f"[{time.strftime('%X')}] Done in {t1 - t0:.2f}s. Calling Rust backend ({method})...")
             t0 = t1
-        col_names = column_names or [str(i) for i in range(n_cols)]
+        col_names = column_names if column_names is not None else [str(i) for i in range(n_cols)]
         raw = _RUST_CSR[method](indptr, indices, n_cols, min_count, max_len)
         if verbose:
             print(
@@ -219,15 +284,16 @@ def dispatch(
 
     if t == "ndarray":
         df_nd = typing.cast("np.ndarray", df)
-        # Convert Spark or other types to np array. Note: if it is sparse, handle accordingly.
+        if df_nd.ndim != 2:
+            raise ValueError(f"Expected 2-D numpy array, got {df_nd.ndim}-D array with shape {df_nd.shape}.")
         n_rows, n_cols = df_nd.shape
         min_count = math.ceil(min_support * n_rows)
-        col_names = [str(i) for i in range(n_cols)]
+        col_names = column_names if column_names is not None else [str(i) for i in range(n_cols)]
 
         if verbose:
-            print(f"[{time.strftime('%X')}] Ensuring Numpy array is C-contiguous uint8...")
+            print(f"[{time.strftime('%X')}] Validating and ensuring Numpy array is C-contiguous uint8...")
             t0 = time.perf_counter()
-        data = np.ascontiguousarray(df_nd, dtype=np.uint8)
+        data = _validate_dense_array(df_nd, null_values=null_values, label="NumPy array")
         if verbose:
             t1 = time.perf_counter()
             print(f"[{time.strftime('%X')}] Done in {t1 - t0:.2f}s. Calling Rust backend ({method})...")
@@ -245,7 +311,7 @@ def dispatch(
     min_count = math.ceil(min_support * n_rows)
     col_names = list(df_pd.columns)
 
-    from rusket._dependencies import import_optional_dependency
+    from ._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -261,8 +327,12 @@ def dispatch(
     _already_01_dtype = bool(
         df_pd.dtypes.apply(lambda d: pd.api.types.is_bool_dtype(d) or d in (np.dtype("uint8"), np.dtype("int8"))).all()
     )
-    if not hasattr(df_pd, "sparse") and not _already_01_dtype:
-        df_pd = df_pd.astype(bool)
+    if not hasattr(df_pd, "sparse"):
+        if null_values:
+            # P0 fix: NaN must become False (absent), never True (bool(float('nan')) is True).
+            df_pd = df_pd.fillna(False).astype(bool)
+        elif not _already_01_dtype:
+            df_pd = df_pd.astype(bool)
 
     if hasattr(df_pd, "sparse"):
         raw = _run_sparse(df_pd, n_cols, min_count, max_len, method, verbose)

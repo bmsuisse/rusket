@@ -12,16 +12,38 @@ if TYPE_CHECKING:
     import polars as pl
     from typing_extensions import Self
 
-__all__ = ["BaseModel", "load_model"]
+__all__ = ["BaseModel", "class_only_method", "load_model"]
+
+
+class class_only_method:
+    """Descriptor for class methods that reject calls on instances.
+
+    Prevents silently discarding instance hyperparameters in patterns like
+    ``Model(factors=64).from_transactions(df)``.
+    """
+
+    def __init__(self, func: Any) -> None:
+        self._func = func
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        if obj is not None:
+            raise TypeError(
+                f"{self._func.__name__}() must be called on the class "
+                f"({type(obj).__name__}.{self._func.__name__}(...)), not on an instance."
+            )
+        cls = objtype
+        return self._func.__get__(cls, type(cls))
 
 
 class BaseModel(PersistenceMixin, ABC):
     """Abstract base class for all rusket algorithms.
 
     Provides unified data ingestion methods (from_transactions, from_pandas, etc.)
-    for any downstream Miner or Recommender, plus pickle-based persistence
+    for any downstream Miner or Recommender, plus persistence
     (``save``/``load``, mixed in from :class:`PersistenceMixin`).
     """
+
+    fitted: bool = False
 
     @classmethod
     @abstractmethod

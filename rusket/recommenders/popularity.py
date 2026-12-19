@@ -84,7 +84,8 @@ class PopularityRecommender(ImplicitRecommender):
         self.fitted = True
 
         if self.verbose:
-            print(f"PopularityRecommender fitted: {n_items} items, top score={self._item_scores.max():.0f}")
+            top_score = float(self._item_scores.max()) if n_items > 0 else 0.0
+            print(f"PopularityRecommender fitted: {n_items} items, top score={top_score:.0f}")
 
         return self
 

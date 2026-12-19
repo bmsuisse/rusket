@@ -99,7 +99,7 @@ class PrefixSpan(Miner):
         min_supp = kwargs.get("min_support", self.min_support)
         max_len = kwargs.get("max_len", self.max_len)
 
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -234,7 +234,7 @@ def prefixspan(
 
     import numpy as np
 
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
@@ -293,14 +293,14 @@ def sequences_from_event_log(
         - indices: Flattened item index list.
         - item_mapping: A dictionary mapping the integer IDs back to the original item labels.
     """
-    from rusket._dependencies import import_optional_dependency
+    from rusket._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
     data = to_dataframe(df)
 
     try:
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 
@@ -309,7 +309,7 @@ def sequences_from_event_log(
         is_polars = False
 
     if is_polars:
-        from rusket._dependencies import import_optional_dependency
+        from rusket._internal._dependencies import import_optional_dependency
 
         pl = import_optional_dependency("polars")
 

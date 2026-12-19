@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from rusket.negfin import NegFIN
+from rusket.miners.negfin import NegFIN
 from scipy import sparse
 
 from rusket.miners.mine import mine
@@ -67,7 +67,7 @@ def test_negfin_sparse():
 
 def test_negfin_compare_dense():
     """Ensure NegFIN results match ECLAT results perfectly for dense datasets."""
-    from rusket.transactions import from_transactions
+    from rusket.miners.transactions import from_transactions
 
     df = from_transactions(DENSE_TRANSACTIONS)
 

@@ -20,9 +20,55 @@ Supported backends:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
+
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
+
+
+def _validate_ids_and_payloads(
+    n: int,
+    ids: list[Any],
+    payloads: list[dict[str, Any]] | None,
+) -> None:
+    if len(ids) != n:
+        raise ValueError(f"Length mismatch: expected {n} ids, got {len(ids)}.")
+    if payloads is not None and len(payloads) != n:
+        raise ValueError(f"Length mismatch: expected {n} payloads, got {len(payloads)}.")
+
+
+def _qdrant_recreate_collection(client: Any, collection_name: str, vectors_config: Any) -> None:
+    """Recreate a Qdrant collection without using deprecated ``recreate_collection``."""
+    if hasattr(client, "collection_exists"):
+        if client.collection_exists(collection_name=collection_name):
+            client.delete_collection(collection_name=collection_name)
+        client.create_collection(collection_name=collection_name, vectors_config=vectors_config)
+    else:
+        try:
+            client.delete_collection(collection_name=collection_name)
+        except Exception:
+            pass
+        client.create_collection(collection_name=collection_name, vectors_config=vectors_config)
+
+
+def _quote_pg_table(table_name: str, conn_mod: str) -> Any:
+    """Validate and safely quote a PostgreSQL table identifier (supports ``schema.table``)."""
+    if not _SQL_IDENT_RE.match(table_name):
+        raise ValueError(
+            f"Invalid SQL table name {table_name!r}. "
+            "Must contain only letters, digits, and underscores (optionally schema-qualified)."
+        )
+    parts = table_name.split(".")
+    for mod_name in ("psycopg.sql", "psycopg2.sql"):
+        if mod_name.split(".")[0] in conn_mod:
+            try:
+                sql_mod = __import__(mod_name, fromlist=["Identifier"])
+                return sql_mod.SQL(".").join(sql_mod.Identifier(p) for p in parts)
+            except ImportError:
+                pass
+    return ".".join(f'"{p}"' for p in parts)
 
 
 def export_vectors(
@@ -105,6 +151,8 @@ def export_vectors(
     else:
         ids_list = list(ids)
 
+    _validate_ids_and_payloads(n, ids_list, payloads)
+
     backend = _detect_backend(client)
 
     dispatch = {
@@ -122,22 +170,10 @@ def export_vectors(
     }
 
     fn = dispatch[backend]
-    return fn(
-        factors,
-        client,
-        collection_name,
-        ids_list,
-        payloads,
-        batch_size,
-        recreate,
-        **kwargs,
-    )
+    return fn(factors, client, collection_name, ids_list, payloads, batch_size, recreate, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Multi-vector export (DB-side fusion)
-# ---------------------------------------------------------------------------
-
+# --- Multi-vector export (DB-side fusion) ---
 _MULTI_VECTOR_BACKENDS = frozenset({"qdrant", "meilisearch", "weaviate"})
 
 
@@ -241,6 +277,8 @@ def export_multi_vectors(
     else:
         ids_list = list(ids)
 
+    _validate_ids_and_payloads(n, ids_list, payloads)
+
     backend = _detect_backend(client)
 
     if backend not in _MULTI_VECTOR_BACKENDS:
@@ -248,28 +286,15 @@ def export_multi_vectors(
             f"Backend '{backend}' does not support multi-vector storage. "
             f"Supported backends for multi-vector export: {sorted(_MULTI_VECTOR_BACKENDS)}."
         )
-
     dispatch = {
         "qdrant": _export_qdrant_multi,
         "meilisearch": _export_meilisearch_multi,
         "weaviate": _export_weaviate_multi,
     }
-
-    return dispatch[backend](
-        coerced,
-        client,
-        collection_name,
-        ids_list,
-        payloads,
-        batch_size,
-        recreate,
-        **kwargs,
-    )
+    return dispatch[backend](coerced, client, collection_name, ids_list, payloads, batch_size, recreate, **kwargs)
 
 
-# ---------------------------------------------------------------------------
-# Multi-vector backends
-# ---------------------------------------------------------------------------
+# --- Multi-vector backends ---
 
 
 def _export_qdrant_multi(
@@ -299,10 +324,7 @@ def _export_qdrant_multi(
         vectors_config = {
             name: VectorParams(size=mat.shape[1], distance=dist_map[distance]) for name, mat in named_vectors.items()
         }
-        client.recreate_collection(
-            collection_name=collection_name,
-            vectors_config=vectors_config,
-        )
+        _qdrant_recreate_collection(client, collection_name, vectors_config)
 
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
@@ -417,9 +439,7 @@ def _detect_backend(client: Any) -> str:
     raise TypeError(f"Unsupported client type: {client_name} (module: {client_mod}). Supported: {supported}.")
 
 
-# ---------------------------------------------------------------------------
-# Qdrant
-# ---------------------------------------------------------------------------
+# --- Qdrant ---
 
 
 def _export_qdrant(
@@ -445,9 +465,10 @@ def _export_qdrant(
         raise ValueError(f"Unknown distance '{distance}'. Must be one of {list(dist_map)}")
 
     if recreate:
-        client.recreate_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=d, distance=dist_map[distance]),
+        _qdrant_recreate_collection(
+            client,
+            collection_name,
+            VectorParams(size=d, distance=dist_map[distance]),
         )
 
     for start in range(0, n, batch_size):
@@ -464,9 +485,7 @@ def _export_qdrant(
     return n
 
 
-# ---------------------------------------------------------------------------
-# Meilisearch
-# ---------------------------------------------------------------------------
+# --- Meilisearch ---
 
 
 def _export_meilisearch(
@@ -494,9 +513,7 @@ def _export_meilisearch(
     return n
 
 
-# ---------------------------------------------------------------------------
-# pgvector (PostgreSQL)
-# ---------------------------------------------------------------------------
+# --- pgvector (PostgreSQL) ---
 
 
 def _export_pgvector(
@@ -509,48 +526,69 @@ def _export_pgvector(
     recreate: bool,
     **_kw: Any,
 ) -> int:
-    """Export to pgvector via a psycopg2/psycopg DB-API connection."""
+    """Export to pgvector via a psycopg (v3) / psycopg2 DB-API connection."""
     import json
 
     n, d = factors.shape
+    dim = int(d)
+    conn_mod = type(conn).__module__
+    quoted = _quote_pg_table(table_name, conn_mod)
+    is_composed = not isinstance(quoted, str)
+
     cur = conn.cursor()
+    try:
+        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
 
-    # Ensure pgvector extension exists
-    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-
-    if recreate:
-        cur.execute(f"DROP TABLE IF EXISTS {table_name}")
-        cur.execute(
-            f"CREATE TABLE {table_name} (  id TEXT PRIMARY KEY,  embedding vector({d}),  payload JSONB DEFAULT '{{}}')"
+        sql_mod = (
+            __import__("psycopg2.sql" if "psycopg2" in conn_mod else "psycopg.sql", fromlist=["SQL", "Literal"])
+            if is_composed
+            else None
         )
+        if recreate:
+            if sql_mod is not None:
+                cur.execute(sql_mod.SQL("DROP TABLE IF EXISTS {}").format(quoted))
+                cur.execute(
+                    sql_mod.SQL(
+                        "CREATE TABLE {} ("
+                        "id TEXT PRIMARY KEY, "
+                        "embedding vector({}), "
+                        "payload JSONB DEFAULT '{{}}')"
+                    ).format(quoted, sql_mod.Literal(dim))
+                )
+            else:
+                cur.execute(f"DROP TABLE IF EXISTS {quoted}")
+                cur.execute(
+                    f"CREATE TABLE {quoted} ("
+                    f"id TEXT PRIMARY KEY, "
+                    f"embedding vector({dim}), "
+                    f"payload JSONB DEFAULT '{{}}')"
+                )
+            conn.commit()
+
+        insert_raw = (
+            "INSERT INTO {} (id, embedding, payload) VALUES (%s, %s::vector, %s::jsonb) "
+            "ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, payload = EXCLUDED.payload"
+        )
+        insert_stmt = sql_mod.SQL(insert_raw).format(quoted) if sql_mod is not None else insert_raw.format(quoted)
+
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            rows = [
+                (
+                    str(ids[i]),
+                    "[" + ",".join(f"{v:.6f}" for v in factors[i]) + "]",
+                    json.dumps(payloads[i]) if payloads is not None else "{}",
+                )
+                for i in range(start, end)
+            ]
+            cur.executemany(insert_stmt, rows)
         conn.commit()
-
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        values = []
-        for i in range(start, end):
-            vec_str = "[" + ",".join(f"{v:.6f}" for v in factors[i]) + "]"
-            payload_json = json.dumps(payloads[i]) if payloads and i < len(payloads) else "{}"
-            values.append((str(ids[i]), vec_str, payload_json))
-
-        args_str = ",".join(
-            cur.mogrify("(%s, %s::vector, %s::jsonb)", v).decode()
-            if hasattr(cur.mogrify("", ()), "decode")
-            else cur.mogrify("(%s, %s::vector, %s::jsonb)", v)
-            for v in values
-        )
-        cur.execute(
-            f"INSERT INTO {table_name} (id, embedding, payload) VALUES {args_str} "
-            f"ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, payload = EXCLUDED.payload"
-        )
-    conn.commit()
-    cur.close()
+    finally:
+        cur.close()
     return n
 
 
-# ---------------------------------------------------------------------------
-# ChromaDB
-# ---------------------------------------------------------------------------
+# --- ChromaDB ---
 
 
 def _export_chromadb(
@@ -587,9 +625,7 @@ def _export_chromadb(
     return n
 
 
-# ---------------------------------------------------------------------------
-# Pinecone
-# ---------------------------------------------------------------------------
+# --- Pinecone ---
 
 
 def _export_pinecone(
@@ -616,9 +652,7 @@ def _export_pinecone(
     return n
 
 
-# ---------------------------------------------------------------------------
-# Weaviate
-# ---------------------------------------------------------------------------
+# --- Weaviate ---
 
 
 def _export_weaviate(
@@ -659,9 +693,7 @@ def _export_weaviate(
     return n
 
 
-# ---------------------------------------------------------------------------
-# Milvus
-# ---------------------------------------------------------------------------
+# --- Milvus ---
 
 
 def _export_milvus(
@@ -691,9 +723,7 @@ def _export_milvus(
     return n
 
 
-# ---------------------------------------------------------------------------
-# Elasticsearch / OpenSearch
-# ---------------------------------------------------------------------------
+# --- Elasticsearch / OpenSearch ---
 
 
 def _export_elasticsearch(
@@ -716,19 +746,10 @@ def _export_elasticsearch(
             pass
         client.indices.create(
             index=index_name,
-            body={
-                "mappings": {
-                    "properties": {
-                        "embedding": {
-                            "type": "dense_vector",
-                            "dims": d,
-                            "index": True,
-                            "similarity": "dot_product",
-                        },
-                        "payload": {"type": "object", "enabled": False},
-                    }
-                }
-            },
+            body={"mappings": {"properties": {
+                "embedding": {"type": "dense_vector", "dims": d, "index": True, "similarity": "dot_product"},
+                "payload": {"type": "object", "enabled": False},
+            }}},
         )
 
     for start in range(0, n, batch_size):
@@ -744,9 +765,7 @@ def _export_elasticsearch(
     return n
 
 
-# ---------------------------------------------------------------------------
-# MongoDB Atlas Vector Search
-# ---------------------------------------------------------------------------
+# --- MongoDB Atlas Vector Search ---
 
 
 def _export_mongodb(
@@ -781,9 +800,7 @@ def _export_mongodb(
     return n
 
 
-# ---------------------------------------------------------------------------
-# LanceDB
-# ---------------------------------------------------------------------------
+# --- LanceDB ---
 
 
 def _export_lancedb(
@@ -792,37 +809,39 @@ def _export_lancedb(
     table_name: str,
     ids: list[Any],
     payloads: list[dict[str, Any]] | None,
-    _batch_size: int,
+    batch_size: int,
     recreate: bool,
     **_kw: Any,
 ) -> int:
     """Export to LanceDB (expects a lancedb.DBConnection)."""
+    import json
+
     import pyarrow as pa  # type: ignore[import-untyped]
 
     n, d = factors.shape
-    data = {
-        "id": [str(x) for x in ids],
-        "vector": [factors[i].tolist() for i in range(n)],
-    }
-    if payloads:
-        import json
 
-        data["payload"] = [json.dumps(payloads[i]) if i < len(payloads) else "{}" for i in range(n)]
-
-    table = pa.table(data)
+    def _make_batch(start: int, end: int) -> Any:
+        chunk = np.ascontiguousarray(factors[start:end], dtype=np.float32)
+        vec_arr = pa.FixedSizeListArray.from_arrays(pa.array(chunk.ravel(), type=pa.float32()), d)
+        data: dict[str, Any] = {"id": [str(x) for x in ids[start:end]], "vector": vec_arr}
+        if payloads is not None:
+            data["payload"] = [json.dumps(payloads[i]) for i in range(start, end)]
+        return pa.table(data)
 
     if recreate:
         try:
             db.drop_table(table_name)
         except Exception:
             pass
-    db.create_table(table_name, table)
+
+    first_end = min(batch_size, n)
+    table = db.create_table(table_name, _make_batch(0, first_end))
+    for start in range(first_end, n, batch_size):
+        table.add(_make_batch(start, min(start + batch_size, n)))
     return n
 
 
-# ---------------------------------------------------------------------------
-# Typesense
-# ---------------------------------------------------------------------------
+# --- Typesense ---
 
 
 def _export_typesense(

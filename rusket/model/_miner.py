@@ -36,7 +36,13 @@ class Miner(BaseModel):
         """
         self.data = data
         self.item_names = (
-            item_names if item_names is not None else (list(data.columns) if hasattr(data, "columns") else None)
+            item_names
+            if item_names is not None
+            else (
+                list(data.column_names)
+                if hasattr(data, "column_names")
+                else (list(data.columns) if hasattr(data, "columns") else None)
+            )
         )
         self.kwargs = kwargs
 
@@ -54,10 +60,11 @@ class Miner(BaseModel):
 
         self._result: Any = None
         self._grouped_result: Any = None
+        self.fitted: bool = False
 
     def _convert_to_orig_type(self, df: pd.DataFrame) -> Any:
         """Helper to convert the resulting pandas DataFrame back to the input DataFrame type."""
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
@@ -148,18 +155,19 @@ class Miner(BaseModel):
             miner._orig_df_type = "pandas"
             return miner
 
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         _pd = import_optional_dependency("pandas")
-        _pl = import_optional_dependency("polars")
+        _pl, _has_polars = try_import_polars()
 
-        if not isinstance(data, (_pd.DataFrame, _pl.DataFrame)):
+        is_polars_df = _has_polars and _pl is not None and isinstance(data, _pl.DataFrame)
+        if not (isinstance(data, _pd.DataFrame) or is_polars_df):
             raise TypeError(f"Expected a Pandas/Polars/Spark DataFrame or list of lists, got {type(data)}")
 
-        if isinstance(data, _pl.DataFrame):
-            data = data.to_pandas()
+        if is_polars_df:
+            data = data.to_pandas()  # type: ignore[union-attr]
 
-        sparse_df = _from_dataframe(data, transaction_col, item_col, verbose=verbose)
+        sparse_df = _from_dataframe(data, transaction_col, item_col, verbose=verbose)  # type: ignore[arg-type]
         miner = cls(sparse_df, **kwargs)
         miner._orig_df_type = _orig_type
         return miner
@@ -180,6 +188,9 @@ class Miner(BaseModel):
         self
         """
         self._result = self.mine(**kwargs)
+        self.fitted = True
+        if hasattr(self, "_invalidate_rules_cache"):
+            self._invalidate_rules_cache()  # type: ignore[attr-defined]
         return self  # type: ignore[return-value]
 
     def predict(self, **kwargs: Any) -> pd.DataFrame:
@@ -213,7 +224,7 @@ class Miner(BaseModel):
             A DataFrame containing ``group_col``, ``support``, and ``itemsets``.
             The type mirrors the input ``data`` type.
         """
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         _pd = import_optional_dependency("pandas")
 
@@ -277,7 +288,7 @@ class Miner(BaseModel):
         if not isinstance(df, _pd.DataFrame):
             raise TypeError(f"mine_grouped requires a Pandas, Polars, or PySpark DataFrame; got {type(df)}")
 
-        frames_pd: list[_pd.DataFrame] = []
+        frames_pd: list[Any] = []
         for g, sub in df.groupby(group_col, sort=False):
             res = _mine(
                 sub.drop(columns=[group_col]).astype(bool),
@@ -288,7 +299,7 @@ class Miner(BaseModel):
             )
             if len(res) == 0:
                 continue
-            res.insert(0, group_col, g)
+            res.insert(0, group_col, g)  # type: ignore[arg-type]
             frames_pd.append(res)
 
         if not frames_pd:

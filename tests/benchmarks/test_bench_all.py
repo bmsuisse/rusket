@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-from rusket.bpr import BPR
+from rusket.recommenders.bpr import BPR
 
 import rusket._rusket as _rusket
 from rusket import ALS, SVD

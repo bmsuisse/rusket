@@ -104,7 +104,12 @@ def gpu_solve_cholesky(
     backend: str,
     lib: Any,
 ) -> np.ndarray:
-    """Solve (Y^TY + λI)X^T = Y^T R^T on CUDA via Cholesky.
+    """Solve ``(Y^T Y + λI) X^T = Y^T R^T`` on CUDA via ``linalg.solve`` (LU).
+
+    Note: despite the legacy function name ``gpu_solve_cholesky`` (kept for
+    backwards compatibility), this dispatches to ``linalg.solve`` (general LU
+    factorization with partial pivoting) rather than explicit Cholesky. For a
+    true Cholesky inverse see :func:`gpu_cholesky_inverse`.
 
     Parameters
     ----------
@@ -150,8 +155,12 @@ def gpu_batch_recommend(
     k: int,
     backend: str,
     lib: Any,
+    chunk_size: int = 1024,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute top-K items for all users via CUDA matmul + topk.
+    """Compute top-K items for all users via chunked CUDA matmul + topk.
+
+    Processes users in chunks of ``chunk_size`` rows to avoid OOM allocations
+    when ``n_users * n_items`` is large.
 
     Parameters
     ----------
@@ -161,25 +170,45 @@ def gpu_batch_recommend(
         Number of items per user.
     backend : str
     lib : module
+    chunk_size : int, default=1024
+        Maximum number of user rows scored per GPU batch.
 
     Returns
     -------
     (ids, scores) : tuple of ndarrays
-        ids: (n_users, k), scores: (n_users, k)
+        ids: (n_users, k_eff), scores: (n_users, k_eff)
     """
+    n_users = user_factors.shape[0]
+    n_items = item_factors.shape[0]
+    k_eff = min(k, n_items)
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+
     if backend == "cupy":
-        U = lib.asarray(user_factors)
         V = lib.asarray(item_factors)
-        scores = U @ V.T
-        top_idx = lib.argsort(-scores, axis=1)[:, :k]
-        top_scores = lib.take_along_axis(scores, top_idx, axis=1)
-        return lib.asnumpy(top_idx).astype(np.int32), lib.asnumpy(top_scores).astype(np.float32)
+        ids_out = np.empty((n_users, k_eff), dtype=np.int32)
+        scores_out = np.empty((n_users, k_eff), dtype=np.float32)
+        for start in range(0, n_users, chunk_size):
+            end = min(start + chunk_size, n_users)
+            U = lib.asarray(user_factors[start:end])
+            scores = U @ V.T
+            top_idx = lib.argsort(-scores, axis=1)[:, :k_eff]
+            top_scores = lib.take_along_axis(scores, top_idx, axis=1)
+            ids_out[start:end] = lib.asnumpy(top_idx).astype(np.int32)
+            scores_out[start:end] = lib.asnumpy(top_scores).astype(np.float32)
+        return ids_out, scores_out
     elif backend == "torch":
-        U = lib.tensor(user_factors, device="cuda", dtype=lib.float32)
         V = lib.tensor(item_factors, device="cuda", dtype=lib.float32)
-        scores = U @ V.T
-        top_scores, top_idx = lib.topk(scores, k=min(k, scores.shape[1]), dim=1)
-        return top_idx.cpu().numpy().astype(np.int32), top_scores.cpu().numpy().astype(np.float32)
+        ids_out = np.empty((n_users, k_eff), dtype=np.int32)
+        scores_out = np.empty((n_users, k_eff), dtype=np.float32)
+        for start in range(0, n_users, chunk_size):
+            end = min(start + chunk_size, n_users)
+            U = lib.tensor(user_factors[start:end], device="cuda", dtype=lib.float32)
+            scores = U @ V.T
+            top_scores, top_idx = lib.topk(scores, k=k_eff, dim=1)
+            ids_out[start:end] = top_idx.cpu().numpy().astype(np.int32)
+            scores_out[start:end] = top_scores.cpu().numpy().astype(np.float32)
+        return ids_out, scores_out
     else:
         raise ValueError(f"Unknown backend: {backend}")
 
@@ -228,8 +257,9 @@ def gpu_topk(
     k: int,
     backend: str,
     lib: Any,
+    chunk_size: int = 1024,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Top-K selection per row on CUDA.
+    """Top-K selection per row on CUDA, chunked by rows to prevent OOM.
 
     Parameters
     ----------
@@ -239,21 +269,40 @@ def gpu_topk(
         Number of top entries per row.
     backend : str
     lib : module
+    chunk_size : int, default=1024
+        Maximum number of rows transferred per GPU batch.
 
     Returns
     -------
     (ids, top_scores) : tuple of ndarrays
-        ids: (n, k), top_scores: (n, k)
+        ids: (n, k_eff), top_scores: (n, k_eff)
     """
+    n_rows, n_cols = scores.shape
+    k_eff = min(k, n_cols)
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+
     if backend == "cupy":
-        S = lib.asarray(scores)
-        top_idx = lib.argsort(-S, axis=1)[:, :k]
-        top_scores = lib.take_along_axis(S, top_idx, axis=1)
-        return lib.asnumpy(top_idx).astype(np.int32), lib.asnumpy(top_scores).astype(np.float32)
+        ids_out = np.empty((n_rows, k_eff), dtype=np.int32)
+        scores_out = np.empty((n_rows, k_eff), dtype=np.float32)
+        for start in range(0, n_rows, chunk_size):
+            end = min(start + chunk_size, n_rows)
+            S = lib.asarray(scores[start:end])
+            top_idx = lib.argsort(-S, axis=1)[:, :k_eff]
+            top_scores = lib.take_along_axis(S, top_idx, axis=1)
+            ids_out[start:end] = lib.asnumpy(top_idx).astype(np.int32)
+            scores_out[start:end] = lib.asnumpy(top_scores).astype(np.float32)
+        return ids_out, scores_out
     elif backend == "torch":
-        S = lib.tensor(scores, device="cuda", dtype=lib.float32)
-        top_scores, top_idx = lib.topk(S, k=min(k, S.shape[1]), dim=1)
-        return top_idx.cpu().numpy().astype(np.int32), top_scores.cpu().numpy().astype(np.float32)
+        ids_out = np.empty((n_rows, k_eff), dtype=np.int32)
+        scores_out = np.empty((n_rows, k_eff), dtype=np.float32)
+        for start in range(0, n_rows, chunk_size):
+            end = min(start + chunk_size, n_rows)
+            S = lib.tensor(scores[start:end], device="cuda", dtype=lib.float32)
+            top_scores, top_idx = lib.topk(S, k=k_eff, dim=1)
+            ids_out[start:end] = top_idx.cpu().numpy().astype(np.int32)
+            scores_out[start:end] = top_scores.cpu().numpy().astype(np.float32)
+        return ids_out, scores_out
     else:
         raise ValueError(f"Unknown backend: {backend}")
 

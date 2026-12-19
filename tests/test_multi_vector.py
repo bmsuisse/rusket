@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from rusket.hybrid_embedding import HybridEmbeddingIndex
-from rusket.vector_export import export_multi_vectors
+from rusket.export.hybrid_embedding import HybridEmbeddingIndex
+from rusket.export.vector_export import export_multi_vectors
 
 # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -96,8 +96,8 @@ class TestExportMultiVectors:
             )
         assert n == 5
         # recreate_collection should be called with dict vectors_config
-        client.recreate_collection.assert_called_once()
-        call_kwargs = client.recreate_collection.call_args
+        client.create_collection.assert_called_once()
+        call_kwargs = client.create_collection.call_args
         vectors_config = call_kwargs.kwargs.get(
             "vectors_config",
             call_kwargs[1].get("vectors_config") if len(call_kwargs) > 1 else None,
@@ -189,9 +189,9 @@ class TestHybridEmbeddingMultiExport:
         with patch.dict("sys.modules", _qdrant_models_patch()):
             n = idx.export_vectors(client, mode="multi", collection_name="hybrid")
         assert n == 5
-        client.recreate_collection.assert_called_once()
+        client.create_collection.assert_called_once()
         # Verify named vectors in config
-        call_kwargs = client.recreate_collection.call_args
+        call_kwargs = client.create_collection.call_args
         vectors_config = call_kwargs.kwargs.get(
             "vectors_config",
             call_kwargs[1].get("vectors_config") if len(call_kwargs) > 1 else None,
