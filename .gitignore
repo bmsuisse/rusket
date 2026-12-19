@@ -47,7 +47,7 @@ site/
 .DS_Store
 benchdata/
 benchmarks/data/
-data/
+/data/
 
 # Temporary agent scratch files
 .temp/
@@ -59,7 +59,7 @@ docs/notebooks/*.zip
 
 # AI slop
 test_faer*
-benches/
+/benches/
 
 # Profiling / benchmarking artifacts
 log_tensorboard/
