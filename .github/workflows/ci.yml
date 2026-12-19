@@ -68,7 +68,7 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run basedpyright
       - run: uv run maturin develop --release
-      - run: uv run pytest tests/ -q --ignore=tests/test_benchmark.py --ignore=tests/benchmarks
+      - run: uv run pytest tests/ -q --ignore=tests/test_benchmark.py --ignore=tests/test_benchmark_pca.py --ignore=tests/test_benchmark_pipeline.py --ignore=tests/test_benchmark_sasrec.py --ignore=tests/benchmarks
 
   # Regression coverage for rusket's zero-runtime-dependencies guarantee --
   # every other Python job installs with `--dev --all-extras`, so optional
