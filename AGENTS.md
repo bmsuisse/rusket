@@ -41,11 +41,11 @@ Version bumps must stay synchronized across:
 Steps:
 1. Bump version in `Cargo.toml` and `pyproject.toml`.
 2. Commit: `git commit -am "release: vX.Y.Z"`
-3. Tag: `git tag vX.Y.Z`
-4. Push: `git push origin main && git push origin vX.Y.Z`
+3. Push: `git push origin main`
+   The `CI` workflow (`.github/workflows/ci.yml`) automatically builds wheels/sdist, publishes to PyPI and crates.io, pushes the `vX.Y.Z` tag, and creates the GitHub Release when `vX.Y.Z` does not exist yet.
 
 ### One-Time crates.io Trusted Publisher Bootstrap
-Before automated crates.io publishing in `release.yml` can succeed for the very first time:
+Before automated crates.io publishing in `ci.yml` can succeed for the very first time:
 1. Run an initial manual publish to claim the crate name on crates.io (with an existing API token):
    ```bash
    cargo publish -p rusket --dry-run
@@ -53,7 +53,7 @@ Before automated crates.io publishing in `release.yml` can succeed for the very 
    ```
 2. On [crates.io](https://crates.io/crates/rusket/settings), configure a **Trusted Publisher** (GitHub Actions OIDC):
    - **Repository**: `bmsuisse/rusket`
-   - **Workflow filename**: `release.yml`
+   - **Workflow filename**: `ci.yml`
    - **Environment name**: `crates-io`
 3. Create the matching GitHub environment `crates-io` in repository settings (Settings → Environments) if it does not already exist.
 4. Subsequent `v*` tag pushes will publish `rusket` automatically via OIDC without needing a long-lived `CARGO_REGISTRY_TOKEN` secret.
