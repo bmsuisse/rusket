@@ -47,7 +47,7 @@ It features Collaborative Filtering (**ALS**, **BPR**, **SVD**, **LightGCN**, **
 | **Core language** | Rust (PyO3) | TF + PyTorch + Cython | Cython / C++ | Scala / Java (JVM) |
 | **Runtime deps** | **0** | TF + PyTorch + gensim (~2 GB) | OpenBLAS / MKL | JVM + Spark |
 | **Install size** | ~3 MB | ~2 GB | ~50 MB | ~300 MB |
-| **Algorithms** | ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, EASE, RP3Beta, ELSA, SANSA, GFCF, FM, FPMC, gSASRec, BERT4Rec, FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM, PrefixSpan | ALS, BPR, SVD, LightGCN, ItemCF, FM, DeepFM, ... | ALS, BPR | ALS, FP-Growth, PrefixSpan |
+| **Algorithms** | ALS, BPR, SVD, LightGCN, ItemKNN, UserKNN, EASE, RP3Beta, ELSA, SANSA, GFCF, FM, FPMC, gSASRec, BERT4Rec, GRU4Rec, NextItemTransition, FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM, PrefixSpan | ALS, BPR, SVD, LightGCN, ItemCF, FM, DeepFM, ... | ALS, BPR | ALS, FP-Growth, PrefixSpan |
 | **Recommender API** | ✅ Hybrid Engine + i2i Similarity | ✅ | ✅ | ✅ (ALS only) |
 | **Graph & Embeddings** | ✅ NetworkX Export, Vector DB Export | ❌ | ❌ | ❌ |
 | **OOP class API** | ✅ `ALS.from_transactions(df).fit()` | ✅ | ✅ | ✅ |
@@ -513,6 +513,8 @@ Every algorithm in `rusket` exposes a **class-based API** in addition to the fun
 | `FPMC` | `SequentialRecommender` | Factorizing Personalized Markov Chains |
 | `SASRec` | `SequentialRecommender` | Self-Attentive Sequential Rec (gSASRec, real Rust backprop) |
 | `BERT4Rec` | `SequentialRecommender` | Bidirectional Transformer Sequential Rec (real Rust backprop) |
+| `GRU4Rec` | `SequentialRecommender` | Weight-tied 1-layer GRU next-item predictor (`BOS`/`UNK` cold start, warm-start, real Rust BPTT) |
+| `NextItemTransition` | `SequentialRecommender` | Multi-order distance-decayed transition recommender (recency backoff, RRF boosts, end probability) |
 | `HybridEmbeddingIndex` | — | CF + semantic embedding fusion + HNSW/native ANN |
 
 All classes share the following data-ingestion class methods inherited from `BaseModel`:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -231,3 +231,61 @@ def user_stratified_split(
     train_df = shuffled_df.iloc[train_indices].copy().reset_index(drop=True)
     test_df = shuffled_df.iloc[test_indices].copy().reset_index(drop=True)
     return train_df, test_df
+
+
+def group_temporal_split(
+    df: Any,
+    group_col: str,
+    timestamp_col: str,
+    val_from: Any,
+    test_from: Any,
+) -> tuple[Any, Any, Any, int]:
+    """Temporal whole-group train / validation / test split with zero leakage.
+
+    Groups whose timestamps span ``val_from`` or ``test_from`` are excluded so
+    that no linked documents/sessions leak across split boundaries.
+
+    Parameters
+    ----------
+    df : pd.DataFrame | pl.DataFrame | DuckDBPyRelation
+        Input event/document table.
+    group_col : str
+        Column identifying linked groups (e.g. order/revision family).
+    timestamp_col : str
+        Timestamp column comparable to ``val_from`` and ``test_from``.
+    val_from : comparable
+        Strict lower bound of the validation window.
+    test_from : comparable
+        Strict lower bound of the test window (must satisfy ``val_from < test_from``).
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, int]
+        ``(train_df, val_df, test_df, excluded_groups)``.
+    """
+    from .._internal._compat import to_dataframe
+
+    if val_from >= test_from:
+        raise ValueError("val_from must precede test_from.")
+
+    pdf = to_dataframe(df)
+    if hasattr(pdf, "to_pandas") and not hasattr(pdf, "iloc"):
+        pdf = pdf.to_pandas()
+
+    if pdf[group_col].isna().any():
+        raise ValueError(f"group_col '{group_col}' must not contain null values.")
+
+    # Quarantine any group containing a missing timestamp so zero-leakage holds strictly.
+    null_ts_groups = set(pdf.loc[pdf[timestamp_col].isna(), group_col].unique())
+    valid_pdf = pdf[~pdf[group_col].isin(null_ts_groups)] if null_ts_groups else pdf
+
+    stats = valid_pdf.groupby(group_col, sort=False)[timestamp_col].agg(["min", "max"])
+    train_groups = set(stats.index[stats["max"] < val_from])
+    test_groups = set(stats.index[stats["min"] >= test_from])
+    val_groups = set(stats.index[(stats["min"] >= val_from) & (stats["max"] < test_from)])
+    excluded_groups = int(len(null_ts_groups) + len(stats) - len(train_groups) - len(val_groups) - len(test_groups))
+
+    train_df = valid_pdf[valid_pdf[group_col].isin(train_groups)].copy().reset_index(drop=True)
+    val_df = valid_pdf[valid_pdf[group_col].isin(val_groups)].copy().reset_index(drop=True)
+    test_df = valid_pdf[valid_pdf[group_col].isin(test_groups)].copy().reset_index(drop=True)
+    return train_df, val_df, test_df, excluded_groups

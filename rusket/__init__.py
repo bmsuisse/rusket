@@ -21,12 +21,13 @@ if TYPE_CHECKING:
     from ._internal.analytics import customer_saturation, find_substitutes
     from ._internal.similarity import similar_items
     from ._rusket import Table
-    from .evaluation.metrics import coverage_at_k, evaluate, novelty_at_k
+    from .evaluation.metrics import coverage_at_k, evaluate, evaluate_next_item, novelty_at_k
     from .evaluation.model_selection import (
         CrossValidationResult,
         OptunaSearchSpace,
         chronological_split,
         cross_validate,
+        group_temporal_split,
         leave_one_out_split,
         optuna_optimize,
         train_test_split,
@@ -82,7 +83,9 @@ if TYPE_CHECKING:
     from .recommenders.user_knn import UserKNN
     from .sequential.bert4rec import BERT4Rec
     from .sequential.fpmc import FPMC
+    from .sequential.gru4rec import GRU4Rec
     from .sequential.sasrec import SASRec
+    from .sequential.transition import NextItemTransition
     from .viz.incremental_pca import IncrementalPCA
     from .viz.pacmap import PaCMAP, pacmap, pacmap2, pacmap3
     from .viz.pca import PCA, pca, pca2, pca3
@@ -128,6 +131,8 @@ __all__ = [
     "LightGCN",
     "SASRec",
     "BERT4Rec",
+    "GRU4Rec",
+    "NextItemTransition",
     "prefixspan",
     "PrefixSpan",
     "sequences_from_event_log",
@@ -144,11 +149,13 @@ __all__ = [
     "export_user_factors",
     "viz",
     "evaluate",
+    "evaluate_next_item",
     "coverage_at_k",
     "novelty_at_k",
     "train_test_split",
     "leave_one_out_split",
     "chronological_split",
+    "group_temporal_split",
     "user_stratified_split",
     "cross_validate",
     "optuna_optimize",
@@ -202,11 +209,13 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # Evaluation
     "coverage_at_k": (".evaluation.metrics", "coverage_at_k"),
     "evaluate": (".evaluation.metrics", "evaluate"),
+    "evaluate_next_item": (".evaluation.metrics", "evaluate_next_item"),
     "novelty_at_k": (".evaluation.metrics", "novelty_at_k"),
     "CrossValidationResult": (".evaluation.model_selection", "CrossValidationResult"),
     "OptunaSearchSpace": (".evaluation.model_selection", "OptunaSearchSpace"),
     "chronological_split": (".evaluation.model_selection", "chronological_split"),
     "cross_validate": (".evaluation.model_selection", "cross_validate"),
+    "group_temporal_split": (".evaluation.model_selection", "group_temporal_split"),
     "leave_one_out_split": (".evaluation.model_selection", "leave_one_out_split"),
     "optuna_optimize": (".evaluation.model_selection", "optuna_optimize"),
     "train_test_split": (".evaluation.model_selection", "train_test_split"),
@@ -281,6 +290,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # Sequential
     "BERT4Rec": (".sequential.bert4rec", "BERT4Rec"),
     "FPMC": (".sequential.fpmc", "FPMC"),
+    "GRU4Rec": (".sequential.gru4rec", "GRU4Rec"),
+    "NextItemTransition": (".sequential.transition", "NextItemTransition"),
     "SASRec": (".sequential.sasrec", "SASRec"),
     # Viz
     "viz": (".viz", None),

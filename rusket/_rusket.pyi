@@ -992,3 +992,100 @@ class RustIncrementalPCA:
     def explained_variance_ratio(self) -> npt.NDArray[np.float32]: ...
     @property
     def n_samples_seen(self) -> int: ...
+
+# ── Next-Item Prediction (GRU4Rec & NextItemTransition) ─────────────────────
+
+class Gru4RecModel:
+    def recommend_batch(
+        self,
+        prefixes: list[list[int]],
+        k: int,
+        users: list[int] | None = None,
+        contexts: list[int] | None = None,
+        exclude_seen: bool = False,
+        active_items: list[int] | None = None,
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]: ...
+    def score_batch(
+        self,
+        prefixes: list[list[int]],
+        users: list[int] | None = None,
+        contexts: list[int] | None = None,
+    ) -> npt.NDArray[np.float32]: ...
+    def item_embeddings(self) -> npt.NDArray[np.float32]: ...
+    def user_embeddings(self) -> npt.NDArray[np.float32]: ...
+    def context_embeddings(self) -> npt.NDArray[np.float32]: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> Gru4RecModel: ...
+
+def gru4rec_fit_model(
+    sequences: list[list[int]],
+    n_items: int,
+    factors: int = 64,
+    max_seq: int = 32,
+    epochs: int = 10,
+    batch_size: int = 64,
+    learning_rate: float = 0.003,
+    weight_decay: float = 1e-4,
+    n_negatives: int = 256,
+    sampled_softmax_threshold: int = 1024,
+    unknown_dropout: float = 0.05,
+    context_dropout: float = 0.15,
+    max_grad_norm: float = 5.0,
+    seed: int = 42,
+    users: list[int] | None = None,
+    n_users: int = 0,
+    contexts: list[int] | None = None,
+    n_contexts: int = 0,
+    warm_start_model: Gru4RecModel | None = None,
+    item_matches: list[tuple[int, int]] | None = None,
+    user_matches: list[tuple[int, int]] | None = None,
+    context_matches: list[tuple[int, int]] | None = None,
+) -> Gru4RecModel: ...
+
+class NextItemTransitionModel:
+    def recommend_batch(
+        self,
+        prefixes: list[list[int]],
+        k: int,
+        users: list[int] | None = None,
+        contexts: list[int] | None = None,
+        profile_keys: list[list[str | None]] | None = None,
+        boost_keys: list[list[str | None]] | None = None,
+        exclude_seen: bool = False,
+        active_items: list[int] | None = None,
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]: ...
+    def predict_end_probabilities(
+        self,
+        prefixes: list[list[int]],
+        contexts: list[int] | None = None,
+    ) -> npt.NDArray[np.float32]: ...
+    def set_active_items(self, active_items: list[int] | None = None) -> None: ...
+    def eligible_items(self) -> list[int]: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> NextItemTransitionModel: ...
+
+def transition_fit_model(
+    sequences: list[list[int]],
+    n_items: int,
+    window: int = 4,
+    distance_decay: float = 1.0,
+    first_item_weight: float = 0.0,
+    anchor_positions: int = 3,
+    user_weight: float = 0.50,
+    context_weight: float = 0.20,
+    start_weight: float = 0.05,
+    popularity_weight: float = 0.01,
+    min_item_groups: int = 1,
+    min_user_groups: int = 1,
+    recency_half_life: float = 90.0,
+    profile_top_k: int = 20,
+    users: list[int] | None = None,
+    contexts: list[int] | None = None,
+    groups: list[int] | None = None,
+    timestamps: list[float] | None = None,
+    profile_tiers: list[tuple[int, list[str | None]]] | None = None,
+    boost_profiles: list[tuple[float, int, list[str | None]]] | None = None,
+    active_items: list[int] | None = None,
+) -> NextItemTransitionModel: ...

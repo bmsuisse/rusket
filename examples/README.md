@@ -26,5 +26,6 @@ uv run python examples/01_getting_started.py
 | 14 | [`14_lancedb_serving.py`](14_lancedb_serving.py) | Exporting ALS item factors and serving via LanceDB |
 | 15 | [`15_time_aware_sequences.py`](15_time_aware_sequences.py) | Time-aware sequential recommendations with `SASRec` & `FPMC` |
 | 16 | [`16_duckdb_integration.py`](16_duckdb_integration.py) | Direct zero-copy DuckDB ↔ `rusket` integration via Arrow PyCapsule (`mine_duckdb`, `FPMiner`, `from_transactions_csr`, `ALS`/`RP3Beta` → `recommend_table()` → DuckDB JOIN) |
+| 17 | [`17_next_item_prediction.py`](17_next_item_prediction.py) | Pure-Rust next-item prediction with `GRU4Rec` (BOS cold start), `NextItemTransition` (distance decay + backoff + end probability), `group_temporal_split`, and `evaluate_next_item` |
 
 > Some examples require optional packages (`faker`, `polars`, `lancedb`, `plotly`) or download sample datasets on first run.

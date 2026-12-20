@@ -60,6 +60,9 @@ def _normalize_rust_dtypes(instance: Any) -> Any:
                 setattr(instance, attr, np.ascontiguousarray(arr, dtype=target))
         except (TypeError, ValueError):
             pass
+    restore = getattr(instance, "_restore_lookup_maps", None)
+    if callable(restore):
+        restore()
     return instance
 
 
@@ -80,6 +83,7 @@ def _save_portable(instance: Any, path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, np.ndarray] = {}
     attrs: dict[str, Any] = {}
+    rust_models: dict[str, dict[str, str]] = {}
     skipped: list[str] = []
 
     for key, val in instance.__dict__.items():
@@ -89,6 +93,10 @@ def _save_portable(instance: Any, path: Path) -> None:
             attrs[key] = val.item()
         elif _is_json_primitive(val):
             attrs[key] = val
+        elif hasattr(val, "to_json_str") and callable(val.to_json_str):
+            filename = f"rust_model_{key}.json"
+            (path / filename).write_text(val.to_json_str(), encoding="utf-8")
+            rust_models[key] = {"class": type(val).__name__, "file": filename}
         else:
             skipped.append(key)
 
@@ -110,6 +118,7 @@ def _save_portable(instance: Any, path: Path) -> None:
         "tensor_format": tensor_format,
         "tensor_file": tensor_file,
         "attrs": attrs,
+        "rust_models": rust_models,
         "skipped_attrs": skipped,
     }
     (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -141,6 +150,21 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
             with np.load(tensor_path, allow_pickle=False) as npz:
                 for k in npz.files:
                     state[k] = npz[k]
+
+    rust_models = manifest.get("rust_models", {})
+    if rust_models:
+        from .. import _rusket as _rust_mod
+
+        for key, meta in rust_models.items():
+            cls_name = str(meta.get("class", ""))
+            filename = str(meta.get("file", ""))
+            file_path = path / filename
+            if not file_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing declared Rust model artifact '{filename}' in portable model directory: {path}"
+                )
+            rust_cls = getattr(_rust_mod, cls_name)
+            state[key] = rust_cls.from_json_str(file_path.read_text(encoding="utf-8"))
 
     return saved_cls_name, module_name, state
 

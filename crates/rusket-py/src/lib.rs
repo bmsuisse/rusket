@@ -11,6 +11,7 @@ mod embed;
 mod errors;
 mod evaluation;
 mod mining;
+mod next_item;
 mod recommend;
 mod sequential;
 mod sota_recommend;
@@ -99,6 +100,10 @@ fn _rusket(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sequential::bert4rec_fit_model, m)?)?;
     m.add_class::<sequential::PySasRecModel>()?;
     m.add_class::<sequential::PyBert4RecModel>()?;
+    m.add_class::<next_item::PyGru4RecModel>()?;
+    m.add_class::<next_item::PyTransitionModel>()?;
+    m.add_function(wrap_pyfunction!(next_item::gru4rec_fit_model, m)?)?;
+    m.add_function(wrap_pyfunction!(next_item::transition_fit_model, m)?)?;
 
     // Evaluation
     m.add_function(wrap_pyfunction!(evaluation::ndcg_at_k, m)?)?;

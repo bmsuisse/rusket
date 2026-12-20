@@ -319,3 +319,138 @@ def novelty_at_k(all_pred: list[list[int]], item_popularity: dict[int, int], tot
         return 0.0
 
     return total_novelty / valid_users
+
+
+def evaluate_next_item(
+    model: Any,
+    sequences: Any,
+    k: int = 5,
+    *,
+    users: Any = None,
+    contexts: Any = None,
+    profiles: Any = None,
+    boosts: Any = None,
+    exclude_seen: bool = False,
+    max_positions: int | None = None,
+    active_targets: set[Any] | None = None,
+) -> dict[str, dict[str, int | float]]:
+    """Evaluate a next-item predictor across all prefix positions with sliced metrics.
+
+    Computes ``hit_at_1``, ``hit_at_{k}``, ``mrr_at_{k}``, ``count``, and
+    ``unseen_item`` for slices: ``all``, ``first``, ``first_five``,
+    ``second`` / ``third`` / ``fourth``, and per-context slices when
+    ``contexts`` is supplied.
+
+    Parameters
+    ----------
+    model : GRU4Rec | NextItemTransition | Any
+        Fitted sequential model exposing ``recommend_batch(...)``.
+    sequences : sequence of sequences
+        Held-out item sequences.
+    k : int, default=5
+        Cutoff rank for Hit@k and MRR@k.
+    users, contexts, profiles, boosts : sequence, optional
+        Per-sequence optional conditioning inputs forwarded to ``recommend_batch``.
+    exclude_seen : bool, default=False
+        Whether to exclude prefix items from predictions.
+    max_positions : int, optional
+        If provided, only evaluates positions ``0..min(len(seq), max_positions)``.
+    active_targets : set, optional
+        If provided, only evaluates targets belonging to this active catalog set.
+
+    Returns
+    -------
+    dict[str, dict[str, int | float]]
+        Mapping from slice name to metric dictionary.
+    """
+    from collections import defaultdict
+
+    known_items: set[Any] = set(getattr(model, "_item_map", {}).keys())
+
+    prefixes: list[list[Any]] = []
+    targets: list[Any] = []
+    positions: list[int] = []
+    ex_users: list[Any] | None = [] if users is not None else None
+    ex_contexts: list[Any] | None = [] if contexts is not None else None
+    ex_profiles: list[Any] | None = [] if profiles is not None else None
+    ex_boosts: list[Any] | None = [] if boosts is not None else None
+
+    for idx, seq in enumerate(sequences):
+        limit = len(seq) if max_positions is None else min(len(seq), max_positions)
+        for pos in range(limit):
+            target = seq[pos]
+            if active_targets is not None and target not in active_targets:
+                continue
+            prefixes.append(list(seq[:pos]))
+            targets.append(target)
+            positions.append(pos)
+            if ex_users is not None and users is not None:
+                ex_users.append(users[idx])
+            if ex_contexts is not None and contexts is not None:
+                ex_contexts.append(contexts[idx])
+            if ex_profiles is not None and profiles is not None:
+                ex_profiles.append(profiles[idx])
+            if ex_boosts is not None and boosts is not None:
+                ex_boosts.append(boosts[idx])
+
+    if not prefixes:
+        return {}
+
+    kwargs: dict[str, Any] = {"exclude_seen": exclude_seen}
+    if ex_users is not None:
+        kwargs["users"] = ex_users
+    if ex_contexts is not None:
+        kwargs["contexts"] = ex_contexts
+    if ex_profiles is not None:
+        kwargs["profiles"] = ex_profiles
+    if ex_boosts is not None:
+        kwargs["boosts"] = ex_boosts
+
+    preds, _ = model.recommend_batch(prefixes, n=k, **kwargs)
+
+    # Accumulators: [count, hit1, hitk, rr_sum, unseen]
+    totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
+    ordinals = ("first", "second", "third", "fourth")
+    hit_k_key = f"hit_at_{k}"
+    mrr_k_key = f"mrr_at_{k}"
+
+    for idx, (target, pos, rec_items) in enumerate(zip(targets, positions, preds, strict=True)):
+        slices = ["all"]
+        if pos < 5:
+            slices.append("first_five")
+        if pos < len(ordinals):
+            slices.append(ordinals[pos])
+        if ex_contexts is not None:
+            ctx_lbl = str(ex_contexts[idx])
+            slices.append(f"context_{ctx_lbl}")
+            if pos < len(ordinals):
+                slices.append(f"{ordinals[pos]}_{ctx_lbl}")
+
+        is_hit1 = 1.0 if (len(rec_items) > 0 and rec_items[0] == target) else 0.0
+        rank = None
+        for r_idx, item in enumerate(rec_items[:k], 1):
+            if item == target:
+                rank = r_idx
+                break
+        is_hitk = 1.0 if rank is not None else 0.0
+        rr = 1.0 / rank if rank is not None else 0.0
+        is_unseen = 1.0 if (known_items and target not in known_items) else 0.0
+
+        for name in slices:
+            acc = totals[name]
+            acc[0] += 1.0
+            acc[1] += is_hit1
+            acc[2] += is_hitk
+            acc[3] += rr
+            acc[4] += is_unseen
+
+    return {
+        name: {
+            "count": int(acc[0]),
+            "hit_at_1": acc[1] / acc[0],
+            hit_k_key: acc[2] / acc[0],
+            mrr_k_key: acc[3] / acc[0],
+            "unseen_item": int(acc[4]),
+        }
+        for name, acc in totals.items()
+    }

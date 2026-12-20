@@ -51,15 +51,31 @@ fn all_metrics_single_pass(actual: &[i32], predicted: &[i32], k: usize, discount
 
     let mut hits = 0usize;
     let mut dcg = 0.0f32;
-    for (i, &item) in predicted[..k_actual].iter().enumerate() {
-        if actual_set.contains(&item) {
-            hits += 1;
-            let disc = if i < discounts.len() {
-                discounts[i]
-            } else {
-                1.0 / (2.0 + i as f32).log2()
-            };
-            dcg += disc;
+    if actual.len() <= 8 && k_actual <= 16 {
+        // Allocation-free fast path for typical small-k / small-relevance evaluations.
+        for (i, &item) in predicted[..k_actual].iter().enumerate() {
+            if actual_set.contains(&item) && !predicted[..i].contains(&item) {
+                hits += 1;
+                let disc = if i < discounts.len() {
+                    discounts[i]
+                } else {
+                    1.0 / (2.0 + i as f32).log2()
+                };
+                dcg += disc;
+            }
+        }
+    } else {
+        let mut seen_pred: AHashSet<i32> = AHashSet::with_capacity(k_actual);
+        for (i, &item) in predicted[..k_actual].iter().enumerate() {
+            if seen_pred.insert(item) && actual_set.contains(&item) {
+                hits += 1;
+                let disc = if i < discounts.len() {
+                    discounts[i]
+                } else {
+                    1.0 / (2.0 + i as f32).log2()
+                };
+                dcg += disc;
+            }
         }
     }
 
@@ -80,7 +96,7 @@ fn all_metrics_single_pass(actual: &[i32], predicted: &[i32], k: usize, discount
     (ndcg, hit_rate, precision, recall)
 }
 
-/// Compute Precision@k for a single user.
+/// Compute Precision@k for a single user (duplicate predictions are counted at most once).
 pub fn precision_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
     if actual.is_empty() || k == 0 {
         return 0.0;
@@ -90,11 +106,15 @@ pub fn precision_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
         return 0.0;
     }
     let actual_set: AHashSet<i32> = actual.iter().copied().collect();
-    let hits = predicted[..k_actual].iter().filter(|i| actual_set.contains(i)).count();
+    let mut seen_pred: AHashSet<i32> = AHashSet::with_capacity(k_actual);
+    let hits = predicted[..k_actual]
+        .iter()
+        .filter(|&&i| seen_pred.insert(i) && actual_set.contains(&i))
+        .count();
     hits as f32 / k as f32
 }
 
-/// Compute Recall@k for a single user.
+/// Compute Recall@k for a single user (duplicate predictions are counted at most once).
 pub fn recall_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
     if actual.is_empty() || k == 0 {
         return 0.0;
@@ -104,7 +124,11 @@ pub fn recall_at_k(actual: &[i32], predicted: &[i32], k: usize) -> f32 {
         return 0.0;
     }
     let actual_set: AHashSet<i32> = actual.iter().copied().collect();
-    let hits = predicted[..k_actual].iter().filter(|i| actual_set.contains(i)).count();
+    let mut seen_pred: AHashSet<i32> = AHashSet::with_capacity(k_actual);
+    let hits = predicted[..k_actual]
+        .iter()
+        .filter(|&&i| seen_pred.insert(i) && actual_set.contains(&i))
+        .count();
     hits as f32 / actual_set.len() as f32
 }
 

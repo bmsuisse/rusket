@@ -95,6 +95,7 @@ def _run_pruning_callbacks(callbacks: list[Any] | None, step: int, score: float)
 # ---------------------------------------------------------------------------
 from .splitting import (  # noqa: E402
     chronological_split,
+    group_temporal_split,
     leave_one_out_split,
     train_test_split,
     user_stratified_split,
@@ -818,6 +819,7 @@ __all__ = [
     "train_test_split",
     "leave_one_out_split",
     "chronological_split",
+    "group_temporal_split",
     "user_stratified_split",
     "CrossValidationResult",
     "cross_validate",

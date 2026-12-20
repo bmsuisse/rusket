@@ -17,16 +17,21 @@ use crate::error::{Error, Result};
 use crate::math::scoring::top_k_from_scores;
 use crate::math::simd;
 
-/// Builder for fitting an [`EaseModel`].
+/// Builder for fitting an [`EaseModel`] (supports EASE^R, RDLAE, and FEASE).
 #[derive(Debug, Clone)]
 pub struct Ease {
     /// L2 regularization strength `lambda > 0`.
     pub regularization: f32,
+    /// Optional RDLAE diagonal relaxation upper bound `xi` (`None` enforces `diag(B) = 0`).
+    pub diag_max: Option<f32>,
 }
 
 impl Default for Ease {
     fn default() -> Self {
-        Self { regularization: 500.0 }
+        Self {
+            regularization: 500.0,
+            diag_max: None,
+        }
     }
 }
 
@@ -42,13 +47,27 @@ impl Ease {
         self
     }
 
-    /// Fit the closed-form EASE^R item-item weight matrix `B`.
+    /// Set an optional RDLAE diagonal upper bound `xi` (`0 <= xi < 1`).
+    ///
+    /// When set, relaxes the zero-diagonal constraint to `diag(B) <= xi`
+    /// using the closed-form Lagrangian solution (Moon et al., SIGIR 2023).
+    pub fn diag_max(mut self, diag_max: Option<f32>) -> Self {
+        self.diag_max = diag_max;
+        self
+    }
+
+    /// Fit the closed-form EASE^R (or RDLAE when `diag_max` is set) item-item weight matrix `B`.
     ///
     /// Automatically uses the Woodbury identity when `n_users < n_items` to
     /// factor an `n_users x n_users` matrix instead of `n_items x n_items`.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<EaseModel> {
         if !self.regularization.is_finite() || self.regularization <= 0.0 {
             return Err(Error::InvalidParameter("regularization must be finite and > 0".into()));
+        }
+        if let Some(xi) = self.diag_max
+            && (!xi.is_finite() || !(0.0..1.0).contains(&xi))
+        {
+            return Err(Error::InvalidParameter("diag_max must be finite and in [0, 1)".into()));
         }
         let n_users = interactions.n_rows();
         let n_items = interactions.n_cols();
@@ -66,46 +85,128 @@ impl Ease {
             compute_precision_direct(interactions, lam)?
         };
 
-        // B[i, j] = -P[i, j] / P[j, j] for i != j, and B[i, i] = 0.
-        // Column-major read of p_mat avoids strided cache misses.
-        let neg_diag: Vec<f64> = (0..n_items).map(|i| -p_mat[(i, i)]).collect();
-        for (i, &nd) in neg_diag.iter().enumerate() {
-            if nd == 0.0 || !nd.is_finite() {
+        // For EASE^R: B[i, j] = -P[i, j] / P[j, j] (i != j), B[i, i] = 0.
+        // For RDLAE:  gamma[j] = max(0, (1 - xi) / P[j, j] - lambda) -> B = I - P * diag(gamma_eff).
+        let diag: Vec<f64> = (0..n_items).map(|i| p_mat[(i, i)]).collect();
+        for (i, &d_i) in diag.iter().enumerate() {
+            if d_i == 0.0 || !d_i.is_finite() {
                 return Err(Error::NumericalFailure(format!(
-                    "EASE precision matrix has invalid diagonal {nd} at item {i}"
+                    "EASE precision matrix has invalid diagonal {d_i} at item {i}"
                 )));
             }
         }
+        let scale_j: Vec<f64> = match self.diag_max {
+            None => diag.iter().map(|&d_j| -1.0 / d_j).collect(),
+            Some(xi) => diag
+                .iter()
+                .map(|&d_j| {
+                    let g = (1.0 - xi as f64) / d_j;
+                    -g.max(0.0)
+                })
+                .collect(),
+        };
+        let is_rdlae = self.diag_max.is_some();
 
+        // Write row-major directly with zero intermediate Vec<Vec<f32>> allocations.
+        // Because P is symmetric, P[i, j] == P[j, i].
         let mut weights = vec![0.0f32; n_items * n_items];
-        let build_col = |(j, nd_j): (usize, f64)| -> Vec<f32> {
-            let mut col = vec![0.0f32; n_items];
-            for i in 0..n_items {
-                if i != j {
-                    col[i] = (p_mat[(i, j)] / nd_j) as f32;
+        let fill_row = |(i, row): (usize, &mut [f32])| {
+            for (j, cell) in row.iter_mut().enumerate() {
+                if i == j {
+                    *cell = if is_rdlae {
+                        (1.0 + p_mat[(i, i)] * scale_j[i]).max(0.0) as f32
+                    } else {
+                        0.0
+                    };
+                } else {
+                    let p_ij = if i >= j { p_mat[(i, j)] } else { p_mat[(j, i)] };
+                    *cell = (p_ij * scale_j[j]) as f32;
                 }
             }
-            col
         };
 
         #[cfg(feature = "parallel")]
-        let cols: Vec<Vec<f32>> = neg_diag
-            .par_iter()
-            .enumerate()
-            .map(|(j, &nd_j)| build_col((j, nd_j)))
-            .collect();
+        weights.par_chunks_mut(n_items).enumerate().for_each(fill_row);
         #[cfg(not(feature = "parallel"))]
-        let cols: Vec<Vec<f32>> = neg_diag
-            .iter()
-            .enumerate()
-            .map(|(j, &nd_j)| build_col((j, nd_j)))
-            .collect();
+        weights.chunks_mut(n_items).enumerate().for_each(fill_row);
 
-        for (j, col) in cols.into_iter().enumerate() {
-            for i in 0..n_items {
-                weights[i * n_items + j] = col[i];
+        Ok(EaseModel { weights, n_items })
+    }
+
+    /// Fit **FEASE** (feature-regularized EASE, arXiv:2504.02288) with an item-item content prior `R`.
+    ///
+    /// Minimizes `||X - X B||_F^2 + lambda ||B||_F^2 + delta ||B - R||_F^2` subject to `diag(B) = 0`.
+    /// `content_prior` is a row-major `(n_items, n_items)` matrix (e.g. TF-IDF cosine similarity).
+    pub fn fit_with_prior(&self, interactions: &CsrView<'_>, content_prior: &[f32], delta: f32) -> Result<EaseModel> {
+        if !self.regularization.is_finite() || self.regularization <= 0.0 {
+            return Err(Error::InvalidParameter("regularization must be finite and > 0".into()));
+        }
+        if !delta.is_finite() || delta < 0.0 {
+            return Err(Error::InvalidParameter("delta must be finite and >= 0".into()));
+        }
+        let n_items = interactions.n_cols();
+        if content_prior.len() != n_items * n_items {
+            return Err(Error::InvalidShape(format!(
+                "content_prior length {} != n_items*n_items ({})",
+                content_prior.len(),
+                n_items * n_items
+            )));
+        }
+        if delta == 0.0 || n_items == 0 {
+            return self.fit(interactions);
+        }
+
+        let lam_eff = (self.regularization + delta) as f64;
+        let delta_f64 = delta as f64;
+        let p_mat = compute_precision_direct(interactions, lam_eff)?;
+
+        // Unconstrained solution: B0 = I - lam_eff * P + delta * P * R
+        // Enforce diag(B) = 0 via Lagrangian: B = B0 - P * diag(diag(B0) / diag(P)).
+        let mut r_mat = Mat::<f64>::zeros(n_items, n_items);
+        for i in 0..n_items {
+            let off = i * n_items;
+            for j in 0..n_items {
+                r_mat[(i, j)] = content_prior[off + j] as f64;
             }
         }
+
+        #[cfg(feature = "parallel")]
+        let par = Par::rayon(0);
+        #[cfg(not(feature = "parallel"))]
+        let par = Par::Seq;
+
+        let mut b0 = Mat::<f64>::zeros(n_items, n_items);
+        matmul(
+            b0.as_mut(),
+            Accum::Replace,
+            p_mat.as_ref(),
+            r_mat.as_ref(),
+            delta_f64,
+            par,
+        );
+        for j in 0..n_items {
+            for i in 0..n_items {
+                let id_ij = if i == j { 1.0 } else { 0.0 };
+                b0[(i, j)] += id_ij - lam_eff * p_mat[(i, j)];
+            }
+        }
+
+        let gamma: Vec<f64> = (0..n_items).map(|j| b0[(j, j)] / p_mat[(j, j)]).collect();
+        let mut weights = vec![0.0f32; n_items * n_items];
+        let fill_row = |(i, row): (usize, &mut [f32])| {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = if i == j {
+                    0.0
+                } else {
+                    (b0[(i, j)] - p_mat[(i, j)] * gamma[j]) as f32
+                };
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        weights.par_chunks_mut(n_items).enumerate().for_each(fill_row);
+        #[cfg(not(feature = "parallel"))]
+        weights.chunks_mut(n_items).enumerate().for_each(fill_row);
 
         Ok(EaseModel { weights, n_items })
     }
@@ -139,24 +240,63 @@ fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<
     let ix = interactions.indices();
     let dt = interactions.data();
 
-    let mut gram = Mat::<f64>::zeros(n_items, n_items);
-    for u in 0..n_users {
-        let s = ip[u] as usize;
-        let e = ip[u + 1] as usize;
-        for a in s..e {
-            let i = ix[a] as usize;
-            let vi = dt[a] as f64;
-            for b in a..e {
-                let j = ix[b] as usize;
-                let prod = vi * dt[b] as f64;
-                if i <= j {
-                    gram[(j, i)] += prod;
-                } else {
-                    gram[(i, j)] += prod;
+    #[cfg(feature = "parallel")]
+    let mut gram = (0..n_users)
+        .into_par_iter()
+        .fold(
+            || Mat::<f64>::zeros(n_items, n_items),
+            |mut acc, u| {
+                let s = ip[u] as usize;
+                let e = ip[u + 1] as usize;
+                for a in s..e {
+                    let i = ix[a] as usize;
+                    let vi = dt[a] as f64;
+                    for b in a..e {
+                        let j = ix[b] as usize;
+                        let prod = vi * dt[b] as f64;
+                        if i <= j {
+                            acc[(j, i)] += prod;
+                        } else {
+                            acc[(i, j)] += prod;
+                        }
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || Mat::<f64>::zeros(n_items, n_items),
+            |mut a, b| {
+                for j in 0..n_items {
+                    for i in j..n_items {
+                        a[(i, j)] += b[(i, j)];
+                    }
+                }
+                a
+            },
+        );
+    #[cfg(not(feature = "parallel"))]
+    let mut gram = {
+        let mut g = Mat::<f64>::zeros(n_items, n_items);
+        for u in 0..n_users {
+            let s = ip[u] as usize;
+            let e = ip[u + 1] as usize;
+            for a in s..e {
+                let i = ix[a] as usize;
+                let vi = dt[a] as f64;
+                for b in a..e {
+                    let j = ix[b] as usize;
+                    let prod = vi * dt[b] as f64;
+                    if i <= j {
+                        g[(j, i)] += prod;
+                    } else {
+                        g[(i, j)] += prod;
+                    }
                 }
             }
         }
-    }
+        g
+    };
     for i in 0..n_items {
         gram[(i, i)] += lam;
     }

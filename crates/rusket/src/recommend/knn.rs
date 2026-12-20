@@ -9,10 +9,12 @@ use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
 use crate::math::scoring::cmp_score_desc;
 
+type GramScratch = (Vec<f32>, Vec<bool>, Vec<u32>, Vec<u32>);
+
 thread_local! {
-    /// Per-thread scratch buffers `(scores, seen, touched)` for sparse row accumulation.
-    static GRAM_SCRATCH: RefCell<(Vec<f32>, Vec<bool>, Vec<u32>)> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// Per-thread scratch buffers `(scores, seen, touched, counts)` for sparse row accumulation.
+    static GRAM_SCRATCH: RefCell<GramScratch> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Neighborhood orientation for [`Knn`].
@@ -65,14 +67,15 @@ pub fn fused_gram_top_k(
 
     let compute_row = |row_idx: usize| -> (Vec<i32>, Vec<f32>) {
         GRAM_SCRATCH.with(|cell| {
-            let (scores, seen, touched) = &mut *cell.borrow_mut();
+            let (scores, seen, touched, counts) = &mut *cell.borrow_mut();
             if scores.len() < n_out {
                 scores.resize(n_out, 0.0);
                 seen.resize(n_out, false);
             }
+            if use_shrinkage && counts.len() < n_out {
+                counts.resize(n_out, 0);
+            }
             touched.clear();
-
-            let mut counts: Vec<u32> = if use_shrinkage { vec![0u32; n_out] } else { Vec::new() };
 
             let l_start = left.indptr()[row_idx] as usize;
             let l_end = left.indptr()[row_idx + 1] as usize;
@@ -106,6 +109,7 @@ pub fn fused_gram_top_k(
                 if use_shrinkage {
                     let c = counts[col] as f32;
                     val *= c / (c + shrinkage);
+                    counts[col] = 0;
                 }
                 scores[col] = 0.0;
                 seen[col] = false;

@@ -30,16 +30,28 @@ pub fn top_k_from_scores(scores: &[f32], k: usize, exclude_ids: Option<&[i32]>) 
     }
     let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(scores.len());
     if let Some(excl) = exclude_ids {
-        // Fast path: check sorted slice via two-pointer or binary search depending on size.
+        // Fast O(n) two-pointer merge scan when sorted; sort once if unsorted.
+        let sorted_owned: Vec<i32>;
+        let excl_sorted = if excl.windows(2).all(|w| w[0] <= w[1]) {
+            excl
+        } else {
+            let mut tmp = excl.to_vec();
+            tmp.sort_unstable();
+            sorted_owned = tmp;
+            &sorted_owned
+        };
+        let mut ex_pos = 0usize;
         for (idx, &s) in scores.iter().enumerate() {
-            if !s.is_finite() {
-                continue;
-            }
             let id = idx as i32;
-            if excl.binary_search(&id).is_ok() {
+            while ex_pos < excl_sorted.len() && excl_sorted[ex_pos] < id {
+                ex_pos += 1;
+            }
+            if ex_pos < excl_sorted.len() && excl_sorted[ex_pos] == id {
                 continue;
             }
-            candidates.push((id, s));
+            if s.is_finite() {
+                candidates.push((id, s));
+            }
         }
     } else {
         for (idx, &s) in scores.iter().enumerate() {
@@ -217,20 +229,22 @@ pub fn score_users_tiled(
         };
 
         let mut best: Vec<(i32, f32)> = Vec::with_capacity(top_n);
-        let mut tile_scores: Vec<f32> = Vec::with_capacity(item_tile);
         let mut tile_candidates: Vec<(i32, f32)> = Vec::with_capacity(item_tile);
 
         let mut i_start = 0;
+        let mut ex_pos = 0usize;
         while i_start < n_items {
             let i_end = (i_start + item_tile).min(n_items);
-            tile_scores.clear();
             tile_candidates.clear();
             for i in i_start..i_end {
                 let id = i as i32;
-                if let Some(ex) = excl_slice
-                    && ex.binary_search(&id).is_ok()
-                {
-                    continue;
+                if let Some(ex) = excl_slice {
+                    while ex_pos < ex.len() && ex[ex_pos] < id {
+                        ex_pos += 1;
+                    }
+                    if ex_pos < ex.len() && ex[ex_pos] == id {
+                        continue;
+                    }
                 }
                 let ivec = &item_factors[i * k..(i + 1) * k];
                 let mut score = u_bias + simd::dot(uvec, ivec);

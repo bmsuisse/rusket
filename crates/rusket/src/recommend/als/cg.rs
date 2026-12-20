@@ -8,12 +8,12 @@ use rayon::prelude::*;
 use crate::error::{Error, Result};
 use crate::math::simd;
 
-type CgScratch = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+type CgScratch = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
 thread_local! {
-    /// Per-thread scratch buffers `(b, r, p, ap, w_vec)`.
+    /// Per-thread scratch buffers `(b, r, p, ap, w_vec, x_cur)`.
     static CG_SCRATCH: RefCell<CgScratch> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Solve one side of the ALS objective using warm-started Conjugate Gradient
@@ -56,7 +56,7 @@ pub(crate) fn solve_one_side_cg(
 
         CG_SCRATCH.with(|cell| {
             let mut borrow = cell.borrow_mut();
-            let (ref mut b, ref mut r, ref mut p, ref mut ap, ref mut w_vec) = *borrow;
+            let (ref mut b, ref mut r, ref mut p, ref mut ap, ref mut w_vec, ref mut x_cur) = *borrow;
             b.clear();
             b.resize(k, 0.0);
             r.clear();
@@ -67,6 +67,8 @@ pub(crate) fn solve_one_side_cg(
             ap.resize(k, 0.0);
             w_vec.clear();
             w_vec.resize(nnz_u, 0.0);
+            x_cur.clear();
+            x_cur.resize(k, 0.0);
 
             for (local, idx) in (start..end).enumerate() {
                 let i = indices[idx] as usize;
@@ -109,11 +111,10 @@ pub(crate) fn solve_one_side_cg(
             };
 
             // Warm start in f64 from previous iterate `xu`.
-            let mut x_cur = vec![0.0f64; k];
             for f in 0..k {
                 x_cur[f] = xu[f] as f64;
             }
-            apply_a(&x_cur, ap);
+            apply_a(x_cur, ap);
             let mut rsold = 0.0f64;
             let mut b_norm2 = 0.0f64;
             for f in 0..k {
