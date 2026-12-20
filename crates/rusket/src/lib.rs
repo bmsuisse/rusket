@@ -32,6 +32,9 @@ pub mod io;
 #[cfg(feature = "arrow")]
 pub mod arrow;
 
+#[cfg(feature = "onnx")]
+pub mod onnx;
+
 pub use data::{CsrMatrix, CsrView, DenseView, Sequences, Transactions};
 pub use error::{Error, Result};
 pub use progress::{NoopProgress, ProgressObserver};

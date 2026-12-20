@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::error::{Error, Result};
 use crate::math::simd;
 
-type CgScratch = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+type CgScratch = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 thread_local! {
     /// Per-thread scratch buffers `(b, r, p, ap, w_vec, x_cur)`.
@@ -17,7 +17,7 @@ thread_local! {
 }
 
 /// Solve one side of the ALS objective using warm-started Conjugate Gradient
-/// with `f64` Gramian and inner-product accumulation.
+/// with SIMD `f32` vector kernels and `f64` scalar step ratios.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_one_side_cg(
     indptr: &[i64],
@@ -41,8 +41,11 @@ pub(crate) fn solve_one_side_cg(
             k * k
         )));
     }
-    let eff_lambda = (lambda.max(1e-6)) as f64;
-    let alpha_f64 = alpha as f64;
+    let eff_lambda = lambda.max(1e-6);
+    let mut gram_f32: Vec<f32> = gram.iter().map(|&v| v as f32).collect();
+    for a in 0..k {
+        gram_f32[a * k + a] += eff_lambda;
+    }
 
     let solve_row = |(u, xu): (usize, &mut [f32])| {
         let start = indptr[u] as usize;
@@ -72,23 +75,16 @@ pub(crate) fn solve_one_side_cg(
 
             for (local, idx) in (start..end).enumerate() {
                 let i = indices[idx] as usize;
-                let w = alpha_f64 * data[idx] as f64;
+                let w = alpha * data[idx];
                 let c = 1.0 + w;
                 let yi = &other[i * k..(i + 1) * k];
-                for f in 0..k {
-                    b[f] += c * yi[f] as f64;
-                }
+                simd::axpy(c, yi, b);
                 w_vec[local] = w;
             }
 
-            let apply_a = |v: &[f64], dst: &mut [f64]| {
-                for a in 0..k {
-                    let row = &gram[a * k..(a + 1) * k];
-                    let mut sum = 0.0f64;
-                    for f in 0..k {
-                        sum += row[f] * v[f];
-                    }
-                    dst[a] = sum + eff_lambda * v[a];
+            let apply_a = |v: &[f32], dst: &mut [f32]| {
+                for (a, d) in dst.iter_mut().enumerate() {
+                    *d = simd::dot(&gram_f32[a * k..(a + 1) * k], v);
                 }
                 for (local, idx) in (start..end).enumerate() {
                     let w = w_vec[local];
@@ -97,70 +93,52 @@ pub(crate) fn solve_one_side_cg(
                     }
                     let i = indices[idx] as usize;
                     let yi = &other[i * k..(i + 1) * k];
-                    let mut dot = 0.0f64;
-                    for f in 0..k {
-                        dot += yi[f] as f64 * v[f];
-                    }
-                    let t = w * dot;
+                    let t = w * simd::dot(yi, v);
                     if t != 0.0 {
-                        for f in 0..k {
-                            dst[f] += t * yi[f] as f64;
-                        }
+                        simd::axpy(t, yi, dst);
                     }
                 }
             };
 
-            // Warm start in f64 from previous iterate `xu`.
-            for f in 0..k {
-                x_cur[f] = xu[f] as f64;
-            }
+            // Warm start from previous iterate `xu`.
+            x_cur.copy_from_slice(xu);
             apply_a(x_cur, ap);
-            let mut rsold = 0.0f64;
-            let mut b_norm2 = 0.0f64;
             for f in 0..k {
                 let res = b[f] - ap[f];
                 r[f] = res;
                 p[f] = res;
-                rsold += res * res;
-                b_norm2 += b[f] * b[f];
             }
+            let mut rsold = simd::dot(r, r) as f64;
+            let b_norm2 = simd::dot(b, b) as f64;
 
-            let rtol2 = 1e-12 * b_norm2;
+            let rtol2 = 1e-10 * b_norm2;
             if rsold <= rtol2 || !rsold.is_finite() {
                 return;
             }
 
             for _ in 0..cg_iters {
                 apply_a(p, ap);
-                let mut pap = 0.0f64;
-                for f in 0..k {
-                    pap += p[f] * ap[f];
-                }
+                let pap = simd::dot(p, ap) as f64;
                 if pap <= 0.0 || !pap.is_finite() {
                     break;
                 }
-                let ak = rsold / pap;
+                let ak = (rsold / pap) as f32;
 
-                let mut rsnew = 0.0f64;
-                for f in 0..k {
-                    x_cur[f] += ak * p[f];
-                    r[f] -= ak * ap[f];
-                    rsnew += r[f] * r[f];
-                }
+                simd::axpy(ak, p, x_cur);
+                simd::axpy(-ak, ap, r);
+                let rsnew = simd::dot(r, r) as f64;
                 if rsnew <= rtol2 || rsnew < 1e-24 || !rsnew.is_finite() {
                     break;
                 }
-                let beta = rsnew / rsold;
+                let beta = (rsnew / rsold) as f32;
                 for f in 0..k {
                     p[f] = r[f] + beta * p[f];
                 }
                 rsold = rsnew;
             }
 
-            // Copy back converged vector to f32.
-            for f in 0..k {
-                xu[f] = x_cur[f] as f32;
-            }
+            // Copy back converged vector.
+            xu.copy_from_slice(x_cur);
         });
     };
 
@@ -168,9 +146,6 @@ pub(crate) fn solve_one_side_cg(
     out.par_chunks_mut(k).enumerate().for_each(solve_row);
     #[cfg(not(feature = "parallel"))]
     out.chunks_mut(k).enumerate().for_each(solve_row);
-
-    // Prevent unused import warning when only f64 paths are compiled.
-    let _ = simd::dot;
 
     Ok(())
 }

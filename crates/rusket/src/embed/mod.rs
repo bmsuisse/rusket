@@ -5,12 +5,14 @@ pub mod incremental_pca;
 pub mod nn_descent;
 pub mod pacmap;
 pub mod pca;
+pub mod rq_kmeans;
 
 pub use ann::{AnnIndex, AnnIndexState, AnnNode, DistanceMetric};
 pub use incremental_pca::IncrementalPca;
 pub use nn_descent::{NnDescentResult, nn_descent_build};
 pub use pacmap::{PacmapConfig, pacmap_fit};
 pub use pca::{Pca, PcaResult, PcaSolver};
+pub use rq_kmeans::{RqKMeans, RqKMeansModel};
 
 #[cfg(test)]
 mod tests {

@@ -6,9 +6,10 @@
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
+use faer::linalg::cholesky::llt::inverse::{inverse, inverse_scratch};
 use faer::linalg::cholesky::llt::solve::{solve_in_place_scratch, solve_in_place_with_conj};
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Conj, Mat, Par};
+use faer::{Accum, Conj, Mat, MatMut, Par};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -158,7 +159,13 @@ impl Ease {
 
         let lam_eff = (self.regularization + delta) as f64;
         let delta_f64 = delta as f64;
-        let p_mat = compute_precision_direct(interactions, lam_eff)?;
+        let mut p_mat = compute_precision_direct(interactions, lam_eff)?;
+        // `llt::inverse` populates only the lower triangle; mirror to upper before matmul.
+        for j in 0..n_items {
+            for i in (j + 1)..n_items {
+                p_mat[(j, i)] = p_mat[(i, j)];
+            }
+        }
 
         // Unconstrained solution: B0 = I - lam_eff * P + delta * P * R
         // Enforce diag(B) = 0 via Lagrangian: B = B0 - P * diag(diag(B0) / diag(P)).
@@ -233,6 +240,10 @@ fn chol_solve_inplace(mat: &mut Mat<f64>, rhs: &mut Mat<f64>) -> Result<()> {
 }
 
 /// Direct precision matrix `P = (X^T X + lambda I)^{-1}` when `n_users >= n_items`.
+///
+/// Uses a CSR→CSC transpose and writes the lower triangle of a single flat column-major
+/// Gram buffer in parallel, then computes the inverse via `faer`'s `llt::inverse`.
+/// Only the lower triangle (`i >= j`) of the returned matrix is populated.
 fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<f64>> {
     let n_users = interactions.n_rows();
     let n_items = interactions.n_cols();
@@ -240,69 +251,70 @@ fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<
     let ix = interactions.indices();
     let dt = interactions.data();
 
-    #[cfg(feature = "parallel")]
-    let mut gram = (0..n_users)
-        .into_par_iter()
-        .fold(
-            || Mat::<f64>::zeros(n_items, n_items),
-            |mut acc, u| {
-                let s = ip[u] as usize;
-                let e = ip[u + 1] as usize;
-                for a in s..e {
-                    let i = ix[a] as usize;
-                    let vi = dt[a] as f64;
-                    for b in a..e {
-                        let j = ix[b] as usize;
-                        let prod = vi * dt[b] as f64;
-                        if i <= j {
-                            acc[(j, i)] += prod;
-                        } else {
-                            acc[(i, j)] += prod;
-                        }
-                    }
-                }
-                acc
-            },
-        )
-        .reduce(
-            || Mat::<f64>::zeros(n_items, n_items),
-            |mut a, b| {
-                for j in 0..n_items {
-                    for i in j..n_items {
-                        a[(i, j)] += b[(i, j)];
-                    }
-                }
-                a
-            },
-        );
-    #[cfg(not(feature = "parallel"))]
-    let mut gram = {
-        let mut g = Mat::<f64>::zeros(n_items, n_items);
-        for u in 0..n_users {
-            let s = ip[u] as usize;
-            let e = ip[u + 1] as usize;
-            for a in s..e {
-                let i = ix[a] as usize;
-                let vi = dt[a] as f64;
-                for b in a..e {
-                    let j = ix[b] as usize;
-                    let prod = vi * dt[b] as f64;
-                    if i <= j {
-                        g[(j, i)] += prod;
-                    } else {
-                        g[(i, j)] += prod;
-                    }
+    // Build CSR -> CSC transpose in O(nnz + n_items).
+    let nnz = ix.len();
+    let mut col_ptr = vec![0usize; n_items + 1];
+    for &col in ix {
+        col_ptr[col as usize + 1] += 1;
+    }
+    for j in 0..n_items {
+        col_ptr[j + 1] += col_ptr[j];
+    }
+    let mut cursor = col_ptr[..n_items].to_vec();
+    let mut col_rows = vec![0u32; nnz];
+    let mut col_vals = vec![0.0f32; nnz];
+    for u in 0..n_users {
+        let s = ip[u] as usize;
+        let e = ip[u + 1] as usize;
+        for idx in s..e {
+            let j = ix[idx] as usize;
+            let dst = cursor[j];
+            cursor[j] += 1;
+            col_rows[dst] = u as u32;
+            col_vals[dst] = dt[idx];
+        }
+    }
+
+    // Single flat column-major Gram buffer; fill lower triangle (i >= j) column by column.
+    let mut gram_buf = vec![0.0f64; n_items * n_items];
+    let fill_col = |(j, col): (usize, &mut [f64])| {
+        let cs = col_ptr[j];
+        let ce = col_ptr[j + 1];
+        for p in cs..ce {
+            let u = col_rows[p] as usize;
+            let v_uj = col_vals[p] as f64;
+            let rs = ip[u] as usize;
+            let re = ip[u + 1] as usize;
+            for idx in rs..re {
+                let i = ix[idx] as usize;
+                if i >= j {
+                    col[i] += v_uj * dt[idx] as f64;
                 }
             }
         }
-        g
+        col[j] += lam;
     };
-    for i in 0..n_items {
-        gram[(i, i)] += lam;
-    }
 
-    let mut p_mat = Mat::<f64>::identity(n_items, n_items);
-    chol_solve_inplace(&mut gram, &mut p_mat)?;
+    #[cfg(feature = "parallel")]
+    gram_buf.par_chunks_exact_mut(n_items).enumerate().for_each(fill_col);
+    #[cfg(not(feature = "parallel"))]
+    gram_buf.chunks_exact_mut(n_items).enumerate().for_each(fill_col);
+
+    #[cfg(feature = "parallel")]
+    let par = Par::rayon(0);
+    #[cfg(not(feature = "parallel"))]
+    let par = Par::Seq;
+
+    let mut gram = MatMut::from_column_major_slice_mut(&mut gram_buf, n_items, n_items);
+    let req = cholesky_in_place_scratch::<f64>(n_items, par, Default::default()).or(inverse_scratch::<f64>(n_items, par));
+    let mut mem = MemBuffer::new(req);
+    let stack = MemStack::new(&mut mem);
+
+    cholesky_in_place(gram.as_mut(), Default::default(), par, stack, Default::default()).map_err(|_| {
+        Error::NumericalFailure("EASE Cholesky factorization failed: matrix is not positive definite".into())
+    })?;
+    let mut p_mat = Mat::<f64>::zeros(n_items, n_items);
+    inverse(p_mat.as_mut(), gram.as_ref(), par, stack);
     Ok(p_mat)
 }
 

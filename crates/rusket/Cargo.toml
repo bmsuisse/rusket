@@ -31,6 +31,7 @@ parallel = ["dep:rayon"]
 serde = ["dep:serde"]
 safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:bytemuck", "recommend"]
 arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "mining"]
+onnx = []
 full = [
     "mining",
     "recommend",
@@ -41,6 +42,7 @@ full = [
     "serde",
     "safetensors",
     "arrow",
+    "onnx",
 ]
 
 [dependencies]

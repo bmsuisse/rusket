@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from .export.factors import export_item_factors, export_user_factors
     from .export.faiss_ann import FAISSIndex, build_faiss_index
     from .export.hybrid_embedding import HybridEmbeddingIndex, fuse_embeddings
+    from .export.onnx import OnnxSession, export_onnx
+    from .export.semantic_ids import RQKMeans, SemanticIDTokenizer
     from .export.vector_export import export_multi_vectors, export_vectors
     from .integrations.cuda import check_cuda_available
     from .integrations.cuda import check_cuda_available as check_gpu_available
@@ -65,12 +67,14 @@ if TYPE_CHECKING:
     from .recommenders.als import ALS, eALS
     from .recommenders.bpr import BPR
     from .recommenders.content_based import ContentBased
+    from .recommenders.covisit import CoVisitation
     from .recommenders.ease import EASE
     from .recommenders.elsa import ELSA
     from .recommenders.fm import FM
     from .recommenders.gfcf import GFCF
     from .recommenders.hybrid import HybridRecommender
     from .recommenders.item_knn import ItemKNN
+    from .recommenders.lightfm import LightFM
     from .recommenders.lightgcn import LightGCN
     from .recommenders.nmf import NMF
     from .recommenders.popularity import PopularityRecommender
@@ -117,6 +121,7 @@ __all__ = [
     "ALS",
     "eALS",
     "BPR",
+    "CoVisitation",
     "EASE",
     "RP3Beta",
     "RP3beta",
@@ -128,7 +133,12 @@ __all__ = [
     "FPMC",
     "FM",
     "SVD",
+    "LightFM",
     "LightGCN",
+    "SemanticIDTokenizer",
+    "RQKMeans",
+    "export_onnx",
+    "OnnxSession",
     "SASRec",
     "BERT4Rec",
     "GRU4Rec",
@@ -228,6 +238,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "export_user_factors": (".export.factors", "export_user_factors"),
     "HybridEmbeddingIndex": (".export.hybrid_embedding", "HybridEmbeddingIndex"),
     "fuse_embeddings": (".export.hybrid_embedding", "fuse_embeddings"),
+    "export_onnx": (".export.onnx", "export_onnx"),
+    "OnnxSession": (".export.onnx", "OnnxSession"),
+    "SemanticIDTokenizer": (".export.semantic_ids", "SemanticIDTokenizer"),
+    "RQKMeans": (".export.semantic_ids", "RQKMeans"),
     "FAISSIndex": (".export.faiss_ann", "FAISSIndex"),
     "build_faiss_index": (".export.faiss_ann", "build_faiss_index"),
     "export_vectors": (".export.vector_export", "export_vectors"),
@@ -269,12 +283,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "eALS": (".recommenders.als", "eALS"),
     "BPR": (".recommenders.bpr", "BPR"),
     "ContentBased": (".recommenders.content_based", "ContentBased"),
+    "CoVisitation": (".recommenders.covisit", "CoVisitation"),
     "EASE": (".recommenders.ease", "EASE"),
     "ELSA": (".recommenders.elsa", "ELSA"),
     "FM": (".recommenders.fm", "FM"),
     "GFCF": (".recommenders.gfcf", "GFCF"),
     "HybridRecommender": (".recommenders.hybrid", "HybridRecommender"),
     "ItemKNN": (".recommenders.item_knn", "ItemKNN"),
+    "LightFM": (".recommenders.lightfm", "LightFM"),
     "LightGCN": (".recommenders.lightgcn", "LightGCN"),
     "NMF": (".recommenders.nmf", "NMF"),
     "PopularityRecommender": (".recommenders.popularity", "PopularityRecommender"),

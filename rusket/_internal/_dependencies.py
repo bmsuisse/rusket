@@ -42,6 +42,7 @@ def import_optional_dependency(
         "optuna": "optuna",
         "mlflow": "mlflow",
         "pyarrow": "pyarrow",
+        "onnxruntime": "onnxruntime",
     }
     install_name = install_mapping.get(package_name, package_name)
 

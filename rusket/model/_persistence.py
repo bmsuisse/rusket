@@ -95,7 +95,7 @@ def _save_portable(instance: Any, path: Path) -> None:
             attrs[key] = val
         elif hasattr(val, "to_json_str") and callable(val.to_json_str):
             filename = f"rust_model_{key}.json"
-            (path / filename).write_text(val.to_json_str(), encoding="utf-8")
+            (path / filename).write_text(str(val.to_json_str()), encoding="utf-8")
             rust_models[key] = {"class": type(val).__name__, "file": filename}
         else:
             skipped.append(key)
@@ -187,6 +187,12 @@ def _resolve_rusket_class(module_name: str, saved_cls_name: str) -> type:
 
 class PersistenceMixin:
     """Mixin providing ``save``/``load`` for rusket models (portable ``.rusket`` or pickle)."""
+
+    def export_onnx(self, path: str | Path, **kwargs: Any) -> Path:
+        """Export this fitted model to a standard ONNX opset-17 file (zero dependencies)."""
+        from ..export.onnx import export_onnx as _export_onnx
+
+        return _export_onnx(self, path, **kwargs)
 
     def save(self, path: str | Path) -> None:
         """Save the model to disk.

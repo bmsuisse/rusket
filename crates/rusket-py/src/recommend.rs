@@ -321,7 +321,7 @@ pub fn bpr_fit_implicit<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (indptr, indices, data, n_items, regularization))]
+#[pyo3(signature = (indptr, indices, data, n_items, regularization, diag_max = None, content_prior = None, delta = 0.0))]
 pub fn ease_fit<'py>(
     py: Python<'py>,
     indptr: PyReadonlyArray1<'py, i64>,
@@ -329,6 +329,9 @@ pub fn ease_fit<'py>(
     data: PyReadonlyArray1<'py, f32>,
     n_items: usize,
     regularization: f32,
+    diag_max: Option<f32>,
+    content_prior: Option<PyReadonlyArray2<'py, f32>>,
+    delta: f32,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let ip = slice1(&indptr, "indptr")?;
     let n_users = ip.len().saturating_sub(1);
@@ -340,8 +343,15 @@ pub fn ease_fit<'py>(
         n_items,
     )
     .into_py_result()?;
+    let prior_slice = content_prior.as_ref().map(|p| slice2(p, "content_prior")).transpose()?;
     let model = py
-        .detach(|| Ease::new().regularization(regularization).fit(&view))
+        .detach(|| {
+            let builder = Ease::new().regularization(regularization).diag_max(diag_max);
+            match prior_slice {
+                Some(prior) => builder.fit_with_prior(&view, prior, delta),
+                None => builder.fit(&view),
+            }
+        })
         .into_py_result()?;
     mat2(py, model.weights, n_items, n_items)
 }

@@ -53,6 +53,8 @@ class EASE(ImplicitRecommender):
     def __init__(
         self,
         regularization: float = 500.0,
+        diag_max: float | None = None,
+        delta: float = 0.0,
         verbose: int = 0,
         use_cuda: bool | None = None,
         **kwargs: Any,
@@ -60,6 +62,8 @@ class EASE(ImplicitRecommender):
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
         super().__init__(data=None, **kwargs)
         self.regularization = float(regularization)
+        self.diag_max = float(diag_max) if diag_max is not None else None
+        self.delta = float(delta)
         self.verbose = verbose
         from .._internal._config import _resolve_cuda
 
@@ -77,9 +81,15 @@ class EASE(ImplicitRecommender):
         self.fitted: bool = False
 
     def __repr__(self) -> str:
-        return f"EASE(regularization={self.regularization})"
+        return f"EASE(regularization={self.regularization}, diag_max={self.diag_max}, delta={self.delta})"
 
-    def fit(self, interactions: Any = None, max_memory_gb: float = _EASE_DEFAULT_MAX_MEMORY_GB) -> EASE:
+    def fit(
+        self,
+        interactions: Any = None,
+        max_memory_gb: float = _EASE_DEFAULT_MAX_MEMORY_GB,
+        content_prior: Any = None,
+        delta: float | None = None,
+    ) -> EASE:
         """Fit the model to the user-item interaction matrix (Rust-accelerated).
 
         Parameters
@@ -142,12 +152,20 @@ class EASE(ImplicitRecommender):
         if self.verbose:
             print(f"EASE fitting {n_items} items via Rust (Cholesky)...")
 
+        eff_delta = float(self.delta if delta is None else delta)
+        prior_arr = None
+        if content_prior is not None:
+            prior_arr = np.ascontiguousarray(content_prior, dtype=np.float32)
+
         self.item_weights = _rust.ease_fit(
             indptr,
             indices,
             data,
             n_items,
             float(self.regularization),
+            self.diag_max,
+            prior_arr,
+            eff_delta,
         )
 
         self._n_users = n_users

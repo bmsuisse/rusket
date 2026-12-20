@@ -118,6 +118,23 @@ impl PyGru4RecModel {
         mat2(py, self.inner.context_embeddings().to_vec(), rows, d)
     }
 
+    /// Export this GRU4Rec model directly to an ONNX opset-17 file.
+    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
+        let (model_bytes, ext_bytes) = rusket::onnx::export_gru4rec_onnx(&self.inner).into_py_result()?;
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        }
+        std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        if !ext_bytes.is_empty() {
+            std::fs::write(format!("{path}.data"), &ext_bytes)
+                .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Serialize model state to a UTF-8 JSON string for portable `.rusket` persistence.
     pub fn to_json_str(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner)

@@ -430,6 +430,19 @@ impl PySasRecModel {
         Ok(Some(mat2(py, slice.to_vec(), max_t, d)?))
     }
 
+    /// Export this SASRec model directly to an ONNX opset-17 file.
+    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
+        let (model_bytes, _) = rusket::onnx::export_sasrec_onnx(&self.inner).into_py_result()?;
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        }
+        std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        Ok(())
+    }
+
     /// Serialize model state to JSON bytes for Python pickle compatibility.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = serde_json::to_vec(&self.inner)
@@ -545,6 +558,19 @@ impl PyBert4RecModel {
         let d = self.inner.factors();
         let max_seq = self.inner.max_seq();
         mat2(py, self.inner.position_embeddings().to_vec(), max_seq, d)
+    }
+
+    /// Export this BERT4Rec model directly to an ONNX opset-17 file.
+    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
+        let (model_bytes, _) = rusket::onnx::export_bert4rec_onnx(&self.inner).into_py_result()?;
+        let p = std::path::Path::new(path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        }
+        std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        Ok(())
     }
 
     /// Serialize model state to JSON bytes for Python pickle compatibility.

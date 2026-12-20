@@ -12,9 +12,11 @@ mod errors;
 mod evaluation;
 mod mining;
 mod next_item;
+mod onnx;
 mod recommend;
 mod sequential;
 mod sota_recommend;
+mod sota_v3;
 
 /// Extension module entry point.
 ///
@@ -104,6 +106,23 @@ fn _rusket(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<next_item::PyTransitionModel>()?;
     m.add_function(wrap_pyfunction!(next_item::gru4rec_fit_model, m)?)?;
     m.add_function(wrap_pyfunction!(next_item::transition_fit_model, m)?)?;
+
+    // SOTA v3 (CoVisitation, LightFM, RQ-KMeans Semantic IDs)
+    m.add_class::<sota_v3::PyCoVisitationModel>()?;
+    m.add_function(wrap_pyfunction!(sota_v3::covisit_fit_model, m)?)?;
+    m.add_function(wrap_pyfunction!(sota_v3::lightfm_fit, m)?)?;
+    m.add_class::<sota_v3::PyRqKMeansModel>()?;
+    m.add_function(wrap_pyfunction!(sota_v3::rq_kmeans_fit, m)?)?;
+
+    // Zero-dependency ONNX exporter
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_mf, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_elsa, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_sansa, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_gfcf, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_fm, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_fpmc, m)?)?;
+    m.add_function(wrap_pyfunction!(onnx::onnx_export_pca, m)?)?;
 
     // Evaluation
     m.add_function(wrap_pyfunction!(evaluation::ndcg_at_k, m)?)?;

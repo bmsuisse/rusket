@@ -229,6 +229,9 @@ def ease_fit(
     data: npt.NDArray[np.float32],
     n_items: int,
     regularization: float,
+    diag_max: float | None = None,
+    content_prior: npt.NDArray[np.float32] | None = None,
+    delta: float = 0.0,
 ) -> npt.NDArray[np.float32]: ...
 def ease_recommend_items(
     weights: npt.NDArray[np.float32],
@@ -1089,3 +1092,144 @@ def transition_fit_model(
     boost_profiles: list[tuple[float, int, list[str | None]]] | None = None,
     active_items: list[int] | None = None,
 ) -> NextItemTransitionModel: ...
+
+# ── SOTA v3 (CoVisitation, LightFM, RQ-KMeans) ──────────────────────────────
+
+class CoVisitationModel:
+    def recommend_items(
+        self,
+        history_items: list[int],
+        k: int,
+        history_times: list[float] | None = None,
+        history_events: list[int] | None = None,
+        exclude_seen: bool = True,
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def recommend_batch(
+        self,
+        histories: list[list[int]],
+        k: int,
+        exclude_seen: bool = True,
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def similar_items(self, item_id: int, k: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def csr(
+        self,
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32], int]: ...
+    def n_items(self) -> int: ...
+    def nnz(self) -> int: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> CoVisitationModel: ...
+
+def covisit_fit_model(
+    session_items: list[list[int]],
+    n_items: int,
+    session_times: list[list[float]] | None = None,
+    session_events: list[list[int]] | None = None,
+    max_time_gap: float = 86400.0,
+    time_decay: str = "inverse",
+    time_decay_tau: float = 3600.0,
+    recency_half_life: float = 0.0,
+    alpha: float = 0.5,
+    beta: float = 0.5,
+    top_k_neighbors: int = 50,
+    max_session_len: int = 50,
+    symmetric: bool = False,
+    event_weights: list[tuple[int, int, float]] | None = None,
+) -> CoVisitationModel: ...
+def lightfm_fit(
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
+    n_users: int,
+    n_items: int,
+    factors: int = 32,
+    loss: str = "warp",
+    learning_rate: float = 0.05,
+    user_alpha: float = 0.0,
+    item_alpha: float = 0.0,
+    max_sampled: int = 10,
+    epochs: int = 20,
+    seed: int = 42,
+    uf_indptr: npt.NDArray[np.int64] | None = None,
+    uf_indices: npt.NDArray[np.int32] | None = None,
+    uf_data: npt.NDArray[np.float32] | None = None,
+    n_user_features: int = 0,
+    if_indptr: npt.NDArray[np.int64] | None = None,
+    if_indices: npt.NDArray[np.int32] | None = None,
+    if_data: npt.NDArray[np.float32] | None = None,
+    n_item_features: int = 0,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+]: ...
+
+class RqKMeansModel:
+    def encode(self, embeddings: npt.NDArray[np.float32]) -> npt.NDArray[np.int32]: ...
+    def encode_unique(self, embeddings: npt.NDArray[np.float32]) -> npt.NDArray[np.int32]: ...
+    def decode(self, codes: npt.NDArray[np.int32]) -> npt.NDArray[np.float32]: ...
+    def reconstruction_error(self, embeddings: npt.NDArray[np.float32]) -> float: ...
+    def codebooks(self) -> list[npt.NDArray[np.float32]]: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> RqKMeansModel: ...
+
+def rq_kmeans_fit(
+    embeddings: npt.NDArray[np.float32],
+    n_levels: int = 3,
+    codebook_size: int = 256,
+    max_iter: int = 25,
+    projected: bool = True,
+    deduplicate: bool = False,
+    seed: int = 42,
+) -> RqKMeansModel: ...
+
+# ── ONNX Export ─────────────────────────────────────────────────────────────
+
+def onnx_export_mf(
+    path: str,
+    model_type: str,
+    user_factors: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    global_bias: float | None = None,
+    user_biases: npt.NDArray[np.float32] | None = None,
+    item_biases: npt.NDArray[np.float32] | None = None,
+) -> None: ...
+def onnx_export_linear(path: str, model_type: str, weights: npt.NDArray[np.float32]) -> None: ...
+def onnx_export_elsa(path: str, factors: npt.NDArray[np.float32]) -> None: ...
+def onnx_export_sansa(
+    path: str,
+    w1: npt.NDArray[np.float32],
+    w2: npt.NDArray[np.float32],
+    diag_inv: npt.NDArray[np.float32],
+) -> None: ...
+def onnx_export_gfcf(
+    path: str,
+    item_norm: npt.NDArray[np.float32],
+    alpha: float,
+    a_norm_dense: npt.NDArray[np.float32] | None = None,
+    v_k: npt.NDArray[np.float32] | None = None,
+) -> None: ...
+def onnx_export_fm(
+    path: str,
+    w0: float,
+    w: npt.NDArray[np.float32],
+    v: npt.NDArray[np.float32],
+) -> None: ...
+def onnx_export_fpmc(
+    path: str,
+    v_ui: npt.NDArray[np.float32],
+    v_iu: npt.NDArray[np.float32],
+    v_il: npt.NDArray[np.float32],
+    v_li: npt.NDArray[np.float32],
+) -> None: ...
+def onnx_export_pca(
+    path: str,
+    mean: npt.NDArray[np.float32],
+    components: npt.NDArray[np.float32],
+) -> None: ...

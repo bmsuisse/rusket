@@ -1207,6 +1207,31 @@ impl Gru4RecModel {
     pub fn context_embeddings(&self) -> &[f32] {
         &self.context_emb
     }
+
+    /// Borrow all GRU weight matrices and bias vectors:
+    /// `(w_ir, w_iz, w_in, w_hr, w_hz, w_hn, b_ir, b_iz, b_in, b_hr, b_hz, b_hn)`.
+    #[allow(clippy::type_complexity)]
+    pub fn gru_weights(
+        &self,
+    ) -> (
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+        &[f32],
+    ) {
+        (
+            &self.w_ir, &self.w_iz, &self.w_in, &self.w_hr, &self.w_hz, &self.w_hn, &self.b_ir, &self.b_iz, &self.b_in,
+            &self.b_hr, &self.b_hz, &self.b_hn,
+        )
+    }
 }
 
 #[cfg(test)]
