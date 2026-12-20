@@ -5731,6 +5731,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+### ⚡ Performance
+
+- optimize PCA, ELSA, BPR, EASE, ALS, ItemKNN, and GRU4Rec
+
 ### 🐛 Bug Fixes
 
 - resolve all 8 Codex BMS code review findings

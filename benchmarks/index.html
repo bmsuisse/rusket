@@ -1393,10 +1393,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#ecosystem-benchmarks-v030-macos-272-arm64-python-31318" class="md-nav__link">
+  <a href="#ecosystem-benchmarks-v032-macos-272-arm64-python-31318" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Ecosystem Benchmarks (v0.3.0, macOS-27.2 arm64, Python 3.13.18)
+        Ecosystem Benchmarks (v0.3.2, macOS-27.2 arm64, Python 3.13.18)
       
     </span>
   </a>
@@ -1712,10 +1712,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#ecosystem-benchmarks-v030-macos-272-arm64-python-31318" class="md-nav__link">
+  <a href="#ecosystem-benchmarks-v032-macos-272-arm64-python-31318" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Ecosystem Benchmarks (v0.3.0, macOS-27.2 arm64, Python 3.13.18)
+        Ecosystem Benchmarks (v0.3.2, macOS-27.2 arm64, Python 3.13.18)
       
     </span>
   </a>
@@ -1888,7 +1888,7 @@
 </table>
 <p>See <a href="https://github.com/bmsuisse/rusket/tree/main/benchmarks"><code>benchmarks/README.md</code></a> for reproduction instructions.</p>
 <hr />
-<h2 id="ecosystem-benchmarks-v030-macos-272-arm64-python-31318">Ecosystem Benchmarks (<code>v0.3.0</code>, macOS-27.2 <code>arm64</code>, Python <code>3.13.18</code>)<a class="headerlink" href="#ecosystem-benchmarks-v030-macos-272-arm64-python-31318" title="Permanent link">&para;</a></h2>
+<h2 id="ecosystem-benchmarks-v032-macos-272-arm64-python-31318">Ecosystem Benchmarks (<code>v0.3.2</code>, macOS-27.2 <code>arm64</code>, Python <code>3.13.18</code>)<a class="headerlink" href="#ecosystem-benchmarks-v032-macos-272-arm64-python-31318" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
 <tr>
@@ -1901,49 +1901,73 @@
 <tbody>
 <tr>
 <td>ALS fit (<code>4k × 2k</code>, <code>64f</code>, <code>15it</code>, <code>cg=5</code>)</td>
-<td style="text-align: right;"><strong>64.6 ms</strong></td>
-<td style="text-align: right;"><code>implicit</code> 316.6 ms</td>
-<td style="text-align: right;"><strong>4.9×</strong></td>
+<td style="text-align: right;"><strong>61.8 ms</strong></td>
+<td style="text-align: right;"><code>implicit</code> 428.3 ms</td>
+<td style="text-align: right;"><strong>6.9×</strong></td>
 </tr>
 <tr>
 <td>ALS fit (<code>4k × 2k</code>, <code>64f</code>, <code>15it</code>, <code>cg=3</code>)</td>
-<td style="text-align: right;"><strong>49.7 ms</strong></td>
-<td style="text-align: right;"><code>implicit</code> 316.6 ms</td>
-<td style="text-align: right;"><strong>6.4×</strong></td>
+<td style="text-align: right;"><strong>42.2 ms</strong></td>
+<td style="text-align: right;"><code>implicit</code> 428.3 ms</td>
+<td style="text-align: right;"><strong>10.1×</strong></td>
 </tr>
 <tr>
 <td>BPR fit (<code>4k × 2k</code>, <code>64f</code>, <code>20it</code>)</td>
-<td style="text-align: right;"><strong>112.2 ms</strong></td>
-<td style="text-align: right;"><code>implicit</code> 121.0 ms</td>
-<td style="text-align: right;"><strong>1.1×</strong></td>
+<td style="text-align: right;"><strong>59.8 ms</strong></td>
+<td style="text-align: right;"><code>implicit</code> 115.7 ms</td>
+<td style="text-align: right;"><strong>1.9×</strong></td>
 </tr>
 <tr>
 <td>ItemKNN (<code>4k × 2k</code>, <code>k=50</code>, <code>cosine</code>)</td>
-<td style="text-align: right;"><strong>3.2 ms</strong></td>
-<td style="text-align: right;"><code>implicit</code> 28.9 ms</td>
-<td style="text-align: right;"><strong>8.9×</strong></td>
+<td style="text-align: right;"><strong>2.9 ms</strong></td>
+<td style="text-align: right;"><code>implicit</code> 27.8 ms</td>
+<td style="text-align: right;"><strong>9.5×</strong></td>
 </tr>
 <tr>
 <td>EASE fit (<code>1.5k × 1k</code>)</td>
-<td style="text-align: right;"><strong>8.0 ms</strong></td>
-<td style="text-align: right;">NumPy/LAPACK 12.4 ms</td>
-<td style="text-align: right;"><strong>1.5×</strong></td>
+<td style="text-align: right;"><strong>4.3 ms</strong></td>
+<td style="text-align: right;">NumPy/LAPACK 12.6 ms</td>
+<td style="text-align: right;"><strong>3.0×</strong></td>
 </tr>
 <tr>
 <td>FP-Growth (<code>20k × 100</code>)</td>
-<td style="text-align: right;"><strong>5.3 ms</strong></td>
-<td style="text-align: right;"><code>mlxtend</code> 76.8 ms</td>
-<td style="text-align: right;"><strong>14.4×</strong></td>
+<td style="text-align: right;"><strong>5.6 ms</strong></td>
+<td style="text-align: right;"><code>mlxtend</code> 70.9 ms</td>
+<td style="text-align: right;"><strong>12.6×</strong></td>
+</tr>
+<tr>
+<td>PCA (<code>10k × 64 → 16</code>)</td>
+<td style="text-align: right;"><strong>0.27 ms</strong></td>
+<td style="text-align: right;"><code>scikit-learn</code> 0.45 ms</td>
+<td style="text-align: right;"><strong>1.6×</strong></td>
 </tr>
 <tr>
 <td>PCA (<code>10k × 128 → 16</code>)</td>
-<td style="text-align: right;">1.8 ms</td>
-<td style="text-align: right;"><code>scikit-learn</code> <strong>1.1 ms</strong></td>
-<td style="text-align: right;">0.6×</td>
+<td style="text-align: right;"><strong>1.05 ms</strong></td>
+<td style="text-align: right;"><code>scikit-learn</code> 1.07 ms</td>
+<td style="text-align: right;"><strong>1.02×</strong></td>
+</tr>
+<tr>
+<td>PCA (<code>50k × 128 → 16</code>)</td>
+<td style="text-align: right;"><strong>2.35 ms</strong></td>
+<td style="text-align: right;"><code>scikit-learn</code> 2.77 ms</td>
+<td style="text-align: right;"><strong>1.18×</strong></td>
+</tr>
+<tr>
+<td>PCA (<code>10k × 512 → 16</code>)</td>
+<td style="text-align: right;"><strong>14.53 ms</strong></td>
+<td style="text-align: right;"><code>scikit-learn</code> 15.85 ms</td>
+<td style="text-align: right;"><strong>1.09×</strong></td>
+</tr>
+<tr>
+<td>ELSA fit (<code>4k × 2k</code>, <code>64f</code>, <code>5it</code>)</td>
+<td style="text-align: right;"><strong>14.2 ms</strong></td>
+<td style="text-align: right;">prior <code>v0.3.1</code> 149.1 ms</td>
+<td style="text-align: right;"><strong>10.5×</strong></td>
 </tr>
 <tr>
 <td>Inference (64 users batch)</td>
-<td style="text-align: right;">Native Rust 1.69 ms</td>
+<td style="text-align: right;">Native Rust 1.64 ms</td>
 <td style="text-align: right;">ONNX Runtime <strong>0.03 ms</strong></td>
 <td style="text-align: right;">—</td>
 </tr>
