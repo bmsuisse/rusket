@@ -32,7 +32,7 @@
 
 > **⚠️ Note:** `rusket` is currently under heavy construction. The API will probably change in upcoming versions.
 
-**rusket** is a modern, Rust-powered library for Market Basket Analysis and Recommender Engines. It delivers significant speed-ups and lower memory usage compared to traditional Python implementations, while natively supporting Pandas, Polars, and Spark out of the box.
+**rusket** is a modern, Rust-powered library for Market Basket Analysis and Recommender Engines. It delivers significant speed-ups and lower memory usage compared to traditional Python implementations, while natively supporting Pandas, Polars, DuckDB, and Spark out of the box.
 
 **Zero runtime dependencies.** No TensorFlow, no PyTorch, no JVM — just `pip install rusket` and go. The entire engine is compiled Rust, distributed as a single ~3 MB wheel.
 
@@ -51,7 +51,7 @@ It features Collaborative Filtering (**ALS**, **BPR**, **SVD**, **LightGCN**, **
 | **Recommender API** | ✅ Hybrid Engine + i2i Similarity | ✅ | ✅ | ✅ (ALS only) |
 | **Graph & Embeddings** | ✅ NetworkX Export, Vector DB Export | ❌ | ❌ | ❌ |
 | **OOP class API** | ✅ `ALS.from_transactions(df).fit()` | ✅ | ✅ | ✅ |
-| **Pandas / Polars / Spark** | ✅ / ✅ / ✅ | ✅ / ❌ / ❌ | ❌ / ❌ / ❌ | ❌ / ❌ / ✅ |
+| **Pandas / Polars / DuckDB / Spark** | ✅ / ✅ / ✅ / ✅ | ✅ / ❌ / ❌ / ❌ | ❌ / ❌ / ❌ / ❌ | ❌ / ❌ / ❌ / ✅ |
 | **Parallel execution** | ✅ Rayon work-stealing | ✅ TF/PyTorch threads | ✅ OpenMP | ✅ Spark Cluster |
 | **Memory** | Low (native Rust buffers) | High (TF/PyTorch graphs) | Low (C++ arrays) | High (JVM overhead) |
 
@@ -68,6 +68,9 @@ uv add rusket
 **Optional extras:**
 
 ```bash
+# DuckDB support (zero-copy Arrow PyCapsule interop)
+pip install "rusket[duckdb]"
+
 # Polars support
 pip install "rusket[polars]"
 
@@ -194,6 +197,70 @@ print(
 
 > **How it works under the hood:**  
 > Polars → Arrow buffer → `np.uint8` (zero-copy) → Rust `fpgrowth_from_dense`
+
+---
+
+### 🦆 DuckDB Input — Zero-Copy SQL ↔ Rust
+
+`rusket` integrates directly with [DuckDB](https://duckdb.org/) via the **Arrow PyCapsule** interface (`__arrow_c_stream__`) in **both directions** — streaming SQL results straight into Rust and exposing recommendations back as a SQL-queryable `rusket.Table` without materializing Pandas DataFrames.
+
+#### 1. Streaming Pattern Mining
+
+```python
+import duckdb
+import rusket
+
+con = duckdb.connect("retail.duckdb")
+item_names = [r[0] for r in con.execute("SELECT item_id FROM products ORDER BY item_idx").fetchall()]
+
+# Stream (txn_id, item_idx) directly from DuckDB SQL into Rust
+freq = rusket.mine_duckdb(
+    con,
+    "SELECT txn_id, item_idx FROM orders",
+    n_items=len(item_names),
+    txn_col="txn_id",
+    item_col="item_idx",
+    min_support=0.02,
+    max_len=3,
+    method="eclat",
+    column_names=item_names,
+)
+rules = rusket.association_rules(freq, num_itemsets=10_000, metric="confidence", min_threshold=0.6)
+```
+
+#### 2. End-to-End Recommender Round-Trip
+
+```python
+import duckdb
+import rusket
+
+con = duckdb.connect("retail.duckdb")
+
+# 1. Stream SQL results straight into Rust (zero-copy Arrow PyCapsule)
+model = rusket.RP3Beta.from_transactions(
+    con.sql("SELECT user_id, item_id, weight FROM orders"),
+    user_col="user_id",
+    item_col="item_id",
+    rating_col="weight",
+).fit()
+
+# 2. Score users into a zero-copy Arrow-compatible rusket.Table
+recs = model.recommend_table(n=5, exclude_seen=True)
+
+# 3. Query & JOIN recommendations directly back in DuckDB SQL
+con.sql("""
+    SELECT r.user_id, r.item_id, p.category, ROUND(r.score, 4) AS score
+    FROM recs r
+    JOIN products p USING (item_id)
+    ORDER BY r.user_id, r.score DESC
+""").show()
+```
+
+`ALS`, `EASE`, `SANSA`, `FPMiner.add_arrow_stream(con.sql(...))`, and `rusket.from_transactions_csr(con.sql(...))` work the same way.
+
+> **How it works under the hood:**  
+> `DuckDBPyRelation` → `__arrow_c_stream__` → Rust CSR / `FPMiner` → `recommend_table()` → `__arrow_c_stream__` → DuckDB SQL  
+> See [`examples/16_duckdb_integration.py`](examples/16_duckdb_integration.py) and [`docs/streaming.md`](docs/streaming.md) for all 5 DuckDB workflows.
 
 ---
 
@@ -1022,6 +1089,7 @@ pandas dense         ──► np.uint8 array (C-contiguous)  ──► Rust fpg
 pandas Arrow backend ──► Arrow → np.uint8 (zero-copy)   ──► Rust fpgrowth_from_dense
 pandas sparse        ──► CSR int32 arrays               ──► Rust fpgrowth_from_csr
 polars               ──► Arrow → np.uint8 (zero-copy)   ──► Rust fpgrowth_from_dense
+duckdb relation      ──► __arrow_c_stream__ (zero-copy) ──► Rust CSR / FPMiner ──► rusket.Table ──► DuckDB SQL
 numpy ndarray        ──► np.uint8 (C-contiguous)        ──► Rust fpgrowth_from_dense
 ```
 
@@ -1084,6 +1152,9 @@ uv run python examples/04_sparse_input.py
 
 # Large-scale mining (100k+ rows)
 uv run python examples/05_large_scale.py
+
+# Direct DuckDB SQL <-> Rust integration
+uv run python examples/16_duckdb_integration.py
 
 ```
 
