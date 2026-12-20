@@ -4768,6 +4768,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - pin Java 17 and PYSPARK_PYTHON for PySpark 4.1 on ubuntu-latest
 - pass --find-interpreter for Linux/musllinux wheels and bump setup-java@v5
 - shorten collaborative-filtering keyword to fit crates.io 20-char limit
+- match _duckdb module name in to_dataframe() for Linux wheels
 
 ### 📖 Documentation
 
