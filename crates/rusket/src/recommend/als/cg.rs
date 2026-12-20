@@ -83,9 +83,7 @@ pub(crate) fn solve_one_side_cg(
             }
 
             let apply_a = |v: &[f32], dst: &mut [f32]| {
-                for (a, d) in dst.iter_mut().enumerate() {
-                    *d = simd::dot(&gram_f32[a * k..(a + 1) * k], v);
-                }
+                gram_matvec_f32(&gram_f32, v, dst, k);
                 for (local, idx) in (start..end).enumerate() {
                     let w = w_vec[local];
                     if w == 0.0 {
@@ -148,4 +146,46 @@ pub(crate) fn solve_one_side_cg(
     out.chunks_mut(k).enumerate().for_each(solve_row);
 
     Ok(())
+}
+
+/// 4-row-tiled GEMV `dst = gram * v` in `f32` so `v` stays hot in registers across 4 rows.
+#[inline]
+fn gram_matvec_f32(gram: &[f32], v: &[f32], dst: &mut [f32], k: usize) {
+    let mut a = 0usize;
+    while a + 4 <= k {
+        let r0 = &gram[a * k..(a + 1) * k];
+        let r1 = &gram[(a + 1) * k..(a + 2) * k];
+        let r2 = &gram[(a + 2) * k..(a + 3) * k];
+        let r3 = &gram[(a + 3) * k..(a + 4) * k];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut f = 0usize;
+        while f + 4 <= k {
+            let v0 = v[f];
+            let v1 = v[f + 1];
+            let v2 = v[f + 2];
+            let v3 = v[f + 3];
+            s0 += r0[f] * v0 + r0[f + 1] * v1 + r0[f + 2] * v2 + r0[f + 3] * v3;
+            s1 += r1[f] * v0 + r1[f + 1] * v1 + r1[f + 2] * v2 + r1[f + 3] * v3;
+            s2 += r2[f] * v0 + r2[f + 1] * v1 + r2[f + 2] * v2 + r2[f + 3] * v3;
+            s3 += r3[f] * v0 + r3[f + 1] * v1 + r3[f + 2] * v2 + r3[f + 3] * v3;
+            f += 4;
+        }
+        while f < k {
+            let vf = v[f];
+            s0 += r0[f] * vf;
+            s1 += r1[f] * vf;
+            s2 += r2[f] * vf;
+            s3 += r3[f] * vf;
+            f += 1;
+        }
+        dst[a] = s0;
+        dst[a + 1] = s1;
+        dst[a + 2] = s2;
+        dst[a + 3] = s3;
+        a += 4;
+    }
+    while a < k {
+        dst[a] = simd::dot(&gram[a * k..(a + 1) * k], v);
+        a += 1;
+    }
 }

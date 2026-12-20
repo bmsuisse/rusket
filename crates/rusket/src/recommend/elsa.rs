@@ -11,7 +11,7 @@
 //! time via `score(u) = A (A^T x_u) - x_u`.
 
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, Par};
+use faer::{Accum, MatMut, MatRef, Par};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -118,18 +118,16 @@ impl Elsa {
         let ix = interactions.indices();
         let dt = interactions.data();
 
-        // Initialize item embedding matrix A (n_items x rank) deterministically.
+        // Initialize item embedding matrix A (n_items x rank, row-major) deterministically.
         let mut rng = XorShift64::new(self.seed);
-        let mut a = Mat::<f32>::zeros(n_items, rank);
-        for i in 0..n_items {
-            for r in 0..rank {
-                a[(i, r)] = rng.next_f32() * 2.0 - 1.0;
-            }
+        let total = n_items * rank;
+        let mut a = vec![0.0f32; total];
+        for v in &mut a {
+            *v = rng.next_f32() * 2.0 - 1.0;
         }
-        normalize_rows_f32(&mut a);
+        normalize_rows_slice(&mut a, rank);
 
         // Adam first and second moment buffers (n_items x rank, row-major).
-        let total = n_items * rank;
         let mut m1 = vec![0.0f32; total];
         let mut m2 = vec![0.0f32; total];
         let beta1 = 0.9f32;
@@ -151,7 +149,7 @@ impl Elsa {
         let mut order: Vec<usize> = (0..n_users).filter(|&u| user_inv_norm[u] > 0.0).collect();
         if order.is_empty() {
             return Ok(ElsaModel {
-                factors: mat_to_row_major(&a),
+                factors: a,
                 n_items,
                 n_factors: rank,
             });
@@ -163,10 +161,11 @@ impl Elsa {
         let par = Par::Seq;
 
         let bs_max = self.batch_size.min(order.len());
-        let mut grad = Mat::<f32>::zeros(n_items, rank);
-        let mut z = Mat::<f32>::zeros(bs_max, rank);
-        let mut r_mat = Mat::<f32>::zeros(bs_max, n_items);
-        let mut ra = Mat::<f32>::zeros(bs_max, rank);
+        let mut grad = vec![0.0f32; total];
+        let mut z = vec![0.0f32; bs_max * rank];
+        let mut t_buf = vec![0.0f32; bs_max * rank];
+        let mut g_a = vec![0.0f32; rank * rank];
+        let mut g_z = vec![0.0f32; rank * rank];
 
         for _epoch in 0..self.iterations {
             rng.shuffle(&mut order);
@@ -174,12 +173,12 @@ impl Elsa {
             for chunk in order.chunks(self.batch_size) {
                 let bs = chunk.len();
                 let inv_bs = 1.0 / bs as f32;
+                let z_slice = &mut z[..bs * rank];
+                let t_slice = &mut t_buf[..bs * rank];
 
-                // 1. Z = X_B * A  (bs x rank) via sparse row accumulation.
-                for b in 0..bs {
-                    for k in 0..rank {
-                        z[(b, k)] = 0.0;
-                    }
+                // 1. Z = X_B * A  (bs x rank) via parallel sparse row accumulation.
+                let build_z = |(b, z_row): (usize, &mut [f32])| {
+                    z_row.fill(0.0);
                     let u = chunk[b];
                     let norm = user_inv_norm[u];
                     let s = ip[u] as usize;
@@ -187,122 +186,119 @@ impl Elsa {
                     for pos in s..e {
                         let item = ix[pos] as usize;
                         let val = dt[pos] * norm;
-                        for k in 0..rank {
-                            z[(b, k)] += val * a[(item, k)];
-                        }
+                        simd::axpy(val, &a[item * rank..(item + 1) * rank], z_row);
                     }
-                }
+                };
+                #[cfg(feature = "parallel")]
+                z_slice.par_chunks_exact_mut(rank).enumerate().for_each(build_z);
+                #[cfg(not(feature = "parallel"))]
+                z_slice.chunks_exact_mut(rank).enumerate().for_each(build_z);
 
-                // 2. R = Z * A^T - 2 * X_B  (bs x n_items)
-                //    Because diag(A A^T) = 1, X_hat - X_B = X_B(A A^T - I) - X_B = Z A^T - 2 X_B.
-                let z_view = z.as_ref().subrows(0, bs);
-                let mut r_view = r_mat.as_mut().subrows_mut(0, bs);
-                matmul(r_view.as_mut(), Accum::Replace, z_view, a.transpose(), 1.0, par);
-                for b in 0..bs {
-                    let u = chunk[b];
+                // Algebraic identity eliminating the dense (bs x n_items) residual matrix:
+                //   R^T Z + X_B^T (R A) = A (Z^T Z) + X_B^T (Z (A^T A - 4 I))
+                // Complexity drops from O(bs * n_items * rank) to O(nnz_batch * rank + (bs + n_items) * rank^2).
+                let a_ref = MatRef::from_row_major_slice(&a, n_items, rank);
+                let z_ref = MatRef::from_row_major_slice(z_slice, bs, rank);
+
+                // 2. G_A = A^T A - 4 I  and  G_Z = Z^T Z  (rank x rank)
+                let mut g_a_mat = MatMut::from_row_major_slice_mut(&mut g_a, rank, rank);
+                matmul(g_a_mat.as_mut(), Accum::Replace, a_ref.transpose(), a_ref, 1.0f32, par);
+                for k in 0..rank {
+                    g_a[k * rank + k] -= 4.0;
+                }
+                let mut g_z_mat = MatMut::from_row_major_slice_mut(&mut g_z, rank, rank);
+                matmul(g_z_mat.as_mut(), Accum::Replace, z_ref.transpose(), z_ref, 1.0f32, par);
+
+                // 3. T = Z * G_A  (bs x rank)  and  grad = inv_bs * (A * G_Z)  (n_items x rank)
+                let g_a_ref = MatRef::from_row_major_slice(&g_a, rank, rank);
+                let mut t_mat = MatMut::from_row_major_slice_mut(t_slice, bs, rank);
+                matmul(t_mat.as_mut(), Accum::Replace, z_ref, g_a_ref, 1.0f32, par);
+
+                let g_z_ref = MatRef::from_row_major_slice(&g_z, rank, rank);
+                let mut grad_mat = MatMut::from_row_major_slice_mut(&mut grad, n_items, rank);
+                matmul(grad_mat.as_mut(), Accum::Replace, a_ref, g_z_ref, inv_bs, par);
+
+                // 4. Sparse accumulation: grad += inv_bs * X_B^T * T
+                for (b, &u) in chunk.iter().enumerate() {
                     let norm = user_inv_norm[u];
                     let s = ip[u] as usize;
                     let e = ip[u + 1] as usize;
-                    for pos in s..e {
-                        let item = ix[pos] as usize;
-                        r_view[(b, item)] -= 2.0 * dt[pos] * norm;
-                    }
-                }
-
-                // 3. grad = (R^T * Z + X_B^T * (R * A)) / bs
-                matmul(
-                    grad.as_mut(),
-                    Accum::Replace,
-                    r_view.as_ref().transpose(),
-                    z_view,
-                    inv_bs,
-                    par,
-                );
-                let mut ra_view = ra.as_mut().subrows_mut(0, bs);
-                matmul(ra_view.as_mut(), Accum::Replace, r_view.as_ref(), a.as_ref(), 1.0, par);
-                for b in 0..bs {
-                    let u = chunk[b];
-                    let norm = user_inv_norm[u];
-                    let s = ip[u] as usize;
-                    let e = ip[u + 1] as usize;
+                    let t_row = &t_slice[b * rank..(b + 1) * rank];
                     for pos in s..e {
                         let item = ix[pos] as usize;
                         let val = dt[pos] * norm * inv_bs;
-                        for k in 0..rank {
-                            grad[(item, k)] += val * ra_view[(b, k)];
-                        }
+                        simd::axpy(val, t_row, &mut grad[item * rank..(item + 1) * rank]);
                     }
                 }
 
-                // 4. Adam update + unit-row projection.
+                // 5. Parallel Adam update + unit-row projection.
                 step = step.saturating_add(1);
                 let bc1 = 1.0 - beta1.powi(step as i32);
                 let bc2 = 1.0 - beta2.powi(step as i32);
                 let lr_t = self.learning_rate * (bc2.sqrt() / bc1);
+                let one_minus_b1 = 1.0 - beta1;
+                let one_minus_b2 = 1.0 - beta2;
 
-                for i in 0..n_items {
-                    let base = i * rank;
-                    let mut sq_sum = 0.0f64;
+                type AdamRow<'a> = (&'a mut [f32], (&'a mut [f32], (&'a mut [f32], &'a [f32])));
+                let update_item = |(a_row, (m1_row, (m2_row, g_row))): AdamRow<'_>| {
                     for k in 0..rank {
-                        let g = grad[(i, k)];
-                        let idx = base + k;
-                        m1[idx] = beta1 * m1[idx] + (1.0 - beta1) * g;
-                        m2[idx] = beta2 * m2[idx] + (1.0 - beta2) * (g * g);
-                        let updated = a[(i, k)] - lr_t * m1[idx] / (m2[idx].sqrt() + eps);
-                        a[(i, k)] = updated;
-                        sq_sum += (updated as f64) * (updated as f64);
+                        let g = g_row[k];
+                        let m1_v = beta1 * m1_row[k] + one_minus_b1 * g;
+                        let m2_v = beta2 * m2_row[k] + one_minus_b2 * (g * g);
+                        m1_row[k] = m1_v;
+                        m2_row[k] = m2_v;
+                        a_row[k] -= lr_t * m1_v / (m2_v.sqrt() + eps);
                     }
-                    if sq_sum > 1e-24 && sq_sum.is_finite() {
-                        let inv = (1.0 / sq_sum.sqrt()) as f32;
-                        for k in 0..rank {
-                            a[(i, k)] *= inv;
+                    let sq = simd::dot(a_row, a_row) as f64;
+                    if sq > 1e-24 && sq.is_finite() {
+                        let inv = (1.0 / sq.sqrt()) as f32;
+                        for v in a_row.iter_mut() {
+                            *v *= inv;
                         }
                     }
-                }
+                };
+                #[cfg(feature = "parallel")]
+                a.par_chunks_exact_mut(rank)
+                    .zip(
+                        m1.par_chunks_exact_mut(rank)
+                            .zip(m2.par_chunks_exact_mut(rank).zip(grad.par_chunks_exact(rank))),
+                    )
+                    .for_each(update_item);
+                #[cfg(not(feature = "parallel"))]
+                a.chunks_exact_mut(rank)
+                    .zip(
+                        m1.chunks_exact_mut(rank)
+                            .zip(m2.chunks_exact_mut(rank).zip(grad.chunks_exact(rank))),
+                    )
+                    .for_each(update_item);
             }
         }
 
-        normalize_rows_f32(&mut a);
+        normalize_rows_slice(&mut a, rank);
 
         Ok(ElsaModel {
-            factors: mat_to_row_major(&a),
+            factors: a,
             n_items,
             n_factors: rank,
         })
     }
 }
 
-/// Unit-L2-normalize each row of `mat` in place.
-fn normalize_rows_f32(mat: &mut Mat<f32>) {
-    let n_rows = mat.nrows();
-    let n_cols = mat.ncols();
-    for i in 0..n_rows {
-        let mut sq = 0.0f64;
-        for j in 0..n_cols {
-            let v = mat[(i, j)] as f64;
-            sq += v * v;
-        }
+/// Unit-L2-normalize each row of a flat row-major slice in place.
+fn normalize_rows_slice(data: &mut [f32], n_cols: usize) {
+    let norm_row = |row: &mut [f32]| {
+        let sq = simd::dot(row, row) as f64;
         if sq > 1e-24 && sq.is_finite() {
             let inv = (1.0 / sq.sqrt()) as f32;
-            for j in 0..n_cols {
-                mat[(i, j)] *= inv;
+            for v in row.iter_mut() {
+                *v *= inv;
             }
         }
-    }
-}
-
-/// Copy a column-major `faer::Mat<f32>` into a flat row-major `Vec<f32>`.
-fn mat_to_row_major(mat: &Mat<f32>) -> Vec<f32> {
-    let n_rows = mat.nrows();
-    let n_cols = mat.ncols();
-    let mut out = vec![0.0f32; n_rows * n_cols];
-    for i in 0..n_rows {
-        let row = &mut out[i * n_cols..(i + 1) * n_cols];
-        for j in 0..n_cols {
-            row[j] = mat[(i, j)];
-        }
-    }
-    out
+    };
+    #[cfg(feature = "parallel")]
+    data.par_chunks_exact_mut(n_cols).for_each(norm_row);
+    #[cfg(not(feature = "parallel"))]
+    data.chunks_exact_mut(n_cols).for_each(norm_row);
 }
 
 /// Fitted ELSA low-rank linear autoencoder model.

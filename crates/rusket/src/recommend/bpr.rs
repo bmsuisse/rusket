@@ -182,72 +182,197 @@ impl Bpr {
         let reg = self.regularization;
         let lr_reg = lr * reg;
 
-        let mut order: Vec<u32> = (0..n_interactions as u32).collect();
-        let mut u_snap = vec![0.0f32; k];
-        let mut i_snap = vec![0.0f32; k];
-        let mut j_snap = vec![0.0f32; k];
+        #[cfg(feature = "parallel")]
+        let use_parallel = n_users >= 64 && n_interactions >= 2048;
+        #[cfg(not(feature = "parallel"))]
+        let use_parallel = false;
 
-        for iter in 0..self.iterations {
-            let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(17_001));
-            // Shuffle all interactions so small datasets (e.g. n_interactions = 4)
-            // always train every single interaction every epoch.
-            rng.shuffle(&mut order);
+        if use_parallel {
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
 
-            for &raw_idx in &order {
-                let idx = raw_idx as usize;
-                let u = inter_users[idx] as usize;
-                let i = inter_items[idx] as usize;
+                let n_chunks = (rayon::current_num_threads() * 2).clamp(2, 32).min(n_users);
+                let users_per_chunk = n_users.div_ceil(n_chunks);
+                let n_rounds = 4usize;
 
-                let u_start = indptr[u] as usize;
-                let u_end = indptr[u + 1] as usize;
-                let u_pos = &indices[u_start..u_end];
-
-                // Skip saturated users who have interacted with every item.
-                if u_pos.len() >= n_items {
-                    continue;
-                }
-
-                // Sample negative item j not in u's positive history.
-                let mut found = None;
-                for _ in 0..32 {
-                    let cand = match &neg_cdf {
-                        Some(cdf) => sample_cdf(cdf, rng.next_f64()),
-                        None => rng.next_usize(n_items),
-                    };
-                    if cand != i && u_pos.binary_search(&(cand as i32)).is_err() {
-                        found = Some(cand);
-                        break;
+                // Pre-group interaction indices per disjoint user range.
+                let mut chunk_inters: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chunks];
+                for u in 0..n_users {
+                    let c = u / users_per_chunk;
+                    let s = indptr[u] as usize;
+                    let e = indptr[u + 1] as usize;
+                    if e - s < n_items {
+                        let dst = &mut chunk_inters[c];
+                        for &it in &indices[s..e] {
+                            dst.push((u as u32, it as u32));
+                        }
                     }
                 }
-                let j = match found {
-                    Some(v) => v,
-                    None => continue,
-                };
 
-                let u_off = u * k;
-                let i_off = i * k;
-                let j_off = j * k;
+                // Split user_factors into disjoint mutable slices (zero unsafe).
+                let mut user_slices: Vec<&mut [f32]> = user_factors.chunks_mut(users_per_chunk * k).collect();
+                let actual_chunks = user_slices.len();
 
-                u_snap.copy_from_slice(&user_factors[u_off..u_off + k]);
-                i_snap.copy_from_slice(&item_factors[i_off..i_off + k]);
-                j_snap.copy_from_slice(&item_factors[j_off..j_off + k]);
+                for iter in 0..self.iterations {
+                    for round in 0..n_rounds {
+                        let round_seed = self
+                            .seed
+                            .wrapping_add((iter as u64).wrapping_mul(1_000_003))
+                            .wrapping_add((round as u64).wrapping_mul(100_003));
+                        let item_ro: &[f32] = &item_factors;
 
-                let diff = simd::dot(&u_snap, &i_snap) - simd::dot(&u_snap, &j_snap);
-                let deriv = 1.0 - sigmoid(diff);
-                let lr_d = lr * deriv;
+                        let chunk_updates: Vec<(Vec<f32>, Vec<u32>)> = user_slices
+                            .par_iter_mut()
+                            .enumerate()
+                            .map(|(cid, u_slice)| {
+                                let u_base = cid * users_per_chunk;
+                                let local_inters = &chunk_inters[cid];
+                                let n_local = local_inters.len();
+                                let mut delta = vec![0.0f32; n_items * k];
+                                let mut seen = vec![0u8; n_items];
+                                let mut touched: Vec<u32> = Vec::new();
+                                if n_local == 0 {
+                                    return (delta, touched);
+                                }
 
-                for f in 0..k {
-                    let uf = u_snap[f];
-                    let if_ = i_snap[f];
-                    let jf = j_snap[f];
-                    user_factors[u_off + f] = uf + lr_d * (if_ - jf) - lr_reg * uf;
-                    item_factors[i_off + f] = if_ + lr_d * uf - lr_reg * if_;
-                    item_factors[j_off + f] = jf - lr_d * uf - lr_reg * jf;
+                                let mut rng =
+                                    XorShift64::new(round_seed.wrapping_add((cid as u64).wrapping_mul(97_531)));
+                                let mut u_snap = vec![0.0f32; k];
+                                let samples = n_local.div_ceil(n_rounds);
+
+                                for _ in 0..samples {
+                                    let &(u_global, i_raw) = &local_inters[rng.next_usize(n_local)];
+                                    let u = u_global as usize;
+                                    let u_loc = (u - u_base) * k;
+                                    let i = i_raw as usize;
+
+                                    let u_pos = &indices[indptr[u] as usize..indptr[u + 1] as usize];
+                                    let mut found = None;
+                                    for _ in 0..32 {
+                                        let cand = match &neg_cdf {
+                                            Some(cdf) => sample_cdf(cdf, rng.next_f64()),
+                                            None => rng.next_usize(n_items),
+                                        };
+                                        if cand != i && u_pos.binary_search(&(cand as i32)).is_err() {
+                                            found = Some(cand);
+                                            break;
+                                        }
+                                    }
+                                    let Some(j) = found else { continue };
+
+                                    let u_row = &mut u_slice[u_loc..u_loc + k];
+                                    let i_row = &item_ro[i * k..(i + 1) * k];
+                                    let j_row = &item_ro[j * k..(j + 1) * k];
+                                    let diff = simd::dot(u_row, i_row) - simd::dot(u_row, j_row);
+                                    let lr_d = lr * (1.0 - sigmoid(diff));
+
+                                    u_snap.copy_from_slice(u_row);
+                                    for f in 0..k {
+                                        u_row[f] = u_snap[f] + lr_d * (i_row[f] - j_row[f]) - lr_reg * u_snap[f];
+                                    }
+                                    if seen[i] == 0 {
+                                        seen[i] = 1;
+                                        touched.push(i as u32);
+                                    }
+                                    if seen[j] == 0 {
+                                        seen[j] = 1;
+                                        touched.push(j as u32);
+                                    }
+                                    simd::axpy(lr_d, &u_snap, &mut delta[i * k..(i + 1) * k]);
+                                    simd::axpy(-lr_d, &u_snap, &mut delta[j * k..(j + 1) * k]);
+                                }
+                                (delta, touched)
+                            })
+                            .collect();
+
+                        // Deterministic merge in chunk order.
+                        let _ = actual_chunks;
+                        let item_decay = 1.0 - (lr_reg / n_rounds as f32).min(0.5);
+                        if item_decay != 1.0 {
+                            for v in &mut item_factors {
+                                *v *= item_decay;
+                            }
+                        }
+                        for (delta, touched) in &chunk_updates {
+                            for &it_u32 in touched {
+                                let it = it_u32 as usize;
+                                simd::axpy(
+                                    1.0,
+                                    &delta[it * k..(it + 1) * k],
+                                    &mut item_factors[it * k..(it + 1) * k],
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(obs) = progress {
+                        obs.on_step(iter + 1, self.iterations, "bpr");
+                    }
                 }
             }
+        } else {
+            let mut order: Vec<u32> = (0..n_interactions as u32).collect();
+            let mut u_snap = vec![0.0f32; k];
 
-            if let Some(obs) = progress {
-                obs.on_step(iter + 1, self.iterations, "bpr");
+            for iter in 0..self.iterations {
+                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(17_001));
+                rng.shuffle(&mut order);
+
+                for &raw_idx in &order {
+                    let idx = raw_idx as usize;
+                    let u = inter_users[idx] as usize;
+                    let i = inter_items[idx] as usize;
+
+                    let u_start = indptr[u] as usize;
+                    let u_end = indptr[u + 1] as usize;
+                    let u_pos = &indices[u_start..u_end];
+
+                    // Skip saturated users who have interacted with every item.
+                    if u_pos.len() >= n_items {
+                        continue;
+                    }
+
+                    // Sample negative item j not in u's positive history.
+                    let mut found = None;
+                    for _ in 0..32 {
+                        let cand = match &neg_cdf {
+                            Some(cdf) => sample_cdf(cdf, rng.next_f64()),
+                            None => rng.next_usize(n_items),
+                        };
+                        if cand != i && u_pos.binary_search(&(cand as i32)).is_err() {
+                            found = Some(cand);
+                            break;
+                        }
+                    }
+                    let j = match found {
+                        Some(v) => v,
+                        None => continue,
+                    };
+
+                    let u_off = u * k;
+                    let i_off = i * k;
+                    let j_off = j * k;
+
+                    u_snap.copy_from_slice(&user_factors[u_off..u_off + k]);
+                    let diff = simd::dot(&u_snap, &item_factors[i_off..i_off + k])
+                        - simd::dot(&u_snap, &item_factors[j_off..j_off + k]);
+                    let deriv = 1.0 - sigmoid(diff);
+                    let lr_d = lr * deriv;
+
+                    for f in 0..k {
+                        let uf = u_snap[f];
+                        let if_ = item_factors[i_off + f];
+                        let jf = item_factors[j_off + f];
+                        user_factors[u_off + f] = uf + lr_d * (if_ - jf) - lr_reg * uf;
+                        item_factors[i_off + f] = if_ + lr_d * uf - lr_reg * if_;
+                        item_factors[j_off + f] = jf - lr_d * uf - lr_reg * jf;
+                    }
+                }
+
+                if let Some(obs) = progress {
+                    obs.on_step(iter + 1, self.iterations, "bpr");
+                }
             }
         }
 

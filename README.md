@@ -227,20 +227,24 @@ recs_df = recommend_batches(user_df, model=als, user_col="user_id", k=10)
 
 ## ⚡ Benchmarks
 
-### v0.3.0 Ecosystem Benchmarks
+### v0.3.2 Ecosystem Benchmarks
 
-> Measured on **macOS-27.2 arm64**, **Python 3.13.18**.
+> Measured on **macOS-27.2 arm64**, **Python 3.13.18** (100% pure safe Rust, zero platform BLAS).
 
 | Benchmark | Opponent | `rusket` | Opponent | Speedup |
 |---|---|---|---|---|
-| ALS fit (4k×2k, 64f, 15it, cg=5) | `implicit` | **64.6 ms** | 316.6 ms | **4.9×** |
-| ALS fit (4k×2k, 64f, 15it, cg=3) | `implicit` | **49.7 ms** | 316.6 ms | **6.4×** |
-| BPR fit (4k×2k, 64f, 20it) | `implicit` | **112.2 ms** | 121.0 ms | **1.1×** |
-| ItemKNN (4k×2k, k=50, cosine) | `implicit` | **3.2 ms** | 28.9 ms | **8.9×** |
-| EASE fit (1.5k×1k) | `numpy/LAPACK` | **8.0 ms** | 12.4 ms | **1.5×** |
-| FP-Growth (20k×100) | `mlxtend` | **5.3 ms** | 76.8 ms | **14.4×** |
-| PCA (10k×128→16) | `scikit-learn` | 1.8 ms | 1.1 ms | 0.6× |
-| Batch inference (64 users, ALS) | native Rust / ONNX Runtime | 1.69 ms / 0.03 ms | — | — |
+| ALS fit (4k×2k, 64f, 15it, cg=5) | `implicit` | **61.8 ms** | 428.3 ms | **6.9×** |
+| ALS fit (4k×2k, 64f, 15it, cg=3) | `implicit` | **42.2 ms** | 428.3 ms | **10.1×** |
+| BPR fit (4k×2k, 64f, 20it) | `implicit` | **59.8 ms** | 115.7 ms | **1.9×** |
+| ItemKNN (4k×2k, k=50, cosine) | `implicit` | **2.9 ms** | 27.8 ms | **9.5×** |
+| EASE fit (1.5k×1k) | `numpy/LAPACK` | **4.3 ms** | 12.6 ms | **3.0×** |
+| FP-Growth (20k×100) | `mlxtend` | **5.6 ms** | 70.9 ms | **12.6×** |
+| PCA (10k×64→16) | `scikit-learn` | **0.27 ms** | 0.45 ms | **1.6×** |
+| PCA (10k×128→16) | `scikit-learn` | **1.05 ms** | 1.07 ms | **1.02×** |
+| PCA (50k×128→16) | `scikit-learn` | **2.35 ms** | 2.77 ms | **1.18×** |
+| PCA (10k×512→16) | `scikit-learn` | **14.53 ms** | 15.85 ms | **1.09×** |
+| ELSA fit (4k×2k, 64f, 5it) | prior `v0.3.1` | **14.2 ms** | 149.1 ms | **10.5×** |
+| Batch inference (64 users, ALS) | native Rust / ONNX Runtime | 1.64 ms / 0.03 ms | — | — |
 
 Reproduce locally:
 

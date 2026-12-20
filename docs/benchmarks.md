@@ -16,18 +16,22 @@ See [`benchmarks/README.md`](https://github.com/bmsuisse/rusket/tree/main/benchm
 
 ---
 
-## Ecosystem Benchmarks (`v0.3.0`, macOS-27.2 `arm64`, Python `3.13.18`)
+## Ecosystem Benchmarks (`v0.3.2`, macOS-27.2 `arm64`, Python `3.13.18`)
 
 | Benchmark | `rusket` | Baseline | Speedup |
 | --- | ---: | ---: | ---: |
-| ALS fit (`4k × 2k`, `64f`, `15it`, `cg=5`) | **64.6 ms** | `implicit` 316.6 ms | **4.9×** |
-| ALS fit (`4k × 2k`, `64f`, `15it`, `cg=3`) | **49.7 ms** | `implicit` 316.6 ms | **6.4×** |
-| BPR fit (`4k × 2k`, `64f`, `20it`) | **112.2 ms** | `implicit` 121.0 ms | **1.1×** |
-| ItemKNN (`4k × 2k`, `k=50`, `cosine`) | **3.2 ms** | `implicit` 28.9 ms | **8.9×** |
-| EASE fit (`1.5k × 1k`) | **8.0 ms** | NumPy/LAPACK 12.4 ms | **1.5×** |
-| FP-Growth (`20k × 100`) | **5.3 ms** | `mlxtend` 76.8 ms | **14.4×** |
-| PCA (`10k × 128 → 16`) | 1.8 ms | `scikit-learn` **1.1 ms** | 0.6× |
-| Inference (64 users batch) | Native Rust 1.69 ms | ONNX Runtime **0.03 ms** | — |
+| ALS fit (`4k × 2k`, `64f`, `15it`, `cg=5`) | **61.8 ms** | `implicit` 428.3 ms | **6.9×** |
+| ALS fit (`4k × 2k`, `64f`, `15it`, `cg=3`) | **42.2 ms** | `implicit` 428.3 ms | **10.1×** |
+| BPR fit (`4k × 2k`, `64f`, `20it`) | **59.8 ms** | `implicit` 115.7 ms | **1.9×** |
+| ItemKNN (`4k × 2k`, `k=50`, `cosine`) | **2.9 ms** | `implicit` 27.8 ms | **9.5×** |
+| EASE fit (`1.5k × 1k`) | **4.3 ms** | NumPy/LAPACK 12.6 ms | **3.0×** |
+| FP-Growth (`20k × 100`) | **5.6 ms** | `mlxtend` 70.9 ms | **12.6×** |
+| PCA (`10k × 64 → 16`) | **0.27 ms** | `scikit-learn` 0.45 ms | **1.6×** |
+| PCA (`10k × 128 → 16`) | **1.05 ms** | `scikit-learn` 1.07 ms | **1.02×** |
+| PCA (`50k × 128 → 16`) | **2.35 ms** | `scikit-learn` 2.77 ms | **1.18×** |
+| PCA (`10k × 512 → 16`) | **14.53 ms** | `scikit-learn` 15.85 ms | **1.09×** |
+| ELSA fit (`4k × 2k`, `64f`, `5it`) | **14.2 ms** | prior `v0.3.1` 149.1 ms | **10.5×** |
+| Inference (64 users batch) | Native Rust 1.64 ms | ONNX Runtime **0.03 ms** | — |
 
 ---
 

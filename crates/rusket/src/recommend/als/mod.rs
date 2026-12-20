@@ -382,24 +382,38 @@ impl Als {
     }
 }
 
-/// Compute Gramian `Y^T Y` in `f64` for numerical stability.
+/// Compute Gramian `Y^T Y` in `f32` via lower-triangular `faer` matmul and promote the
+/// tiny `k x k` result to `f64` (avoids copying the full `n x k` factor matrix to `f64`).
 pub(crate) fn gramian_f64(factors: &[f32], n: usize, k: usize) -> Vec<f64> {
+    use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+
     if n == 0 || k == 0 {
         return vec![0.0f64; k * k];
     }
-    let y_f64: Vec<f64> = factors.iter().map(|&v| v as f64).collect();
-    let y = MatRef::from_row_major_slice(&y_f64, n, k);
-    let mut g = faer::Mat::<f64>::zeros(k, k);
+    let y = MatRef::from_row_major_slice(factors, n, k);
+    let mut g = faer::Mat::<f32>::zeros(k, k);
     #[cfg(feature = "parallel")]
     let par = Par::rayon(0);
     #[cfg(not(feature = "parallel"))]
     let par = Par::Seq;
-    matmul(g.as_mut(), Accum::Replace, y.transpose(), y, 1.0f64, par);
+    tri_matmul(
+        g.as_mut(),
+        BlockStructure::TriangularLower,
+        Accum::Replace,
+        y.transpose(),
+        BlockStructure::Rectangular,
+        y,
+        BlockStructure::Rectangular,
+        1.0f32,
+        par,
+    );
 
     let mut r = vec![0.0f64; k * k];
     for a in 0..k {
-        for b in 0..k {
-            r[a * k + b] = g[(a, b)];
+        for b in 0..=a {
+            let v = g[(a, b)] as f64;
+            r[a * k + b] = v;
+            r[b * k + a] = v;
         }
     }
     r

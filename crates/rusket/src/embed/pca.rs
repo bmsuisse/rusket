@@ -129,8 +129,7 @@ impl Pca {
 
         let (components, singular_values, mean, total_variance) = match use_solver {
             PcaSolver::Covariance => {
-                let mean = compute_mean(data, n_samples, n_features);
-                let (c, s, tv) = fit_covariance(data, n_samples, n_features, &mean, k, par)?;
+                let (c, s, mean, tv) = fit_covariance(data, n_samples, n_features, k, par)?;
                 (c, s, mean, tv)
             }
             PcaSolver::Randomized => {
@@ -266,14 +265,19 @@ fn validate_matrix(data: &[f32], n_samples: usize, n_features: usize) -> Result<
     Ok(())
 }
 
-/// Compute per-feature means using `f64` accumulation.
+/// Compute per-feature means using SIMD `f32` 256-row sub-block accumulation flushed to `f64`.
 pub(crate) fn compute_mean(data: &[f32], n_samples: usize, n_features: usize) -> Vec<f32> {
     let chunk_rows = 2048;
     let fold_fn = |chunk: &[f32]| -> Vec<f64> {
         let mut acc = vec![0.0f64; n_features];
-        for row in chunk.chunks_exact(n_features) {
+        let mut block = vec![0.0f32; n_features];
+        for sub in chunk.chunks(256 * n_features) {
+            block.fill(0.0);
+            for row in sub.chunks_exact(n_features) {
+                crate::math::simd::axpy(1.0, row, &mut block);
+            }
             for f in 0..n_features {
-                acc[f] += row[f] as f64;
+                acc[f] += block[f] as f64;
             }
         }
         acc
@@ -439,19 +443,78 @@ fn gemm_row_major(
     faer::linalg::matmul::matmul(c_mat.as_mut(), accum, a_ref, b_ref, alpha, par);
 }
 
-/// Covariance PCA using fast zero-copy `f32` lower-triangular `X^T X` (with
-/// `f64` centering shift and automatic conditioning fallback to parallel blocked
-/// centered `f64` Gramian). Returns `(components, singular_values, total_variance)`.
-fn fit_covariance(
+/// Fused single-pass K-split parallel `mean` and lower-triangular `X^T X` in `f32`.
+///
+/// Each Rayon worker processes a cache-resident horizontal slice of `data`,
+/// computing both column sums (256-row SIMD `f32` sub-blocks flushed to `f64`)
+/// and `X_chunk^T X_chunk` in a single pass over memory.
+fn compute_mean_and_gram_f32(
     data: &[f32],
     n_samples: usize,
     n_features: usize,
-    mean: &[f32],
-    k: usize,
     par: faer::Par,
-) -> Result<(Vec<f32>, Vec<f32>, f32)> {
+) -> (Vec<f32>, faer::Mat<f32>) {
     use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
 
+    #[cfg(feature = "parallel")]
+    if n_samples >= 512 && n_features <= 1024 {
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk_rows = (n_samples / (n_threads * 2)).clamp(256, 2048);
+        let (sums, gram) = data
+            .par_chunks(chunk_rows * n_features)
+            .map(|chunk| {
+                let rows = chunk.len() / n_features;
+                let mut acc = vec![0.0f64; n_features];
+                let mut block = vec![0.0f32; n_features];
+                for sub in chunk.chunks(256 * n_features) {
+                    block.fill(0.0);
+                    for row in sub.chunks_exact(n_features) {
+                        crate::math::simd::axpy(1.0, row, &mut block);
+                    }
+                    for f in 0..n_features {
+                        acc[f] += block[f] as f64;
+                    }
+                }
+                let x_chunk = faer::MatRef::from_row_major_slice(chunk, rows, n_features);
+                let mut local_gram = faer::Mat::<f32>::zeros(n_features, n_features);
+                tri_matmul(
+                    local_gram.as_mut(),
+                    BlockStructure::TriangularLower,
+                    faer::Accum::Replace,
+                    x_chunk.transpose(),
+                    BlockStructure::Rectangular,
+                    x_chunk,
+                    BlockStructure::Rectangular,
+                    1.0f32,
+                    faer::Par::Seq,
+                );
+                (acc, local_gram)
+            })
+            .reduce(
+                || {
+                    (
+                        vec![0.0f64; n_features],
+                        faer::Mat::<f32>::zeros(n_features, n_features),
+                    )
+                },
+                |(mut a_sum, mut a_gram), (b_sum, b_gram)| {
+                    for f in 0..n_features {
+                        a_sum[f] += b_sum[f];
+                    }
+                    for col in 0..n_features {
+                        for row in col..n_features {
+                            a_gram[(row, col)] += b_gram[(row, col)];
+                        }
+                    }
+                    (a_sum, a_gram)
+                },
+            );
+        let inv_n = 1.0 / n_samples as f64;
+        let mean: Vec<f32> = sums.into_iter().map(|s| (s * inv_n) as f32).collect();
+        return (mean, gram);
+    }
+
+    let mean = compute_mean(data, n_samples, n_features);
     let x_ref = faer::MatRef::from_row_major_slice(data, n_samples, n_features);
     let mut gram_f32 = faer::Mat::<f32>::zeros(n_features, n_features);
     tri_matmul(
@@ -465,9 +528,21 @@ fn fit_covariance(
         1.0f32,
         par,
     );
+    (mean, gram_f32)
+}
+
+type CovPcaOut = (Vec<f32>, Vec<f32>, Vec<f32>, f32);
+
+/// Covariance PCA using fused K-split single-pass `mean + X^T X` (with `f64` centering shift,
+/// fast `f32` eigendecomposition when well-conditioned, and automatic exact parallel-centered
+/// `f64` fallback when mean offset dominates variance).
+/// Returns `(components, singular_values, mean, total_variance)`.
+fn fit_covariance(data: &[f32], n_samples: usize, n_features: usize, k: usize, par: faer::Par) -> Result<CovPcaOut> {
+    use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+
+    let (mean, mut gram_f32) = compute_mean_and_gram_f32(data, n_samples, n_features, par);
 
     let n_f64 = n_samples as f64;
-    let mut gram = faer::Mat::<f64>::zeros(n_features, n_features);
     let mut trace_centered = 0.0f64;
     let mut mean_sq_sum = 0.0f64;
     let mut bad_diag = false;
@@ -477,7 +552,7 @@ fn fit_covariance(
         mean_sq_sum += n_f64 * mc * mc;
         for row in col..n_features {
             let val = gram_f32[(row, col)] as f64 - n_f64 * (mean[row] as f64) * mc;
-            gram[(row, col)] = val;
+            gram_f32[(row, col)] = val as f32;
             if row == col {
                 if !val.is_finite() || val < 0.0 {
                     bad_diag = true;
@@ -488,60 +563,80 @@ fn fit_covariance(
         }
     }
 
-    // Fall back to exact parallel-centered f64 Gramian when offset dominates variance.
-    if bad_diag || mean_sq_sum > 100.0 * trace_centered.max(0.0) {
-        let block_rows = 1024usize.min(n_samples);
-        let fold_gram = |chunk: &[f32]| -> faer::Mat<f64> {
-            let rows = chunk.len() / n_features;
-            let mut local_block = faer::Mat::<f64>::zeros(rows, n_features);
-            let mut local_gram = faer::Mat::<f64>::zeros(n_features, n_features);
-            for r in 0..rows {
-                let src = &chunk[r * n_features..(r + 1) * n_features];
-                for c in 0..n_features {
-                    local_block[(r, c)] = src[c] as f64 - mean[c] as f64;
-                }
-            }
-            tri_matmul(
-                local_gram.as_mut(),
-                BlockStructure::TriangularLower,
-                faer::Accum::Replace,
-                local_block.transpose(),
-                BlockStructure::Rectangular,
-                local_block.as_ref(),
-                BlockStructure::Rectangular,
-                1.0f64,
-                faer::Par::Seq,
-            );
-            local_gram
-        };
-        let reduce_gram = |mut a: faer::Mat<f64>, b: faer::Mat<f64>| -> faer::Mat<f64> {
-            for col in 0..n_features {
-                for row in col..n_features {
-                    a[(row, col)] += b[(row, col)];
-                }
-            }
-            a
-        };
+    let dof = if n_samples > 1 { (n_samples - 1) as f64 } else { 1.0 };
 
-        #[cfg(feature = "parallel")]
-        let exact_gram = data
-            .par_chunks(block_rows * n_features)
-            .map(fold_gram)
-            .reduce(|| faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
-        #[cfg(not(feature = "parallel"))]
-        let exact_gram = data
-            .chunks(block_rows * n_features)
-            .map(fold_gram)
-            .fold(faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
+    // Fast path: well-conditioned `f32` self-adjoint eigendecomposition (~2x faster than f64).
+    if !bad_diag
+        && mean_sq_sum <= 100.0 * trace_centered.max(0.0)
+        && let Ok(eig) = gram_f32.self_adjoint_eigen(faer::Side::Lower)
+    {
+        let total_variance = (trace_centered.max(0.0) / dof) as f32;
+        let s_vals = eig.S().column_vector();
+        let u_mat = eig.U();
 
-        gram = exact_gram;
-        trace_centered = 0.0;
-        for i in 0..n_features {
-            trace_centered += gram[(i, i)].max(0.0);
+        let mut components = vec![0.0f32; k * n_features];
+        let mut singular_values = Vec::with_capacity(k);
+        for comp in 0..k {
+            let col = n_features - 1 - comp;
+            let lam = s_vals[col].max(0.0);
+            singular_values.push(lam.sqrt());
+            for feat in 0..n_features {
+                components[comp * n_features + feat] = u_mat[(feat, col)];
+            }
         }
+        svd_flip(&mut components, n_features);
+        return Ok((components, singular_values, mean, total_variance));
     }
 
-    let dof = if n_samples > 1 { (n_samples - 1) as f64 } else { 1.0 };
+    // Fallback: exact parallel-centered `f64` Gramian when offset dominates variance.
+    let block_rows = 1024usize.min(n_samples);
+    let fold_gram = |chunk: &[f32]| -> faer::Mat<f64> {
+        let rows = chunk.len() / n_features;
+        let mut local_block = faer::Mat::<f64>::zeros(rows, n_features);
+        let mut local_gram = faer::Mat::<f64>::zeros(n_features, n_features);
+        for r in 0..rows {
+            let src = &chunk[r * n_features..(r + 1) * n_features];
+            for c in 0..n_features {
+                local_block[(r, c)] = src[c] as f64 - mean[c] as f64;
+            }
+        }
+        tri_matmul(
+            local_gram.as_mut(),
+            BlockStructure::TriangularLower,
+            faer::Accum::Replace,
+            local_block.transpose(),
+            BlockStructure::Rectangular,
+            local_block.as_ref(),
+            BlockStructure::Rectangular,
+            1.0f64,
+            faer::Par::Seq,
+        );
+        local_gram
+    };
+    let reduce_gram = |mut a: faer::Mat<f64>, b: faer::Mat<f64>| -> faer::Mat<f64> {
+        for col in 0..n_features {
+            for row in col..n_features {
+                a[(row, col)] += b[(row, col)];
+            }
+        }
+        a
+    };
+
+    #[cfg(feature = "parallel")]
+    let gram = data
+        .par_chunks(block_rows * n_features)
+        .map(fold_gram)
+        .reduce(|| faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
+    #[cfg(not(feature = "parallel"))]
+    let gram = data
+        .chunks(block_rows * n_features)
+        .map(fold_gram)
+        .fold(faer::Mat::<f64>::zeros(n_features, n_features), reduce_gram);
+
+    trace_centered = 0.0;
+    for i in 0..n_features {
+        trace_centered += gram[(i, i)].max(0.0);
+    }
     let total_variance = (trace_centered.max(0.0) / dof) as f32;
 
     let eig = gram
@@ -561,7 +656,7 @@ fn fit_covariance(
         }
     }
     svd_flip(&mut components, n_features);
-    Ok((components, singular_values, total_variance))
+    Ok((components, singular_values, mean, total_variance))
 }
 
 /// Exact thin SVD on centered matrix.

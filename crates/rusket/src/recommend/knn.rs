@@ -55,13 +55,19 @@ pub fn fused_gram_top_k(
         return Err(Error::InvalidParameter("shrinkage must be finite and >= 0".into()));
     }
 
-    // Standardize to left * right of shape (n_out, n_inner) * (n_inner, n_out).
-    let (left_owned, right_owned, n_out) = match mode {
-        KnnMode::Item => (a.transpose(), b.to_owned(), a.n_cols()),
-        KnnMode::User => (a.to_owned(), b.transpose(), a.n_rows()),
+    // Standardize to left * right of shape (n_out, n_inner) * (n_inner, n_out),
+    // borrowing the non-transposed CSR view directly to avoid cloning it.
+    let transposed_owned;
+    let (left, right, n_out): (CsrView<'_>, CsrView<'_>, usize) = match mode {
+        KnnMode::Item => {
+            transposed_owned = a.transpose();
+            (transposed_owned.as_view(), *b, a.n_cols())
+        }
+        KnnMode::User => {
+            transposed_owned = b.transpose();
+            (*a, transposed_owned.as_view(), a.n_rows())
+        }
     };
-    let left = left_owned.as_view();
-    let right = right_owned.as_view();
 
     let use_shrinkage = shrinkage > 0.0;
 

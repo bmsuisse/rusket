@@ -297,6 +297,7 @@ impl Gru4Rec {
                 prev_users.clear();
                 prev_contexts.clear();
                 let mut touched_items: AHashSet<usize> = AHashSet::new();
+                let mut all_items_touched = false;
                 let mut touched_users: AHashSet<usize> = AHashSet::new();
                 let mut touched_contexts: AHashSet<usize> = AHashSet::new();
                 let mut batch_loss = 0.0f64;
@@ -398,15 +399,16 @@ impl Gru4Rec {
                         softmax_in_place(&mut logits);
                         batch_loss += -(logits[target_item].max(1e-12) as f64).ln();
                         logits[target_item] -= 1.0;
+                        all_items_touched = true;
                         for (item, &p) in logits.iter().enumerate() {
+                            if p == 0.0 {
+                                continue;
+                            }
                             let tok = item + SPECIAL_TOKENS;
-                            touched_items.insert(tok);
                             let w_row = &model.item_emb[tok * d..(tok + 1) * d];
                             let g_row = &mut grads.item_emb[tok * d..(tok + 1) * d];
-                            for j in 0..d {
-                                d_h[j] += p * w_row[j];
-                                g_row[j] += p * h_last[j];
-                            }
+                            crate::math::simd::axpy(p, w_row, &mut d_h);
+                            crate::math::simd::axpy(p, h_last, g_row);
                         }
                     }
 
@@ -424,6 +426,11 @@ impl Gru4Rec {
                     );
                 }
 
+                if all_items_touched {
+                    for item in 0..n_items {
+                        touched_items.insert(item + SPECIAL_TOKENS);
+                    }
+                }
                 let inv_batch = 1.0 / (chunk.len() as f32);
                 grads.scale_touched(inv_batch, d, &touched_items, &touched_users, &touched_contexts);
                 if self.max_grad_norm > 0.0 {

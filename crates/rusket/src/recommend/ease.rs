@@ -81,14 +81,19 @@ impl Ease {
 
         let lam = self.regularization as f64;
         let p_mat = if n_users > 0 && n_users < n_items {
-            compute_precision_woodbury(interactions, lam)?
+            PrecisionMat::F64(compute_precision_woodbury(interactions, lam)?)
+        } else if lam >= 1.0 && n_items >= 64 {
+            match compute_precision_direct_f32(interactions, lam) {
+                Ok(m) => PrecisionMat::F32(m),
+                Err(_) => PrecisionMat::F64(compute_precision_direct(interactions, lam)?),
+            }
         } else {
-            compute_precision_direct(interactions, lam)?
+            PrecisionMat::F64(compute_precision_direct(interactions, lam)?)
         };
 
         // For EASE^R: B[i, j] = -P[i, j] / P[j, j] (i != j), B[i, i] = 0.
-        // For RDLAE:  gamma[j] = max(0, (1 - xi) / P[j, j] - lambda) -> B = I - P * diag(gamma_eff).
-        let diag: Vec<f64> = (0..n_items).map(|i| p_mat[(i, i)]).collect();
+        // For RDLAE:  gamma[j] = max(lambda, (1 - xi) / P[j, j]) -> B = I - P * diag(gamma_eff).
+        let diag: Vec<f64> = (0..n_items).map(|i| p_mat.get_lower(i, i)).collect();
         for (i, &d_i) in diag.iter().enumerate() {
             if d_i == 0.0 || !d_i.is_finite() {
                 return Err(Error::NumericalFailure(format!(
@@ -115,12 +120,16 @@ impl Ease {
             for (j, cell) in row.iter_mut().enumerate() {
                 if i == j {
                     *cell = if is_rdlae {
-                        (1.0 + p_mat[(i, i)] * scale_j[i]).max(0.0) as f32
+                        (1.0 + p_mat.get_lower(i, i) * scale_j[i]).max(0.0) as f32
                     } else {
                         0.0
                     };
                 } else {
-                    let p_ij = if i >= j { p_mat[(i, j)] } else { p_mat[(j, i)] };
+                    let p_ij = if i >= j {
+                        p_mat.get_lower(i, j)
+                    } else {
+                        p_mat.get_lower(j, i)
+                    };
                     *cell = (p_ij * scale_j[j]) as f32;
                 }
             }
@@ -239,19 +248,29 @@ fn chol_solve_inplace(mat: &mut Mat<f64>, rhs: &mut Mat<f64>) -> Result<()> {
     Ok(())
 }
 
-/// Direct precision matrix `P = (X^T X + lambda I)^{-1}` when `n_users >= n_items`.
-///
-/// Uses a CSR→CSC transpose and writes the lower triangle of a single flat column-major
-/// Gram buffer in parallel, then computes the inverse via `faer`'s `llt::inverse`.
-/// Only the lower triangle (`i >= j`) of the returned matrix is populated.
-fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<f64>> {
+enum PrecisionMat {
+    F32(Mat<f32>),
+    F64(Mat<f64>),
+}
+
+impl PrecisionMat {
+    #[inline]
+    fn get_lower(&self, row: usize, col: usize) -> f64 {
+        match self {
+            Self::F32(m) => m[(row, col)] as f64,
+            Self::F64(m) => m[(row, col)],
+        }
+    }
+}
+
+/// Build CSR -> CSC transpose `(col_ptr, col_rows, col_vals)` in `O(nnz + n_items)`.
+fn csr_to_csc(interactions: &CsrView<'_>) -> (Vec<usize>, Vec<u32>, Vec<f32>) {
     let n_users = interactions.n_rows();
     let n_items = interactions.n_cols();
     let ip = interactions.indptr();
     let ix = interactions.indices();
     let dt = interactions.data();
 
-    // Build CSR -> CSC transpose in O(nnz + n_items).
     let nnz = ix.len();
     let mut col_ptr = vec![0usize; n_items + 1];
     for &col in ix {
@@ -274,6 +293,70 @@ fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<
             col_vals[dst] = dt[idx];
         }
     }
+    (col_ptr, col_rows, col_vals)
+}
+
+/// Fast `f32` Cholesky + `llt::inverse` direct precision matrix (`f64` Gram accumulation).
+fn compute_precision_direct_f32(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<f32>> {
+    let n_items = interactions.n_cols();
+    let ip = interactions.indptr();
+    let ix = interactions.indices();
+    let dt = interactions.data();
+    let (col_ptr, col_rows, col_vals) = csr_to_csc(interactions);
+
+    let mut gram_buf = vec![0.0f32; n_items * n_items];
+    let fill_col = |(j, col): (usize, &mut [f32])| {
+        let cs = col_ptr[j];
+        let ce = col_ptr[j + 1];
+        for p in cs..ce {
+            let u = col_rows[p] as usize;
+            let v_uj = col_vals[p];
+            let rs = ip[u] as usize;
+            let re = ip[u + 1] as usize;
+            for idx in rs..re {
+                let i = ix[idx] as usize;
+                if i >= j {
+                    col[i] += v_uj * dt[idx];
+                }
+            }
+        }
+        col[j] += lam as f32;
+    };
+
+    #[cfg(feature = "parallel")]
+    gram_buf.par_chunks_exact_mut(n_items).enumerate().for_each(fill_col);
+    #[cfg(not(feature = "parallel"))]
+    gram_buf.chunks_exact_mut(n_items).enumerate().for_each(fill_col);
+
+    #[cfg(feature = "parallel")]
+    let par = Par::rayon(0);
+    #[cfg(not(feature = "parallel"))]
+    let par = Par::Seq;
+
+    let mut gram = MatMut::from_column_major_slice_mut(&mut gram_buf, n_items, n_items);
+    let req =
+        cholesky_in_place_scratch::<f32>(n_items, par, Default::default()).or(inverse_scratch::<f32>(n_items, par));
+    let mut mem = MemBuffer::new(req);
+    let stack = MemStack::new(&mut mem);
+
+    cholesky_in_place(gram.as_mut(), Default::default(), par, stack, Default::default())
+        .map_err(|_| Error::NumericalFailure("EASE f32 Cholesky factorization failed".into()))?;
+    let mut p_mat = Mat::<f32>::zeros(n_items, n_items);
+    inverse(p_mat.as_mut(), gram.as_ref(), par, stack);
+    Ok(p_mat)
+}
+
+/// Direct precision matrix `P = (X^T X + lambda I)^{-1}` when `n_users >= n_items`.
+///
+/// Uses a CSR→CSC transpose and writes the lower triangle of a single flat column-major
+/// Gram buffer in parallel, then computes the inverse via `faer`'s `llt::inverse`.
+/// Only the lower triangle (`i >= j`) of the returned matrix is populated.
+fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<f64>> {
+    let n_items = interactions.n_cols();
+    let ip = interactions.indptr();
+    let ix = interactions.indices();
+    let dt = interactions.data();
+    let (col_ptr, col_rows, col_vals) = csr_to_csc(interactions);
 
     // Single flat column-major Gram buffer; fill lower triangle (i >= j) column by column.
     let mut gram_buf = vec![0.0f64; n_items * n_items];
