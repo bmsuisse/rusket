@@ -297,7 +297,7 @@ pub fn export_fm_onnx(w0: f32, w: &[f32], v: &[f32], n_features: usize, k: usize
     Ok(gb.finish(&[("model_type", "fm"), ("n_features", &nf_s)]))
 }
 
-/// Export an **FPMC** model: `score(u, l) = V_UI[u] @ V_IU^T + V_IL[l] @ V_LI^T`.
+/// Export an **FPMC** model: `score(u, l) = V_UI[u] @ V_IU^T + V_LI[l] @ V_IL^T`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_fpmc_onnx(
     v_ui: &[f32],
@@ -323,14 +323,14 @@ pub fn export_fpmc_onnx(
     let vui_t = gb.add_f32_tensor("v_ui", &[n_users as i64, factors as i64], v_ui);
     let viu_t_data = transpose_row_major(v_iu, n_items, factors);
     let viu_t = gb.add_f32_tensor("v_iu_t", &[factors as i64, n_items as i64], &viu_t_data);
-    let vil_t = gb.add_f32_tensor("v_il", &[n_items as i64, factors as i64], v_il);
-    let vli_t_data = transpose_row_major(v_li, n_items, factors);
-    let vli_t = gb.add_f32_tensor("v_li_t", &[factors as i64, n_items as i64], &vli_t_data);
+    let vli_t = gb.add_f32_tensor("v_li", &[n_items as i64, factors as i64], v_li);
+    let vil_t_data = transpose_row_major(v_il, n_items, factors);
+    let vil_t = gb.add_f32_tensor("v_il_t", &[factors as i64, n_items as i64], &vil_t_data);
 
     let u_vec = gb.gather(&vui_t, "user_ids", 0);
     let mf_score = gb.matmul(&u_vec, &viu_t);
-    let l_vec = gb.gather(&vil_t, "last_item_ids", 0);
-    let mc_score = gb.matmul(&l_vec, &vli_t);
+    let l_vec = gb.gather(&vli_t, "last_item_ids", 0);
+    let mc_score = gb.matmul(&l_vec, &vil_t);
     gb.add_node("Add", &[&mf_score, &mc_score], &["scores"], &[]);
 
     let n_items_s = n_items.to_string();

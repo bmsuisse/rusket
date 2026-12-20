@@ -163,11 +163,22 @@ def test_ease_fease_and_rdlae() -> None:
         shape=(4, 4),
     )
 
-    # RDLAE relaxes zero diagonal up to diag_max
+    # RDLAE relaxes zero diagonal up to diag_max (upper bound, not equality).
     rdlae = rusket.EASE(regularization=1.0, diag_max=0.3).fit(inter)
     diag = np.diag(rdlae.item_weights)
     assert np.all(diag >= 0.0)
     assert np.all(diag <= 0.3001)
+
+    # Identity matrix with lambda=500, diag_max=0.5: unconstrained diag is 1/501 < 0.5.
+    eye = sp.csr_matrix(np.eye(3, dtype=np.float32))
+    rdlae_eye = rusket.EASE(regularization=500.0, diag_max=0.5).fit(eye)
+    np.testing.assert_allclose(np.diag(rdlae_eye.item_weights), 1.0 / 501.0, rtol=1e-4, atol=1e-5)
+
+    # Backward-compatible positional args: EASE(regularization, verbose).
+    ease_pos = rusket.EASE(500.0, 1)
+    assert ease_pos.regularization == 500.0
+    assert ease_pos.verbose == 1
+    assert ease_pos.diag_max is None
 
     # FEASE pulls item-item weights toward content prior R
     prior = np.zeros((4, 4), dtype=np.float32)
@@ -176,3 +187,44 @@ def test_ease_fease_and_rdlae() -> None:
     fease = rusket.EASE(regularization=1.0, delta=10.0).fit(inter, content_prior=prior)
     assert fease.item_weights[0, 2] > base.item_weights[0, 2]
     assert np.allclose(np.diag(fease.item_weights), 0.0)
+
+
+def test_covisitation_metadata_alignment_and_corrupt_json_rejected() -> None:
+    import pytest
+
+    from rusket import _rusket as _rust  # type: ignore[attr-defined]
+
+    sessions = [["a", "b"], ["a", "c"]]
+    events = [["view", "buy"], ["view", "buy"]]
+    times = [[0.0, 10.0], [0.0, 10.0]]
+    cov = rusket.CoVisitation(
+        recency_half_life=10.0,
+        event_weights={("view", "buy"): 3.0},
+    ).fit(sessions, session_times=times, session_events=events)
+    assert isinstance(cov, rusket.model.SequentialRecommender)
+
+    # Unknown item in history must not discard aligned times/events.
+    ids_with_unk, scores_with_unk = cov.recommend_items(
+        ["__unknown__", "a"],
+        n=2,
+        history_times=[0.0, 100.0],
+        history_events=["view", "buy"],
+    )
+    ids_clean, scores_clean = cov.recommend_items(
+        ["a"],
+        n=2,
+        history_times=[100.0],
+        history_events=["buy"],
+    )
+    assert list(ids_with_unk) == list(ids_clean)
+    np.testing.assert_allclose(scores_with_unk, scores_clean, rtol=1e-6, atol=1e-6)
+
+    with pytest.raises(ValueError, match="history_times"):
+        cov.recommend_items(["a"], n=2, history_times=[1.0, 2.0])
+    with pytest.raises(ValueError, match="history_events"):
+        cov.recommend_items(["a"], n=2, history_events=["view", "buy"])
+
+    # Corrupted CSR state must be rejected at deserialization.
+    bad_json = '{"n_items":1,"indptr":[],"indices":[],"data":[]}'
+    with pytest.raises(ValueError, match="invalid CoVisitationModel state"):
+        _rust.CoVisitationModel.from_json_str(bad_json)  # type: ignore[attr-defined]

@@ -172,6 +172,8 @@ def export_onnx(
         ub = getattr(model, "_user_biases", None)
         ib = getattr(model, "_item_biases", None)
         gb = getattr(model, "_global_bias", None)
+        if gb is None:
+            gb = getattr(model, "_global_mean", None)
         if ub is not None:
             ub = np.ascontiguousarray(ub, dtype=np.float32)
         if ib is not None:
@@ -245,19 +247,53 @@ class OnnxSession:
         exclude_seen: list[set[int]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Run the ONNX model and return top-``k`` ``(item_ids, scores)`` per row."""
-        scores = self.run(feeds)[0].copy()
-        if exclude_seen is not None:
-            for r, seen in enumerate(exclude_seen):
-                if seen:
-                    scores[r, list(seen)] = -np.inf
+        if k < 0:
+            raise ValueError(f"k must be >= 0, got {k}")
+        scores = np.asarray(self.run(feeds)[0], dtype=np.float32)
         n_rows, n_items = scores.shape
-        kk = min(k, n_items)
-        out_ids = np.empty((n_rows, kk), dtype=np.int64)
-        out_scores = np.empty((n_rows, kk), dtype=np.float32)
+        if k == 0 or n_items == 0:
+            return (
+                np.empty((n_rows, 0), dtype=np.int64),
+                np.empty((n_rows, 0), dtype=np.float32),
+            )
+
+        row_ids_list: list[np.ndarray] = []
+        row_scores_list: list[np.ndarray] = []
         for r in range(n_rows):
             row = scores[r]
-            top = np.argpartition(row, -kk)[-kk:]
-            top = top[np.argsort(-row[top], kind="stable")]
-            out_ids[r] = top
-            out_scores[r] = row[top]
+            if exclude_seen is not None and r < len(exclude_seen) and exclude_seen[r]:
+                excluded = np.zeros(n_items, dtype=bool)
+                valid_seen = [idx for idx in exclude_seen[r] if 0 <= idx < n_items]
+                if valid_seen:
+                    excluded[valid_seen] = True
+                elig = np.flatnonzero(~excluded)
+            else:
+                elig = np.arange(n_items, dtype=np.int64)
+
+            take = min(k, len(elig))
+            if take == 0:
+                row_ids_list.append(np.empty(0, dtype=np.int64))
+                row_scores_list.append(np.empty(0, dtype=np.float32))
+                continue
+
+            elig_scores = row[elig]
+            if take < len(elig):
+                part = np.argpartition(elig_scores, -take)[-take:]
+                cand_ids = np.sort(elig[part])
+                cand_scores = row[cand_ids]
+            else:
+                cand_ids = elig
+                cand_scores = elig_scores
+            order = np.argsort(-cand_scores, kind="stable")
+            row_ids_list.append(cand_ids[order])
+            row_scores_list.append(cand_scores[order])
+
+        max_take = max((len(ids) for ids in row_ids_list), default=0)
+        out_ids = np.full((n_rows, max_take), -1, dtype=np.int64)
+        out_scores = np.full((n_rows, max_take), -np.inf, dtype=np.float32)
+        for r, (ids, scs) in enumerate(zip(row_ids_list, row_scores_list, strict=True)):
+            m = len(ids)
+            if m > 0:
+                out_ids[r, :m] = ids
+                out_scores[r, :m] = scs
         return out_ids, out_scores

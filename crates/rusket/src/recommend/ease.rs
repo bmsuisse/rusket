@@ -101,8 +101,8 @@ impl Ease {
             Some(xi) => diag
                 .iter()
                 .map(|&d_j| {
-                    let g = (1.0 - xi as f64) / d_j;
-                    -g.max(0.0)
+                    let g = ((1.0 - xi as f64) / d_j).max(lam);
+                    -g
                 })
                 .collect(),
         };
@@ -306,7 +306,8 @@ fn compute_precision_direct(interactions: &CsrView<'_>, lam: f64) -> Result<Mat<
     let par = Par::Seq;
 
     let mut gram = MatMut::from_column_major_slice_mut(&mut gram_buf, n_items, n_items);
-    let req = cholesky_in_place_scratch::<f64>(n_items, par, Default::default()).or(inverse_scratch::<f64>(n_items, par));
+    let req =
+        cholesky_in_place_scratch::<f64>(n_items, par, Default::default()).or(inverse_scratch::<f64>(n_items, par));
     let mut mem = MemBuffer::new(req);
     let stack = MemStack::new(&mut mem);
 

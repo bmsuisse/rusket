@@ -7,10 +7,10 @@ from typing import Any, Literal
 
 import numpy as np
 
-from ..model import ImplicitRecommender
+from ..model import SequentialRecommender
 
 
-class CoVisitation(ImplicitRecommender):
+class CoVisitation(SequentialRecommender):
     """Multi-event, time-decayed, popularity-debiased sparse Co-Visitation recommender.
 
     Implements the sparse top-K co-visitation blueprint popularized by Kaggle
@@ -55,7 +55,7 @@ class CoVisitation(ImplicitRecommender):
         event_weights: dict[tuple[Any, Any], float] | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.max_time_gap = float(max_time_gap)
         self.time_decay = time_decay
         self.time_decay_tau = float(time_decay_tau)
@@ -219,9 +219,24 @@ class CoVisitation(ImplicitRecommender):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Recommend top-N next items given a session history."""
         self._check_fitted()
-        enc_items = [self._item_map[it] for it in history if it in self._item_map]
-        enc_times = [float(t) for t in history_times] if history_times is not None else None
-        enc_events = [self._event_map.get(e, 0) for e in history_events] if history_events is not None else None
+        if history_times is not None and len(history_times) != len(history):
+            raise ValueError(f"history_times length ({len(history_times)}) must match history length ({len(history)}).")
+        if history_events is not None and len(history_events) != len(history):
+            raise ValueError(
+                f"history_events length ({len(history_events)}) must match history length ({len(history)})."
+            )
+        enc_items: list[int] = []
+        enc_times: list[float] | None = [] if history_times is not None else None
+        enc_events: list[int] | None = [] if history_events is not None else None
+        for idx, it in enumerate(history):
+            item_idx = self._item_map.get(it)
+            if item_idx is None:
+                continue
+            enc_items.append(item_idx)
+            if enc_times is not None and history_times is not None:
+                enc_times.append(float(history_times[idx]))
+            if enc_events is not None and history_events is not None:
+                enc_events.append(self._event_map.get(history_events[idx], 0))
         ids, scores = self._rust_model.recommend_items(
             enc_items,
             n,

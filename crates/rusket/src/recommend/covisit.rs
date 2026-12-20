@@ -430,43 +430,64 @@ impl CoVisitationModel {
         (&self.indptr, &self.indices, &self.data)
     }
 
-    /// Reconstruct a [`CoVisitationModel`] from validated CSR arrays.
-    pub fn from_csr(indptr: Vec<i64>, indices: Vec<i32>, data: Vec<f32>, n_items: usize) -> Result<Self> {
-        if indptr.len() != n_items.saturating_add(1) {
+    /// Configured pairwise time-decay kernel.
+    pub fn time_decay(&self) -> TimeDecay {
+        self.time_decay
+    }
+
+    /// Configured pairwise time-decay scale parameter `tau`.
+    pub fn time_decay_tau(&self) -> f64 {
+        self.time_decay_tau
+    }
+
+    /// Validate all CSR and metadata invariants on this model (e.g. after deserialization).
+    pub fn validate(&self) -> Result<()> {
+        if self.indptr.len() != self.n_items.saturating_add(1) {
             return Err(Error::InvalidSparseMatrix(format!(
                 "indptr len {} != n_items + 1 ({})",
-                indptr.len(),
-                n_items.saturating_add(1)
+                self.indptr.len(),
+                self.n_items.saturating_add(1)
             )));
         }
-        if indptr.first().copied() != Some(0) {
+        if self.indptr.first().copied() != Some(0) {
             return Err(Error::InvalidSparseMatrix("indptr[0] must be 0".into()));
         }
-        if indptr.windows(2).any(|w| w[1] < w[0]) {
+        if self.indptr.windows(2).any(|w| w[1] < w[0]) {
             return Err(Error::InvalidSparseMatrix(
                 "indptr must be monotonically non-decreasing".into(),
             ));
         }
-        let expected_nnz = usize::try_from(*indptr.last().unwrap_or(&0))
+        let expected_nnz = usize::try_from(*self.indptr.last().unwrap_or(&0))
             .map_err(|_| Error::InvalidSparseMatrix("indptr last entry exceeds usize".into()))?;
-        if indices.len() != expected_nnz || data.len() != expected_nnz {
+        if self.indices.len() != expected_nnz || self.data.len() != expected_nnz {
             return Err(Error::InvalidSparseMatrix(format!(
                 "indices len ({}) and data len ({}) must equal indptr last ({expected_nnz})",
-                indices.len(),
-                data.len()
+                self.indices.len(),
+                self.data.len()
             )));
         }
-        if let Some(&col) = indices.iter().find(|&&c| c < 0 || (c as usize) >= n_items) {
+        if let Some(&col) = self.indices.iter().find(|&&c| c < 0 || (c as usize) >= self.n_items) {
             return Err(Error::InvalidSparseMatrix(format!(
-                "column index {col} out of bounds for n_items ({n_items})"
+                "column index {col} out of bounds for n_items ({})",
+                self.n_items
             )));
         }
-        if data.iter().any(|v| !v.is_finite()) {
+        if self.data.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidSparseMatrix(
                 "similarity data values must be finite".into(),
             ));
         }
-        Ok(Self {
+        if !self.recency_half_life.is_finite() || self.recency_half_life < 0.0 {
+            return Err(Error::InvalidParameter(
+                "recency_half_life must be finite and >= 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reconstruct a [`CoVisitationModel`] from validated CSR arrays.
+    pub fn from_csr(indptr: Vec<i64>, indices: Vec<i32>, data: Vec<f32>, n_items: usize) -> Result<Self> {
+        let model = Self {
             n_items,
             indptr,
             indices,
@@ -475,7 +496,9 @@ impl CoVisitationModel {
             time_decay_tau: 3_600.0,
             recency_half_life: 0.0,
             event_weights: Vec::new(),
-        })
+        };
+        model.validate()?;
+        Ok(model)
     }
 
     /// Return the top-`k` most similar neighbors for `item_id`.

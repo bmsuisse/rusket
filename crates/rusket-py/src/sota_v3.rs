@@ -140,6 +140,9 @@ impl PyCoVisitationModel {
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let inner: CoVisitationModel = serde_json::from_str(s)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid CoVisitationModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -152,8 +155,12 @@ impl PyCoVisitationModel {
 
     /// Pickle state setter.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = serde_json::from_slice(state)
+        let inner: CoVisitationModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid CoVisitationModel state: {e}")))?;
+        self.inner = inner;
         Ok(())
     }
 
@@ -162,6 +169,9 @@ impl PyCoVisitationModel {
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let inner: CoVisitationModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid CoVisitationModel state: {e}")))?;
         Ok(Self { inner })
     }
 

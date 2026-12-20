@@ -53,10 +53,11 @@ class EASE(ImplicitRecommender):
     def __init__(
         self,
         regularization: float = 500.0,
-        diag_max: float | None = None,
-        delta: float = 0.0,
         verbose: int = 0,
         use_cuda: bool | None = None,
+        *,
+        diag_max: float | None = None,
+        delta: float = 0.0,
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat

@@ -63,6 +63,8 @@ def test_mf_family_onnx_parity(tmp_path: Path) -> None:
                 expected = expected + np.asarray(ib)[None, :]
             if gb is not None:
                 expected = expected + float(gb)
+            elif name == "svd":
+                expected = expected + float(model._global_mean)
 
             np.testing.assert_allclose(onnx_scores, expected, rtol=1e-4, atol=1e-5, err_msg=f"mismatch in {name}")
 
@@ -230,8 +232,46 @@ def test_fm_fpmc_and_pca_onnx_parity(tmp_path: Path) -> None:
     out = fpmc_sess.run(
         {
             "user_ids": np.array([0, 1], dtype=np.int64),
-            "last_item_ids": np.array([1, 2], dtype=np.int64),
+            "last_item_ids": np.array([fpmc._user_last_items[0], fpmc._user_last_items[1]], dtype=np.int64),
         }
     )[0]
     assert out.shape == (2, fpmc._n_items)
     assert np.all(np.isfinite(out))
+    for row, u in enumerate((0, 1)):
+        rust_items, rust_scores = fpmc.recommend_items(u, n=fpmc._n_items, exclude_seen=False)
+        np.testing.assert_allclose(out[row, rust_items], rust_scores, rtol=1e-4, atol=1e-5)
+
+
+def test_onnx_session_recommend_excludes_seen_and_handles_k_zero(tmp_path: Path) -> None:
+    inter = sp.csr_matrix(np.eye(3, dtype=np.float32))
+    ease = rusket.EASE(regularization=1.0).fit(inter)
+    p = tmp_path / "ease3.onnx"
+    ease.export_onnx(p)
+    sess = rusket.OnnxSession(p)
+    x = np.array([[1.0, 1.0, 0.0]], dtype=np.float32)
+
+    ids, scores = sess.recommend({"user_history": x}, k=3, exclude_seen=[{0, 1}])
+    assert ids.shape == (1, 1)
+    assert ids[0, 0] == 2
+    assert np.isfinite(scores[0, 0])
+
+    ids_all, scores_all = sess.recommend({"user_history": x}, k=3, exclude_seen=[{0, 1, 2}])
+    assert ids_all.shape == (1, 0)
+    assert scores_all.shape == (1, 0)
+
+    ids_zero, scores_zero = sess.recommend({"user_history": x}, k=0, exclude_seen=[{0}])
+    assert ids_zero.shape == (1, 0)
+    assert scores_zero.shape == (1, 0)
+
+
+def test_svd_onnx_matches_native_predict(tmp_path: Path) -> None:
+    csr = _make_cluster_csr()
+    svd = rusket.SVD(factors=4, iterations=10, seed=42).fit(csr)
+    p = tmp_path / "svd.onnx"
+    svd.export_onnx(p)
+    assert csr.shape is not None
+    n_users, n_items = int(csr.shape[0]), int(csr.shape[1])
+    onnx_scores = rusket.OnnxSession(p).score_users(list(range(n_users)))
+    for u in range(n_users):
+        for i in range(n_items):
+            np.testing.assert_allclose(onnx_scores[u, i], svd.predict(u, i), rtol=1e-4, atol=1e-5)
