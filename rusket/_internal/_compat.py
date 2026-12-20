@@ -62,7 +62,7 @@ def to_dataframe(data: Any) -> Any:
             return data.toPandas()
 
     # DuckDB relations / connections → Arrow zero-copy (Polars if installed, else Pandas)
-    if mod.startswith("duckdb"):
+    if mod.startswith(("_duckdb", "duckdb")):
         from ._dependencies import import_optional_dependency
 
         try:
