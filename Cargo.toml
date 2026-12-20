@@ -4,7 +4,7 @@ members = ["crates/rusket", "crates/rusket-py"]
 default-members = ["crates/rusket"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -23,8 +23,8 @@ safetensors = "0.5"
 arrow-array = "59.1.0"
 arrow-buffer = "59.1.0"
 arrow-schema = "59.1.0"
-pyo3 = "0.28.2"
-numpy = "0.28.0"
+pyo3 = "0.30.1"
+numpy = "0.30.0"
 mimalloc = { version = "0.1", default-features = false }
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1"

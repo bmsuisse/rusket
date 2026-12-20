@@ -41,7 +41,10 @@ def association_rules(
     # the returned type is re-converted to Spark/Polars by RuleMinerMixin.
     if not isinstance(df, pd.DataFrame):
         try:
-            if hasattr(df, "to_pandas"):
+            mod = getattr(type(df), "__module__", "") or ""
+            if type(df).__name__ == "Table" and mod.startswith("pyarrow"):
+                df = pd.DataFrame(df.to_pydict())
+            elif hasattr(df, "to_pandas"):
                 df = df.to_pandas()
             elif hasattr(df, "toPandas"):
                 df = df.toPandas()

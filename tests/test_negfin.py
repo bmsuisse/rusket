@@ -75,8 +75,8 @@ def test_negfin_compare_dense():
     res_eclat = mine(df, min_support=0.2, method="eclat")
 
     # Sort items within each tuple and sort the dataframe to compare
-    res_negfin["itemsets"] = res_negfin["itemsets"].apply(lambda x: tuple(sorted(x)))
-    res_eclat["itemsets"] = res_eclat["itemsets"].apply(lambda x: tuple(sorted(x)))
+    res_negfin["itemsets"] = [tuple(sorted(x)) for x in res_negfin["itemsets"]]
+    res_eclat["itemsets"] = [tuple(sorted(x)) for x in res_eclat["itemsets"]]
 
     res_negfin = res_negfin.sort_values(by=["support", "itemsets"]).reset_index(drop=True)
     res_eclat = res_eclat.sort_values(by=["support", "itemsets"]).reset_index(drop=True)

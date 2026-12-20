@@ -4,7 +4,7 @@
 //! Pandas 3.0+, Polars, PyArrow, DuckDB, and PySpark `applyInArrow` all pass
 //! tables zero-copy via `__arrow_c_stream__` without pulling in `pyo3-arrow`.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -88,21 +88,13 @@ impl PyTable {
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
         let reader = RecordBatchIterator::new(self.batches.clone().into_iter().map(Ok), self.schema.clone());
-        PyCapsule::new(
-            py,
-            FFI_ArrowArrayStream::new(Box::new(reader)),
-            Some(CString::new("arrow_array_stream").map_err(|e| PyRuntimeError::new_err(e.to_string()))?),
-        )
+        PyCapsule::new_with_value(py, FFI_ArrowArrayStream::new(Box::new(reader)), c"arrow_array_stream")
     }
 
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let schema =
             FFI_ArrowSchema::try_from(self.schema.as_ref()).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        PyCapsule::new(
-            py,
-            schema,
-            Some(CString::new("arrow_schema").map_err(|e| PyRuntimeError::new_err(e.to_string()))?),
-        )
+        PyCapsule::new_with_value(py, schema, c"arrow_schema")
     }
 }
 

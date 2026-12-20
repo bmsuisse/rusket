@@ -228,3 +228,12 @@ def test_covisitation_metadata_alignment_and_corrupt_json_rejected() -> None:
     bad_json = '{"n_items":1,"indptr":[],"indices":[],"data":[]}'
     with pytest.raises(ValueError, match="invalid CoVisitationModel state"):
         _rust.CoVisitationModel.from_json_str(bad_json)  # type: ignore[attr-defined]
+
+
+def test_zero_dep_onnx_export_without_onnxruntime(tmp_path: Path) -> None:
+    inter = sp.csr_matrix(np.eye(4, dtype=np.float32))
+    model = rusket.ALS(factors=4, iterations=3, seed=42).fit(inter)
+    out = tmp_path / "als.onnx"
+    model.export_onnx(out)
+    assert out.is_file()
+    assert out.stat().st_size > 100

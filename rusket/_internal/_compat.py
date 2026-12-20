@@ -67,7 +67,10 @@ def to_dataframe(data: Any) -> Any:
 
         try:
             pl = import_optional_dependency("polars")
-            return pl.from_arrow(data)
+            result = pl.from_arrow(data)
+            if isinstance(result, pl.Series) and isinstance(result.dtype, pl.Struct):
+                return result.struct.unnest()
+            return result
         except ImportError:
             if hasattr(data, "df"):
                 return data.df()

@@ -121,7 +121,7 @@ def test_optuna_optimize_mlflow_tracking(tmp_path: object) -> None:
     """When mlflow_tracking=True, runs should be logged to MLflow."""
     import mlflow
 
-    tracking_uri = f"file://{tmp_path}"
+    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment("rusket-optuna-test")
 

@@ -71,7 +71,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -85,7 +85,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - run: uv sync --dev --all-extras
+      - if: matrix.python-version != '3.15'
+        run: uv sync --dev --all-extras
+      - if: matrix.python-version == '3.15'
+        run: uv sync --dev --extra polars --extra pandas --extra duckdb --extra docs --extra network --extra tuning --extra mlflow
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run basedpyright
@@ -110,7 +113,7 @@ jobs:
           key: zero-deps
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - run: uvx maturin build --release --out dist
       - run: uv venv .venv-zero-deps
       - run: uv pip install --python .venv-zero-deps/bin/python dist/*.whl
@@ -122,7 +125,7 @@ jobs:
           import rusket
 
           assert hasattr(rusket, "Table"), "rusket.Table must exist"
-          forbidden = {"numpy", "pandas", "polars", "scipy", "pyarrow", "mlflow", "duckdb"}
+          forbidden = {"numpy", "pandas", "polars", "scipy", "pyarrow", "mlflow", "duckdb", "onnxruntime"}
           loaded = forbidden & set(sys.modules)
           assert not loaded, f"Unexpected runtime imports: {sorted(loaded)}"
           print("Zero-deps check passed: rusket.Table present, no optional deps imported")
