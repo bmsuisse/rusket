@@ -192,14 +192,14 @@ mine_hupm(data: 'Any', transaction_col: 'str', item_col: 'str', utility_col: 'st
 
 ### `mine_duckdb`
 
-Stream directly from a DuckDB query via Arrow RecordBatches.
+Stream directly from a DuckDB query via Arrow PyCapsule / RecordBatches.
 
 This is extremely memory efficient, bypassing Pandas entirely.
 
 ```python
 from rusket.miners.streaming import mine_duckdb
 
-mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, chunk_size: 'int' = 1000000) -> 'pd.DataFrame'
+mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, chunk_size: 'int' = 1000000, method: "typing.Literal['fpgrowth', 'eclat', 'fin', 'negfin', 'lcm']" = 'fpgrowth', use_colnames: 'bool' = True, column_names: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
 
 ---
@@ -4762,12 +4762,26 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - resolve Python P0 bugs, add Arrow PyCapsule bridge, safetensors persistence, and strict typing
 - anchor data/ and benches/ in .gitignore so crate sources and benches are packaged
+- run zero-deps wheel smoke test with python -I to avoid repo-root shadowing
+- skip benchmark test files in Python matrix CI
+- add pytest-timeout (60s) and durations to catch hanging tests
+- pin Java 17 and PYSPARK_PYTHON for PySpark 4.1 on ubuntu-latest
+- pass --find-interpreter for Linux/musllinux wheels and bump setup-java@v5
+- shorten collaborative-filtering keyword to fit crates.io 20-char limit
+
+### 📖 Documentation
+
+- add DuckDB installation and zero-copy SQL examples
 
 ### 📦 Miscellaneous
 
 - auto-format code with Ruff [skip ci]
 - add dual OIDC release CI, Rust examples, Criterion benchmarks, PCA optimization, and docs refresh
 - fix CI pre-flight checks (MSRV 1.88, uv.lock, ruff, basedpyright, release wheels)
+
+### 🔄 CI/CD
+
+- merge release jobs into ci.yml to match existing PyPI Trusted Publisher
 
 ### 🔧 Refactoring
 
@@ -4776,6 +4790,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### 🚀 Features
 
 - add SOTA recommenders (RP3Beta, ELSA, SANSA, GFCF), backprop gSASRec/BERT4Rec, HNSW ANN, and proptest suite
+- direct Arrow PyCapsule DuckDB integration, recommend_table(), example 16, and tests
 
 ### Style
 
