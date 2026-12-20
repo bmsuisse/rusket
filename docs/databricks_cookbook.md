@@ -33,17 +33,16 @@ We fit the high-performance ALS model using implicit feedback (e.g., sales amoun
 ```python
 # Train the model, optionally passing pandas or polars dataframe directly 
 # to avoid heavy JVM-to-Python serialization overhead when feasible
-als = rusket.ALS(
-    factors=64, 
-    iterations=15, 
-    alpha=40.0,
-    seed=42
-).from_transactions(
-    spark_purchases.toPandas(), 
+als = rusket.ALS.from_transactions(
+    spark_purchases.toPandas(),
     transaction_col="customer_id",
     item_col="article_id",
     rating_col="sales_amount",
-)
+    factors=64,
+    iterations=15,
+    alpha=40.0,
+    seed=42,
+).fit()
 ```
 
 ## 3. Extracting and Normalizing Latent Space (Embeddings)
@@ -114,7 +113,7 @@ import pyspark.sql.functions as F
 from pyspark.sql.window import Window
 
 # Define quantiles over the `score` per item or overall
-percent rank window
+# percent rank window
 w = Window.partitionBy("item_id").orderBy(F.col("score").desc())
 
 clustered = recommendations.withColumn(

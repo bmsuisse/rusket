@@ -6,11 +6,14 @@ Three complementary recommendation strategies: cart add-ons, personalised "For Y
 
 | Strategy | Best for | API |
 |---|---|---|
-| **"Frequently Bought Together"** | Cart add-ons, shelf placement | `FPGrowth` / `FPGrowth` |
-| **"For You" (Personalised)** | Homepage, email, loyalty | `ALS` / `BPR` |
-| **Nearest Neighbors** | Simple, strong baselines | `ItemKNN` / `UserKNN` |
+| **"Frequently Bought Together"** | Cart add-ons, shelf placement | `FPGrowth` / `Eclat` |
+| **"For You" (Personalised)** | Homepage, email, loyalty | `ALS` / `BPR` / `LightFM` |
+| **Nearest Neighbors & Co-Visitation** | Simple, strong baselines & real-time session signals | `ItemKNN` / `UserKNN` / `CoVisitation` |
+| **High-Recall Linear Autoencoders** | Closed-form & sparse SOTA recommenders | `EASE` / `FEASE` / `RDLAE` / `SANSA` |
 | **Hybrid** | Blend both signals | `Recommender` |
 | **Hybrid Embedding Fusion** | CF + semantic text in one vector space | `HybridEmbeddingIndex` |
+
+For the full algorithm catalog and model-selection guide, see [Algorithms](algorithms.md). To deploy trained recommenders with zero-dependency ONNX export, see [ONNX Export & Serving](onnx.md).
 
 ---
 
@@ -183,7 +186,7 @@ ids, scores = hybrid.query(item_id=42, n=10)
 ### Build an ANN index
 
 ```python
-# Native Rust random-projection forest (zero dependencies)
+# Native Rust HNSW ANN (zero dependencies)
 ann = hybrid.build_ann_index(backend="native")
 neighbors, dists = ann.kneighbors(hybrid.fused_embeddings[[42]], n_neighbors=10)
 

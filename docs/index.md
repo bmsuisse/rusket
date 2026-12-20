@@ -108,9 +108,16 @@ print(items)
 [3]
 <!-- /output -->
 
+## Highlights in v0.3.0
+
+- **New Recommenders & Hybrid Models:** `CoVisitation`, `LightFM` (hybrid collaborative + side features), plus sparse/closed-form `FEASE` and `RDLAE`.
+- **Sequential & Semantic Tokenization:** Pure-Rust `GRU4Rec`, `NextItemTransition`, and `SemanticIDTokenizer` (RQ-KMeans) alongside `FPMC`, `SASRec`, and `BERT4Rec`.
+- **Zero-Dependency ONNX Export & Serving:** `export_onnx()` and `OnnxSession` implemented directly in pure Rust with zero extra dependencies.
+- **Zero-Copy DuckDB Round-Trips:** Stream DuckDB relations straight into `rusket` via Arrow PyCapsule and query `recommend_table()` directly in SQL.
+
 ## Built for the Modern Data Stack
 
-`rusket` natively accepts Polars and Apache Spark DataFrames, backing straight into Rust memory with zero-copy Arrow buffers.
+`rusket` natively accepts Polars, DuckDB, and Apache Spark DataFrames, backing straight into Rust memory with zero-copy Arrow buffers.
 
 ```python
 import polars as pl
@@ -126,5 +133,12 @@ freq = fpgrowth(df, min_support=0.01, use_colnames=True)
 ---
 
 - [Get Started](quickstart.md) — Install rusket and run your first analysis in minutes
+- [Algorithms](algorithms.md) — Mining, collaborative filtering, `CoVisitation`, `LightFM`, and `SemanticIDTokenizer`
+- [Sequential Models](sequential.md) — `FPMC`, `SASRec`, `BERT4Rec`, `GRU4Rec`, and `NextItemTransition`
+- [ONNX Export & Serving](onnx.md) — Zero-dependency `export_onnx()` and `OnnxSession`
+- [Modern Data Stack](data-stack.md) — Polars, DuckDB zero-copy, Arrow PyCapsule, and PySpark
+- [Evaluation](evaluation.md) — Metrics, splits, cross-validation, and multi-stage pipelines
+- [Persistence](persistence.md) — Portable `.rusket` safetensors format and model loading
+- [Pure-Rust Crate](rust.md) — Embedding `rusket` directly from Rust
 - [API Reference](api-reference.md) — Full parameter documentation for all functions
 - [GitHub](https://github.com/bmsuisse/rusket) — Source code, issues, and contributions

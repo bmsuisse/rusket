@@ -299,15 +299,20 @@ def build_api_reference() -> str:
         ("from_spark", rusket.from_spark),
         ("from_arrow", rusket.from_arrow),
         ("evaluate", rusket.evaluate),
+        ("evaluate_next_item", rusket.evaluate_next_item),
         ("coverage_at_k", rusket.coverage_at_k),
         ("novelty_at_k", rusket.novelty_at_k),
         ("train_test_split", rusket.train_test_split),
         ("leave_one_out_split", rusket.leave_one_out_split),
         ("chronological_split", rusket.chronological_split),
         ("user_stratified_split", rusket.user_stratified_split),
+        ("group_temporal_split", rusket.group_temporal_split),
         ("cross_validate", rusket.cross_validate),
+        ("CrossValidationResult", rusket.CrossValidationResult),
         ("optuna_optimize", rusket.optuna_optimize),
+        ("OptunaSearchSpace", rusket.OptunaSearchSpace),
         ("load_model", rusket.load_model),
+        ("export_onnx", rusket.export_onnx),
         ("pca", rusket.pca),
         ("pca2", rusket.pca2),
         ("pca3", rusket.pca3),
@@ -318,6 +323,10 @@ def build_api_reference() -> str:
         ("enable_cuda", rusket.enable_cuda),
         ("disable_cuda", rusket.disable_cuda),
         ("is_cuda_enabled", rusket.is_cuda_enabled),
+        ("check_gpu_available", rusket.check_gpu_available),
+        ("enable_gpu", rusket.enable_gpu),
+        ("disable_gpu", rusket.disable_gpu),
+        ("is_gpu_enabled", rusket.is_gpu_enabled),
     ]
     for sym_name, obj in func_symbols:
         output_lines.append(_format_symbol(sym_name, obj, level=3))
@@ -382,14 +391,19 @@ def build_api_reference() -> str:
         ("NextBestAction", rusket.NextBestAction),
         ("EASE", rusket.EASE),
         ("RP3Beta", rusket.RP3Beta),
+        ("RP3beta", rusket.RP3beta),
         ("ELSA", rusket.ELSA),
         ("SANSA", rusket.SANSA),
         ("GFCF", rusket.GFCF),
+        ("CoVisitation", rusket.CoVisitation),
         ("ItemKNN", rusket.ItemKNN),
         ("UserKNN", rusket.UserKNN),
         ("FPMC", rusket.FPMC),
+        ("GRU4Rec", rusket.GRU4Rec),
+        ("NextItemTransition", rusket.NextItemTransition),
         ("SVD", rusket.SVD),
         ("LightGCN", rusket.LightGCN),
+        ("LightFM", rusket.LightFM),
         ("SASRec", rusket.SASRec),
         ("BERT4Rec", rusket.BERT4Rec),
         ("PopularityRecommender", rusket.PopularityRecommender),
@@ -425,21 +439,28 @@ def build_api_reference() -> str:
         ("PCA", rusket.PCA),
         ("IncrementalPCA", rusket.IncrementalPCA),
         ("PaCMAP", rusket.PaCMAP),
+        ("OnnxSession", rusket.OnnxSession),
+        ("SemanticIDTokenizer", rusket.SemanticIDTokenizer),
+        ("RQKMeans", rusket.RQKMeans),
         ("Pipeline", rusket.Pipeline),
     ]
     for sym_name, obj in util_symbols:
         output_lines.append(_format_symbol(sym_name, obj, level=3))
 
     # ------------------------------------------------------------------
-    # 4b. Visualization (rusket.viz)
+    # 4b. Submodules (mlflow, viz)
     # ------------------------------------------------------------------
-    output_lines.append("## Visualization (`rusket.viz`)")
+    output_lines.append("## Submodules & Visualization (`rusket.viz`, `rusket.mlflow`)")
     output_lines.append("")
-    output_lines.append("Graph and visualization utilities.  Requires `networkx` (`pip install networkx`).")
+    output_lines.append(
+        "Lazy-loaded integration submodules exported at top level: `viz` and `mlflow`. "
+        "Graph utilities require `networkx` (`pip install networkx`); MLflow tracking requires `mlflow`."
+    )
     output_lines.append("")
 
     viz_symbols: list[tuple[str, Any]] = [
         ("to_networkx", viz_mod.to_networkx),
+        ("to_networkxr", rusket.to_networkxr),
     ]
     for sym_name, obj in viz_symbols:
         output_lines.append(_format_symbol(f"rusket.viz.{sym_name}", obj, level=3))

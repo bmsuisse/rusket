@@ -126,9 +126,16 @@ freq = FPGrowth(csr).mine(min_support=0.001, column_names=sku_names)
 
 ## What's Next?
 
-- [API Reference](api-reference.md)
-- [Polars Support](polars.md)
-- [Recommender Workflows](recommender.md)
+- [Algorithms](algorithms.md) — Explore `CoVisitation`, `LightFM`, `SemanticIDTokenizer`, `EASE`/`FEASE`/`RDLAE`, and mining algorithms
+- [Sequential Models](sequential.md) — Session-based modeling with `GRU4Rec`, `NextItemTransition`, `FPMC`, `SASRec`, and `BERT4Rec`
+- [ONNX Export & Serving](onnx.md) — Zero-dependency `export_onnx()` and `OnnxSession` inference
+- [Modern Data Stack](data-stack.md) — DuckDB zero-copy round-trips, Polars, Arrow, and PySpark
+- [Evaluation](evaluation.md) — Ranking metrics, splits, cross-validation, and multi-stage pipelines
+- [Persistence](persistence.md) — Portable `.rusket` safetensors format
+- [Pure-Rust Crate](rust.md) — Use `rusket` directly in Rust services
+- [Recommender Workflows](recommender.md) — End-to-end cart, personalized, and hybrid examples
+- [API Reference](api-reference.md) — Full parameter documentation
+
 ## Saving and Serving Models
 
 `rusket` models use a unified `BaseModel` that provides `.save()` and `.load()` functionality. You can also export trained models to a Vector Database (like LanceDB, FAISS, or Qdrant) for fast, real-time serving in production.

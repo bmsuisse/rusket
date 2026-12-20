@@ -94,4 +94,4 @@ con.sql("""
 """).show()
 ```
 
-See [`examples/16_duckdb_integration.py`](../examples/16_duckdb_integration.py) for a complete runnable script covering `mine_duckdb`, `FPMiner.add_arrow_stream`, `from_transactions_csr`, `ALS`/`RP3Beta` → `recommend_table()`, and `FPGrowth.from_transactions`.
+See [`examples/16_duckdb_integration.py`](https://github.com/bmsuisse/rusket/blob/main/examples/16_duckdb_integration.py) for a complete runnable script covering `mine_duckdb`, `FPMiner.add_arrow_stream`, `from_transactions_csr`, `ALS`/`RP3Beta` → `recommend_table()`, and `FPGrowth.from_transactions`.

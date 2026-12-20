@@ -16,10 +16,11 @@ Default features: `["mining", "recommend", "evaluation", "parallel"]`.
 | Feature | Enables | Key Dependencies |
 |---|---|---|
 | `mining` | FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM/EFIM, PrefixSpan, association rules, streaming miner | — |
-| `recommend` | ALS (CG/Cholesky/eALS), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased | `faer` |
-| `sequential` | FPMC, SASRec/gSASRec, BERT4Rec (pure-Rust backprop transformer) | `recommend` |
+| `recommend` | ALS (CG/Cholesky/eALS), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, CoVisitation (`covisit`), LightFM (`lightfm`), LightGCN, FM, NMF, ContentBased | `faer` |
+| `sequential` | FPMC, SASRec/gSASRec, BERT4Rec (pure-Rust backprop transformer), GRU4Rec (`gru4rec`), NextItemTransition (`transition`) | `recommend` |
 | `evaluation` | Ranking metrics (NDCG, HR, Precision, Recall), train/test & LOO splits, CV, multi-stage `Pipeline` | `recommend` |
-| `embed` | PCA, IncrementalPCA, PaCMAP, NN-Descent, native ANN index | `faer` |
+| `embed` | PCA, IncrementalPCA, PaCMAP, NN-Descent, RQ-KMeans (`rq_kmeans`), native HNSW ANN index | `faer` |
+| `onnx` | Pure-Rust ONNX protobuf writer and inference session (`export_onnx()` / `OnnxSession`) | — (zero extra deps) |
 | `parallel` | Rayon multi-threading across mining, training, and scoring | `rayon` |
 | `serde` | `Serialize`/`Deserialize` derives for model/config structs | `serde` |
 | `safetensors` | Portable `.rusket` (`manifest.json` + `tensors.safetensors`) model I/O | `safetensors`, `serde`, `serde_json`, `bytemuck`, `recommend` |

@@ -7,37 +7,52 @@ nav = [
   { "Getting Started" = [
     { "Introduction" = "index.md" },
     { "Quick Start" = "quickstart.md" },
+    { "Algorithms & Selection Guide" = "algorithms.md" },
   ]},
-  { "User Guide" = [
-    { "API Reference" = "api-reference.md" },
-    { "Cookbooks & Notebooks" = [
-      { "General Cookbook" = "cookbook.md" },
-      { "Databricks Cookbook" = "databricks_cookbook.md" },
-      { "1. Online Retail & Basket Analysis" = "notebooks/1_online_retail_basket_analysis.md" },
-      { "2. MovieLens Recommendations" = "notebooks/2_movielens_recommendations.md" },
-      { "3. E-Commerce Lifecycle Mining" = "notebooks/3_ecommerce_lifecycle_mining.md" },
-      { "4. LightGCN Recommendations" = "notebooks/4_lightgcn_ecommerce_recommendations.md" },
-      { "5. SASRec Next Best Product" = "notebooks/5_sasrec_next_best_product.md" },
-      { "6. Optuna Hyperparameter Tuning" = "notebooks/6_optuna_tuning.md" },
-      { "7. Next-Item Prediction" = "notebooks/7_next_item_prediction_combined.md" },
-      { "8. E-Shop Vector Recommendations" = "notebooks/8_eshop_vector_recommendations.md" },
-    ]},
+  { "Recommendations & Sequential" = [
     { "Recommender Workflows" = "recommender.md" },
+    { "Sequential & Next-Item" = "sequential.md" },
     { "Pipeline API" = "pipeline.md" },
-    { "MLOps & Tracking" = "mlops.md" },
-    { "GPU Acceleration" = "gpu.md" },
     { "Vector Databases" = "vectordb.md" },
-    { "Streaming & Big Data" = "streaming.md" },
-    { "PySpark Integration" = "spark.md" },
+  ]},
+  { "Evaluation & MLOps" = [
+    { "Evaluation & Tuning" = "evaluation.md" },
+    { "Model Persistence & MLflow" = "persistence.md" },
+    { "ONNX Export & Serving" = "onnx.md" },
+    { "MLOps & Tracking" = "mlops.md" },
+  ]},
+  { "Data Stack & Scale" = [
+    { "Modern Data Stack (Arrow)" = "data-stack.md" },
     { "Polars Support" = "polars.md" },
+    { "PySpark Integration" = "spark.md" },
+    { "Streaming & Big Data" = "streaming.md" },
+    { "GPU Acceleration" = "gpu.md" },
+  ]},
+  { "Cookbooks & Notebooks" = [
+    { "General Cookbook" = "cookbook.md" },
+    { "Databricks Cookbook" = "databricks_cookbook.md" },
+    { "1. Online Retail & Basket Analysis" = "notebooks/1_online_retail_basket_analysis.md" },
+    { "2. MovieLens Recommendations" = "notebooks/2_movielens_recommendations.md" },
+    { "3. E-Commerce Lifecycle Mining" = "notebooks/3_ecommerce_lifecycle_mining.md" },
+    { "4. LightGCN Recommendations" = "notebooks/4_lightgcn_ecommerce_recommendations.md" },
+    { "5. SASRec Next Best Product" = "notebooks/5_sasrec_next_best_product.md" },
+    { "6. Optuna Hyperparameter Tuning" = "notebooks/6_optuna_tuning.md" },
+    { "7. Next-Item Prediction" = "notebooks/7_next_item_prediction_combined.md" },
+    { "8. E-Shop Vector Recommendations" = "notebooks/8_eshop_vector_recommendations.md" },
+  ]},
+  { "Internals & Performance" = [
+    { "Rust Crate" = "rust.md" },
+    { "Architecture" = "architecture.md" },
     { "Benchmarks" = "benchmarks.md" },
     { "The 1B Challenge" = "1b-challenge.md" },
-    { "Architecture" = "architecture.md" },
   ]},
   { "Reference" = [
+    { "API Reference" = "api-reference.md" },
     { "Changelog" = "changelog.md" },
   ]},
 ]
+
+extra_css = ["assets/extra.css"]
 
 [project.repo]
 url = "https://github.com/bmsuisse/rusket"

@@ -182,14 +182,14 @@ mine_hupm(data: 'Any', transaction_col: 'str', item_col: 'str', utility_col: 'st
 
 ### `mine_duckdb`
 
-Stream directly from a DuckDB query via Arrow RecordBatches.
+Stream directly from a DuckDB query via Arrow PyCapsule / RecordBatches.
 
 This is extremely memory efficient, bypassing Pandas entirely.
 
 ```python
 from rusket.miners.streaming import mine_duckdb
 
-mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, chunk_size: 'int' = 1000000) -> 'pd.DataFrame'
+mine_duckdb(con: 'Any', query: 'str', n_items: 'int', txn_col: 'str', item_col: 'str', min_support: 'float' = 0.5, max_len: 'int | None' = None, chunk_size: 'int' = 1000000, method: "typing.Literal['fpgrowth', 'eclat', 'fin', 'negfin', 'lcm']" = 'fpgrowth', use_colnames: 'bool' = True, column_names: 'list[str] | None' = None) -> 'pd.DataFrame'
 ```
 
 ---
@@ -420,6 +420,41 @@ evaluate(model: 'Any', test_interactions: 'Any', k: 'int' = 10, metrics: 'list[M
 
 ---
 
+### `evaluate_next_item`
+
+Evaluate a next-item predictor across all prefix positions with sliced metrics.
+
+Computes ``hit_at_1``, ``hit_at_{k}``, ``mrr_at_{k}``, ``count``, and
+``unseen_item`` for slices: ``all``, ``first``, ``first_five``,
+``second`` / ``third`` / ``fourth``, and per-context slices when
+``contexts`` is supplied.
+
+```python
+from rusket.evaluation.metrics import evaluate_next_item
+
+evaluate_next_item(model: 'Any', sequences: 'Any', k: 'int' = 5, *, users: 'Any' = None, contexts: 'Any' = None, profiles: 'Any' = None, boosts: 'Any' = None, exclude_seen: 'bool' = False, max_positions: 'int | None' = None, active_targets: 'set[Any] | None' = None) -> 'dict[str, dict[str, int | float]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| model | GRU4Rec \| NextItemTransition \| Any | Fitted sequential model exposing ``recommend_batch(...)``. |
+| sequences | sequence of sequences | Held-out item sequences. |
+| k | int, default=5 | Cutoff rank for Hit@k and MRR@k. |
+| users, contexts, profiles, boosts | sequence, optional | Per-sequence optional conditioning inputs forwarded to ``recommend_batch``. |
+| exclude_seen | bool, default=False | Whether to exclude prefix items from predictions. |
+| max_positions | int, optional | If provided, only evaluates positions ``0..min(len(seq), max_positions)``. |
+| active_targets | set, optional | If provided, only evaluates targets belonging to this active catalog set. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| dict[str, dict[str, int \| float]] |  | Mapping from slice name to metric dictionary. |
+
+---
+
 ### `coverage_at_k`
 
 Compute the catalog coverage at k.
@@ -600,6 +635,37 @@ user_stratified_split(df: 'pd.DataFrame', user_col: 'str', test_size: 'float' = 
 
 ---
 
+### `group_temporal_split`
+
+Temporal whole-group train / validation / test split with zero leakage.
+
+Groups whose timestamps span ``val_from`` or ``test_from`` are excluded so
+that no linked documents/sessions leak across split boundaries.
+
+```python
+from rusket.evaluation.splitting import group_temporal_split
+
+group_temporal_split(df: 'Any', group_col: 'str', timestamp_col: 'str', val_from: 'Any', test_from: 'Any') -> 'tuple[Any, Any, Any, int]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| df | pd.DataFrame \| pl.DataFrame \| DuckDBPyRelation | Input event/document table. |
+| group_col | str | Column identifying linked groups (e.g. order/revision family). |
+| timestamp_col | str | Timestamp column comparable to ``val_from`` and ``test_from``. |
+| val_from | comparable | Strict lower bound of the validation window. |
+| test_from | comparable | Strict lower bound of the test window (must satisfy ``val_from < test_from``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, int] |  | ``(train_df, val_df, test_df, excluded_groups)``. |
+
+---
+
 ### `cross_validate`
 
 K-fold grid-search cross-validation for implicit recommenders.
@@ -660,6 +726,27 @@ cross_validate(model_class: 'type', df: 'pd.DataFrame', user_col: 'str', item_co
 >>> print(result.best_params)
 >>> print(result.best_score)
 ```
+
+---
+
+### `CrossValidationResult`
+
+Result of a cross-validation hyperparameter search.
+
+```python
+from rusket.evaluation.model_selection import CrossValidationResult
+
+CrossValidationResult(best_params: 'dict[str, Any]' = <factory>, best_score: 'float' = 0.0, results: 'list[dict[str, Any]]' = <factory>, best_model: 'Any | None' = None) -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| best_params | dict[str, Any] | Hyperparameter configuration that maximised the target metric. |
+| best_score | float | Mean score of the best configuration across folds. |
+| results | list[dict[str, Any]] | Full results for every parameter configuration. Each dict contains ``"params"``, ``"mean_<metric>"``, ``"std_<metric>"`` for all computed metrics, and ``"fold_scores"`` with per-fold detail. |
+| best_model | Any \| None | If ``refit_best=True`` was passed to :func:`cross_validate`, this holds the model retrained on the **full** dataset with the best parameters.  Otherwise ``None``. |
 
 ---
 
@@ -733,6 +820,36 @@ With MLflow tracking::
 
 ---
 
+### `OptunaSearchSpace`
+
+Defines the search space for a single hyperparameter.
+
+Use the class methods to create search space entries::
+
+    OptunaSearchSpace.int("factors", 16, 256, log=True)
+    OptunaSearchSpace.float("regularization", 1e-4, 1.0, log=True)
+    OptunaSearchSpace.categorical("use_eals", [True, False])
+
+```python
+from rusket.evaluation.optuna import OptunaSearchSpace
+
+OptunaSearchSpace(name: 'str', kind: 'str' = 'float', low: 'Any' = None, high: 'Any' = None, choices: 'list[Any] | None' = None, log: 'bool' = False, step: 'int | float | None' = None) -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| name | str | The hyperparameter name (must match the model constructor kwarg). |
+| kind | str | One of ``"int"``, ``"float"``, or ``"categorical"``. |
+| low | Any | Lower bound (for int/float). |
+| high | Any | Upper bound (for int/float). |
+| choices | list[Any] \| None | The list of choices (for categorical). |
+| log | bool | Whether to sample in log-space (for int/float). |
+| step | int \| float \| None | Step size (for int/float). |
+
+---
+
 ### `load_model`
 
 Load a previously saved model from disk.
@@ -757,6 +874,28 @@ load_model(path: 'str | Path') -> 'Any'
 | Name | Type | Description |
 | --- | --- | --- |
 | BaseModel |  | The restored model. |
+
+---
+
+### `export_onnx`
+
+Export a fitted ``rusket`` model to a standard ONNX opset-17 file.
+
+Encoding happens in **pure Rust with zero external dependencies** (no
+``onnx``, no ``torch``, no ``onnxruntime`` required to export).
+
+Supported models:
+- Matrix factorization: ``ALS``, ``eALS``, ``BPR``, ``SVD``, ``NMF``, ``LightGCN``, ``LightFM``
+- Linear / graph: ``EASE``, ``ELSA``, ``SANSA``, ``RP3Beta``, ``ItemKNN``, ``GFCF``, ``CoVisitation``
+- Sequential neural: ``GRU4Rec``, ``SASRec``, ``BERT4Rec``, ``FPMC``
+- Factorization machines: ``FM``
+- Dimensionality reduction: ``PCA``, ``IncrementalPCA``
+
+```python
+from rusket.export.onnx import export_onnx
+
+export_onnx(model: 'Any', path: 'str | Path', *, max_dense_elements: 'int' = 250000000) -> 'Path'
+```
 
 ---
 
@@ -899,6 +1038,61 @@ true current state rather than the state before autodetection ran.
 from rusket._internal._config import is_cuda_enabled
 
 is_cuda_enabled() -> 'bool'
+```
+
+---
+
+### `check_gpu_available`
+
+Check if a CUDA backend is available without raising.
+
+```python
+from rusket.integrations.cuda import check_gpu_available
+
+check_gpu_available() -> 'bool'
+```
+
+---
+
+### `enable_gpu`
+
+Enable CUDA acceleration globally for all rusket models.
+
+After calling this, every model created without an explicit ``use_cuda``
+argument will default to CUDA.  Individual models can still override
+with ``use_cuda=False``.
+
+```python
+from rusket._internal._config import enable_gpu
+
+enable_gpu() -> 'None'
+```
+
+---
+
+### `disable_gpu`
+
+Disable CUDA acceleration globally (the default).
+
+```python
+from rusket._internal._config import disable_gpu
+
+disable_gpu() -> 'None'
+```
+
+---
+
+### `is_gpu_enabled`
+
+Return ``True`` if CUDA acceleration is globally enabled.
+
+Resolves any still-pending autodetect probe first, so this reports the
+true current state rather than the state before autodetection ran.
+
+```python
+from rusket._internal._config import is_gpu_enabled
+
+is_gpu_enabled() -> 'bool'
 ```
 
 ---
@@ -1867,7 +2061,7 @@ inference, particularly on datasets with strong item-item correlations.
 ```python
 from rusket.recommenders.ease import EASE
 
-EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
+EASE(regularization: 'float' = 500.0, diag_max: 'float | None' = None, delta: 'float' = 0.0, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -1884,7 +2078,7 @@ Fit the model to the user-item interaction matrix (Rust-accelerated).
 ```python
 from rusket.recommenders.ease import EASE.fit
 
-EASE.fit(interactions: 'Any' = None, max_memory_gb: 'float' = 8.0) -> 'EASE'
+EASE.fit(interactions: 'Any' = None, max_memory_gb: 'float' = 8.0, content_prior: 'Any' = None, delta: 'float | None' = None) -> 'EASE'
 ```
 
 **Parameters**
@@ -2022,6 +2216,137 @@ Return the top-N most similar items to ``item_id``.
 from rusket.recommenders.rp3beta import RP3Beta.similar_items
 
 RP3Beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+---
+
+### `RP3beta`
+
+RP3beta graph-based implicit collaborative filtering recommender.
+
+Computes the 3-step bipartite random walk transition probabilities
+``P_ui = A_ui / d_u`` and ``P_iu = A_ui / d_i``, then builds the
+popularity-debiased sparse item-item similarity matrix:
+
+.. math::
+
+    W_{ij} = \frac{(P_{iu}^T P_{ui})_{ij}^{\alpha}}{d_j^{\beta}}, \quad i \neq j
+
+```python
+from rusket.recommenders.rp3beta import RP3beta
+
+RP3beta(alpha: 'float' = 0.85, beta: 'float' = 0.4, top_k: 'int' = 100, normalize_similarity: 'bool' = False, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| alpha | float, default=0.85 | Exponent applied to the 3-step random walk transition probabilities. |
+| beta | float, default=0.4 | Popularity debiasing exponent applied to destination item degrees. |
+| top_k | int, default=100 | Maximum number of neighbors retained per item row. |
+| normalize_similarity | bool, default=False | If True, L1-normalize each row of the similarity matrix after top-K pruning. |
+| verbose | int, default=0 | Verbosity level. |
+
+#### `RP3beta.fit`
+
+Fit the RP3beta similarity graph on the user-item interaction matrix.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.fit
+
+RP3beta.fit(interactions: 'Any' = None) -> 'RP3Beta'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| interactions | scipy.sparse matrix or numpy.ndarray, optional | Interaction matrix of shape ``(n_users, n_items)``. If None, uses the matrix prepared by :meth:`from_transactions`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| RP3Beta |  | The fitted recommender instance. |
+
+---
+
+#### `RP3beta.recommend_batch`
+
+Recommend top-N items for a batch of users.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.recommend_batch
+
+RP3beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_ids | array-like of int | Sequence of zero-based user indices. |
+| n | int, default=10 | Number of recommendations per user. |
+| exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+
+---
+
+#### `RP3beta.recommend_items`
+
+Recommend top-N items for a single user.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.recommend_items
+
+RP3beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `RP3beta.similar_items`
+
+Return the top-N most similar items to ``item_id``.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.similar_items
+
+RP3beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2432,6 +2757,97 @@ GFCF.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 
 ---
 
+### `CoVisitation`
+
+Multi-event, time-decayed, popularity-debiased sparse Co-Visitation recommender.
+
+Implements the sparse top-K co-visitation blueprint popularized by Kaggle
+OTTO and KDD Cup winning pipelines — entirely in parallel pure Rust with
+zero GPU requirement.
+
+```python
+from rusket.recommenders.covisit import CoVisitation
+
+CoVisitation(max_time_gap: 'float' = 86400.0, time_decay: "Literal['inverse', 'exponential']" = 'inverse', time_decay_tau: 'float' = 3600.0, recency_half_life: 'float' = 0.0, alpha: 'float' = 0.5, beta: 'float' = 0.5, top_k_neighbors: 'int' = 50, max_session_len: 'int' = 50, symmetric: 'bool' = False, event_weights: 'dict[tuple[Any, Any], float] | None' = None, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| max_time_gap | float, default=86400.0 | Maximum allowed gap between paired events in the same session (``<= 0`` disables). |
+| time_decay | {"inverse", "exponential"}, default="inverse" | Pairwise time decay kernel. |
+| time_decay_tau | float, default=3600.0 | Decay scale parameter in the same units as timestamps. |
+| recency_half_life | float, default=0.0 | Half-life for global recency decay relative to the latest timestamp (``<= 0`` disables). |
+| alpha | float, default=0.5 | Source item degree debiasing exponent ``d_i^alpha``. |
+| beta | float, default=0.5 | Target item degree debiasing exponent ``d_j^beta``. |
+| top_k_neighbors | int, default=50 | Maximum co-visited neighbors retained per item row. |
+| max_session_len | int, default=50 | Cap pair generation to the newest ``max_session_len`` events per session. |
+| symmetric | bool, default=False | If ``True``, accumulate undirected pairs ``(i, j)`` and ``(j, i)``. |
+| event_weights | dict[tuple[str \| int, str \| int], float], optional | Optional ``(src_event, dst_event) -> weight`` multipliers. |
+
+#### `CoVisitation.fit`
+
+Fit the sparse top-K Co-Visitation index in parallel Rust.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.fit
+
+CoVisitation.fit(sessions: 'Sequence[Sequence[Any]] | None' = None, *, session_times: 'Sequence[Sequence[float]] | None' = None, session_events: 'Sequence[Sequence[Any]] | None' = None) -> 'CoVisitation'
+```
+
+---
+
+#### `CoVisitation.recommend_batch`
+
+Recommend top-N items for a batch of histories in parallel Rust.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.recommend_batch
+
+CoVisitation.recommend_batch(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[list[list[Any]], np.ndarray]'
+```
+
+---
+
+#### `CoVisitation.recommend_items`
+
+Recommend top-N next items given a session history.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.recommend_items
+
+CoVisitation.recommend_items(history: 'Sequence[Any]', n: 'int' = 10, *, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `CoVisitation.recommend_table`
+
+Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.recommend_table
+
+CoVisitation.recommend_table(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True) -> 'Any'
+```
+
+---
+
+#### `CoVisitation.similar_items`
+
+Return top-N co-visited neighbor items for ``item_id``.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.similar_items
+
+CoVisitation.similar_items(item_id: 'Any', n: 'int' = 5) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+---
+
 ### `ItemKNN`
 
 Ultra-fast Sparse Item-Item K-Nearest Neighbors Recommender.
@@ -2627,6 +3043,227 @@ Top-N sequential items for a user.
 from rusket.sequential.fpmc import FPMC.recommend_items
 
 FPMC.recommend_items(user_id: 'int', timestamp: 'int | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+```
+
+---
+
+---
+
+### `GRU4Rec`
+
+Weight-tied 1-layer GRU sequential next-item predictor written in pure Rust.
+
+Supports position-0 cold-start prediction from an empty prefix ``[]`` via a
+learned ``BOS`` token and optional user/context conditioning that initializes
+the hidden state ``h_0 = user_emb[u] + context_emb[c]``.
+
+Also supports warm-starting from a previously fitted :class:`GRU4Rec` model
+when vocabularies grow over time (transfers GRU weights and matched item,
+user, and context embedding rows by original label).
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec
+
+GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, seed: 'int' = 42, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | int, default=64 | Embedding and GRU hidden dimension. |
+| max_seq | int, default=32 | Maximum history prefix length (older items are dropped). |
+| epochs | int, default=10 | Number of training epochs. |
+| batch_size | int, default=64 | Mini-batch size of prefix examples per AdamW step. |
+| learning_rate | float, default=0.003 | AdamW learning rate. |
+| weight_decay | float, default=1e-4 | Decoupled AdamW weight decay coefficient. |
+| n_negatives | int, default=256 | Number of negative samples used when sampled softmax is active. |
+| sampled_softmax_threshold | int, default=1024 | Switch from full softmax to sampled softmax when ``n_items > threshold``. |
+| unknown_dropout | float, default=0.05 | Probability of masking an input token to ``UNK`` during training. |
+| context_dropout | float, default=0.15 | Probability of dropping user/context conditioning during training. |
+| max_grad_norm | float, default=5.0 | Global L2 gradient clipping threshold (``<= 0`` disables clipping). |
+| min_item_groups | int, default=1 | Minimum distinct sequences/groups an item must appear in to enter the vocab. |
+| min_user_groups | int, default=1 | Minimum distinct sequences/groups a user must appear in to enter the vocab. |
+| seed | int, default=42 | Deterministic PRNG seed. |
+
+#### `GRU4Rec.fit`
+
+Fit the pure-Rust GRU4Rec model.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.fit
+
+GRU4Rec.fit(sequences: 'Sequence[Sequence[Any]] | None' = None, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, groups: 'Sequence[Any] | None' = None, warm_start: 'GRU4Rec | None' = None) -> 'GRU4Rec'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| sequences | sequence of sequences, optional | Training item sequences (each inner sequence may contain strings or ints). When omitted, uses data loaded via :meth:`from_transactions`. |
+| users | sequence, optional | Per-sequence user IDs (optional conditioning / cold-start). |
+| contexts | sequence, optional | Per-sequence context labels (e.g. document type or channel). |
+| groups | sequence, optional | Per-sequence group IDs used for ``min_item_groups`` / ``min_user_groups``. |
+| warm_start | GRU4Rec, optional | Previously fitted model with the same ``factors`` to transfer weights from. |
+
+---
+
+#### `GRU4Rec.recommend_batch`
+
+Recommend top-N next items for a batch of prefix sequences in parallel Rust.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.recommend_batch
+
+GRU4Rec.recommend_batch(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
+```
+
+---
+
+#### `GRU4Rec.recommend_items`
+
+Recommend top-N next items for a single prefix sequence (may be empty ``[]``).
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.recommend_items
+
+GRU4Rec.recommend_items(sequence: 'Sequence[Any]', n: 'int' = 10, *, user: 'Any' = None, context: 'Any' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `GRU4Rec.recommend_table`
+
+Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`.
+
+Directly queryable in DuckDB SQL via ``FROM recs JOIN products USING (item_id)``.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.recommend_table
+
+GRU4Rec.recommend_table(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'Any'
+```
+
+---
+
+---
+
+### `NextItemTransition`
+
+Multi-order distance-decayed transition recommender with cold-start profiles.
+
+Combines:
+- Distance-decayed Markov transitions over the latest ``window`` items (``1 / distance^decay``).
+- Optional position-specific first-item anchor transitions.
+- Recurring item & user group eligibility filtering (``min_item_groups``, ``min_user_groups``).
+- Hierarchical recency-decayed cold-start backoff profiles and Reciprocal-Rank Fusion
+  (RRF) secondary context boosts for empty prefixes (``[]``).
+- Active-catalog filtering at inference time.
+- Empirical sequence termination estimator (:meth:`predict_end_probability`).
+
+```python
+from rusket.sequential.transition import NextItemTransition
+
+NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_weight: 'float' = 0.0, anchor_positions: 'int' = 3, user_weight: 'float' = 0.5, context_weight: 'float' = 0.2, start_weight: 'float' = 0.05, popularity_weight: 'float' = 0.01, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, recency_half_life: 'float' = 90.0, profile_top_k: 'int' = 20, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| window | int, default=4 | Look-back window length for Markov transitions. |
+| distance_decay | float, default=1.0 | Decay exponent ``p`` in ``1 / distance^p``. |
+| first_item_weight | float, default=0.0 | Weight for ``(position, first_item) -> next`` anchor transitions. |
+| anchor_positions | int, default=3 | Number of follow-up positions covered by first-item anchors. |
+| user_weight | float, default=0.50 | Weight on user start-item distribution prior. |
+| context_weight | float, default=0.20 | Weight on context start-item distribution prior. |
+| start_weight | float, default=0.05 | Weight on global start-item distribution prior. |
+| popularity_weight | float, default=0.01 | Weight on global item popularity prior. |
+| min_item_groups | int, default=1 | Minimum distinct groups an item must appear in to be eligible. |
+| min_user_groups | int, default=1 | Minimum distinct groups a user must appear in to be eligible. |
+| recency_half_life | float, default=90.0 | Half-life for exponential recency decay in days (when timestamps are datetimes) or native numeric units. |
+| profile_top_k | int, default=20 | Maximum items stored per cold-start profile key. |
+
+#### `NextItemTransition.fit`
+
+Fit the pure-Rust multi-order transition model.
+
+```python
+from rusket.sequential.transition import NextItemTransition.fit
+
+NextItemTransition.fit(sequences: 'Sequence[Sequence[Any]] | None' = None, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, groups: 'Sequence[Any] | None' = None, timestamps: 'Sequence[float] | None' = None, profile_tiers: 'Sequence[tuple[int, Sequence[str | None]]] | None' = None, boost_profiles: 'Sequence[tuple[float, int, Sequence[str | None]]] | None' = None, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'NextItemTransition'
+```
+
+---
+
+#### `NextItemTransition.predict_end_probabilities`
+
+Estimate termination probabilities in ``[0, 1]`` for a batch of prefixes.
+
+```python
+from rusket.sequential.transition import NextItemTransition.predict_end_probabilities
+
+NextItemTransition.predict_end_probabilities(sequences: 'Sequence[Sequence[Any]]', *, contexts: 'Sequence[Any] | None' = None) -> 'np.ndarray'
+```
+
+---
+
+#### `NextItemTransition.predict_end_probability`
+
+Estimate the probability in ``[0, 1]`` that the sequence ends after ``sequence``.
+
+```python
+from rusket.sequential.transition import NextItemTransition.predict_end_probability
+
+NextItemTransition.predict_end_probability(sequence: 'Sequence[Any]', *, context: 'Any' = None) -> 'float'
+```
+
+---
+
+#### `NextItemTransition.recommend_batch`
+
+Recommend top-N next items for a batch of prefix sequences in parallel Rust.
+
+```python
+from rusket.sequential.transition import NextItemTransition.recommend_batch
+
+NextItemTransition.recommend_batch(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, profiles: 'Sequence[Mapping[str, Any] | Sequence[str | None] | None] | None' = None, boosts: 'Sequence[Mapping[str, Any] | Sequence[str | None] | None] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
+```
+
+---
+
+#### `NextItemTransition.recommend_items`
+
+Recommend top-N next items for a single prefix sequence (may be empty ``[]``).
+
+```python
+from rusket.sequential.transition import NextItemTransition.recommend_items
+
+NextItemTransition.recommend_items(sequence: 'Sequence[Any]', n: 'int' = 10, *, user: 'Any' = None, context: 'Any' = None, profile: 'Mapping[str, Any] | Sequence[str | None] | None' = None, boost: 'Mapping[str, Any] | Sequence[str | None] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `NextItemTransition.recommend_table`
+
+Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`.
+
+```python
+from rusket.sequential.transition import NextItemTransition.recommend_table
+
+NextItemTransition.recommend_table(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, profiles: 'Sequence[Mapping[str, Any] | Sequence[str | None] | None] | None' = None, boosts: 'Sequence[Mapping[str, Any] | Sequence[str | None] | None] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'Any'
+```
+
+---
+
+#### `NextItemTransition.set_active_items`
+
+Update or clear the default active-catalog filter.
+
+```python
+from rusket.sequential.transition import NextItemTransition.set_active_items
+
+NextItemTransition.set_active_items(active_items: 'Sequence[Any] | set[Any] | None') -> 'None'
 ```
 
 ---
@@ -2848,6 +3485,74 @@ LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = T
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+---
+
+### `LightFM`
+
+Hybrid collaborative filtering with user and item side features in pure Rust.
+
+Supports **WARP**, **BPR**, and **Logistic** losses with AdaGrad optimization.
+Computes folded ``(user_factors, item_factors, user_biases, item_biases)`` so
+serving, DuckDB ``recommend_table()``, and ONNX export are instant.
+
+Unlike legacy Cython ``lightfm``, requires zero C compiler and runs cleanly
+on Python 3.10–3.14 and NumPy 2.x.
+
+```python
+from rusket.recommenders.lightfm import LightFM
+
+LightFM(factors: 'int' = 32, loss: "Literal['warp', 'bpr', 'logistic']" = 'warp', learning_rate: 'float' = 0.05, user_alpha: 'float' = 0.0, item_alpha: 'float' = 0.0, max_sampled: 'int' = 10, epochs: 'int' = 20, seed: 'int' = 42, **kwargs: 'Any') -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | int, default=32 | Latent embedding dimension. |
+| loss | {"warp", "bpr", "logistic"}, default="warp" | Training objective. |
+| learning_rate | float, default=0.05 | AdaGrad learning rate. |
+| user_alpha | float, default=0.0 | L2 regularization on user feature embeddings. |
+| item_alpha | float, default=0.0 | L2 regularization on item feature embeddings. |
+| max_sampled | int, default=10 | Maximum negative samples per positive for WARP loss. |
+| epochs | int, default=20 | Number of training epochs. |
+| seed | int, default=42 | Deterministic PRNG seed. |
+
+#### `LightFM.fit`
+
+Fit LightFM on a user-item interaction CSR matrix and optional sparse side features.
+
+```python
+from rusket.recommenders.lightfm import LightFM.fit
+
+LightFM.fit(interactions: 'Any' = None, *, user_features: 'Any' = None, item_features: 'Any' = None) -> 'LightFM'
+```
+
+---
+
+#### `LightFM.recommend_cold_user`
+
+Score all items for an unseen cold-start user from raw side features.
+
+```python
+from rusket.recommenders.lightfm import LightFM.recommend_cold_user
+
+LightFM.recommend_cold_user(feature_indices: 'np.ndarray | list[int]', feature_values: 'np.ndarray | list[float] | None' = None, n: 'int' = 10) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `LightFM.recommend_items`
+
+Return top-N items and scores for a known user index.
+
+```python
+from rusket.recommenders.lightfm import LightFM.recommend_items
+
+LightFM.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+```
 
 ---
 
@@ -4390,6 +5095,228 @@ PaCMAP.transform(X: 'npt.NDArray[Any]') -> 'npt.NDArray[np.float32]'
 
 ---
 
+### `OnnxSession`
+
+Thin serving wrapper around ``onnxruntime.InferenceSession`` (lazy optional import).
+
+```python
+from rusket.export.onnx import OnnxSession
+
+OnnxSession(path: 'str | Path', *, providers: 'list[str] | None' = None, sess_options: 'Any' = None) -> 'None'
+```
+
+#### `OnnxSession.recommend`
+
+Run the ONNX model and return top-``k`` ``(item_ids, scores)`` per row.
+
+```python
+from rusket.export.onnx import OnnxSession.recommend
+
+OnnxSession.recommend(feeds: 'dict[str, np.ndarray]', k: 'int' = 10, exclude_seen: 'list[set[int]] | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `OnnxSession.run`
+
+Execute the ONNX graph with the supplied input dictionary.
+
+```python
+from rusket.export.onnx import OnnxSession.run
+
+OnnxSession.run(feeds: 'dict[str, np.ndarray]') -> 'list[np.ndarray]'
+```
+
+---
+
+#### `OnnxSession.score_users`
+
+Score all items for a batch of 0-based ``user_ids`` (MF models).
+
+```python
+from rusket.export.onnx import OnnxSession.score_users
+
+OnnxSession.score_users(user_ids: 'np.ndarray | list[int]') -> 'np.ndarray'
+```
+
+---
+
+---
+
+### `SemanticIDTokenizer`
+
+Hierarchical Semantic ID tokenizer using pure-Rust **RQ-KMeans** / **PRQ-KMeans**.
+
+Maps dense item/content embeddings (e.g. from ``ALS``, ``LightGCN``, ``ContentBased``,
+or external embedding models) into discrete hierarchical code tuples compatible with
+generative recommendation architectures (TIGER, OneRec, GRID).
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer
+
+SemanticIDTokenizer(n_levels: 'int' = 3, codebook_size: 'int' = 256, max_iter: 'int' = 25, projected: 'bool' = True, deduplicate: 'bool' = False, seed: 'int' = 42) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n_levels | int, default=3 | Number of residual quantization levels. |
+| codebook_size | int, default=256 | Number of centroids per level. |
+| max_iter | int, default=25 | Maximum Lloyd iterations per level. |
+| projected | bool, default=True | If ``True``, uses **PRQ-KMeans** (L2-normalization, global mean removal, and orthogonal residual projection). If ``False``, uses classic RQ-KMeans. |
+| deduplicate | bool, default=False | If ``True``, ``encode()`` defaults to collision-free tuples via ``encode_unique()``. |
+| seed | int, default=42 | Deterministic PRNG seed. |
+
+#### `SemanticIDTokenizer.decode`
+
+Decode Semantic ID tuples ``(n_samples, n_levels)`` back to dense vectors.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.decode
+
+SemanticIDTokenizer.decode(codes: 'np.ndarray') -> 'np.ndarray'
+```
+
+---
+
+#### `SemanticIDTokenizer.encode`
+
+Encode embeddings into integer Semantic ID tuples.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.encode
+
+SemanticIDTokenizer.encode(embeddings: 'np.ndarray', *, unique: 'bool | None' = None) -> 'np.ndarray'
+```
+
+---
+
+#### `SemanticIDTokenizer.encode_unique`
+
+Encode embeddings into strictly collision-free tuples ``(n_samples, n_levels + 1)``.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.encode_unique
+
+SemanticIDTokenizer.encode_unique(embeddings: 'np.ndarray') -> 'np.ndarray'
+```
+
+---
+
+#### `SemanticIDTokenizer.fit`
+
+Fit residual codebooks on a 2-D float32 embedding matrix ``(n_samples, dim)``.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.fit
+
+SemanticIDTokenizer.fit(embeddings: 'np.ndarray') -> 'SemanticIDTokenizer'
+```
+
+---
+
+#### `SemanticIDTokenizer.reconstruction_error`
+
+Return mean squared reconstruction error on ``embeddings``.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.reconstruction_error
+
+SemanticIDTokenizer.reconstruction_error(embeddings: 'np.ndarray') -> 'float'
+```
+
+---
+
+---
+
+### `RQKMeans`
+
+Hierarchical Semantic ID tokenizer using pure-Rust **RQ-KMeans** / **PRQ-KMeans**.
+
+Maps dense item/content embeddings (e.g. from ``ALS``, ``LightGCN``, ``ContentBased``,
+or external embedding models) into discrete hierarchical code tuples compatible with
+generative recommendation architectures (TIGER, OneRec, GRID).
+
+```python
+from rusket.export.semantic_ids import RQKMeans
+
+RQKMeans(n_levels: 'int' = 3, codebook_size: 'int' = 256, max_iter: 'int' = 25, projected: 'bool' = True, deduplicate: 'bool' = False, seed: 'int' = 42) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n_levels | int, default=3 | Number of residual quantization levels. |
+| codebook_size | int, default=256 | Number of centroids per level. |
+| max_iter | int, default=25 | Maximum Lloyd iterations per level. |
+| projected | bool, default=True | If ``True``, uses **PRQ-KMeans** (L2-normalization, global mean removal, and orthogonal residual projection). If ``False``, uses classic RQ-KMeans. |
+| deduplicate | bool, default=False | If ``True``, ``encode()`` defaults to collision-free tuples via ``encode_unique()``. |
+| seed | int, default=42 | Deterministic PRNG seed. |
+
+#### `RQKMeans.decode`
+
+Decode Semantic ID tuples ``(n_samples, n_levels)`` back to dense vectors.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.decode
+
+RQKMeans.decode(codes: 'np.ndarray') -> 'np.ndarray'
+```
+
+---
+
+#### `RQKMeans.encode`
+
+Encode embeddings into integer Semantic ID tuples.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.encode
+
+RQKMeans.encode(embeddings: 'np.ndarray', *, unique: 'bool | None' = None) -> 'np.ndarray'
+```
+
+---
+
+#### `RQKMeans.encode_unique`
+
+Encode embeddings into strictly collision-free tuples ``(n_samples, n_levels + 1)``.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.encode_unique
+
+RQKMeans.encode_unique(embeddings: 'np.ndarray') -> 'np.ndarray'
+```
+
+---
+
+#### `RQKMeans.fit`
+
+Fit residual codebooks on a 2-D float32 embedding matrix ``(n_samples, dim)``.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.fit
+
+RQKMeans.fit(embeddings: 'np.ndarray') -> 'SemanticIDTokenizer'
+```
+
+---
+
+#### `RQKMeans.reconstruction_error`
+
+Return mean squared reconstruction error on ``embeddings``.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.reconstruction_error
+
+RQKMeans.reconstruction_error(embeddings: 'np.ndarray') -> 'float'
+```
+
+---
+
+---
+
 ### `Pipeline`
 
 Multi-stage recommendation pipeline.
@@ -4490,9 +5417,9 @@ Pipeline.recommend_batch(user_ids: 'list[int | Any] | np.ndarray | None' = None,
 
 ---
 
-## Visualization (`rusket.viz`)
+## Submodules & Visualization (`rusket.viz`, `rusket.mlflow`)
 
-Graph and visualization utilities.  Requires `networkx` (`pip install networkx`).
+Lazy-loaded integration submodules exported at top level: `viz` and `mlflow`. Graph utilities require `networkx` (`pip install networkx`); MLflow tracking requires `mlflow`.
 
 ### `rusket.viz.to_networkx`
 
@@ -4540,6 +5467,52 @@ rule is retained.
 >>> # Community detection with networkx
 >>> import networkx.algorithms.community as nx_comm
 >>> communities = nx_comm.greedy_modularity_communities(G.to_undirected())
+```
+
+---
+
+### `rusket.viz.to_networkxr`
+
+Convert Rusket association rules into a NetworkXR Directed Graph.
+
+Nodes represent individual items. Directed edges represent rules
+(antecedent → consequent). Edge weights are set by the ``edge_attr``
+parameter (typically lift or confidence).
+
+This is extremely useful for running algorithms to automatically discover
+**product clusters**, or for visualising cross-selling patterns.
+
+```python
+from rusket.viz.plots import rusket.viz.to_networkxr
+
+rusket.viz.to_networkxr(rules: 'Any', source_col: 'str' = 'antecedents', target_col: 'str' = 'consequents', edge_attr: 'str' = 'lift') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| rules | Any | A list of dictionaries, a Pandas DataFrame, or a Polars DataFrame generated by ``rusket.association_rules()``. |
+| source_col | str, default='antecedents' | Column name containing antecedents (graph edge sources). |
+| target_col | str, default='consequents' | Column name containing consequents (graph edge targets). |
+| edge_attr | str, default='lift' | The metric to use as edge weight/thickness. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| networkxr.DiGraph |  | A directed graph of the association rules. If ``rules`` is empty, returns an empty ``DiGraph``. |
+
+> **Notes**
+> Requires the ``networkxr`` package (``pip install rusket[network]``).
+When multiple rules produce the same directed edge, only the highest-weight
+rule is retained.
+
+**Examples**
+
+```python
+>>> import rusket
+>>> G = rusket.viz.to_networkxr(rules, edge_attr="lift")
 ```
 
 ---

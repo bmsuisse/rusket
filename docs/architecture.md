@@ -12,21 +12,22 @@
 
 ```text
 rusket/
-├── Cargo.toml                  # 2-crate Cargo workspace (edition 2024, MSRV 1.85)
+├── Cargo.toml                  # 2-crate Cargo workspace (edition 2024, MSRV 1.88)
 ├── pyproject.toml              # maturin build config pointing at crates/rusket-py
 ├── crates/
 │   ├── rusket/                 # Pure-Rust core crate (published to crates.io)
-│   │   ├── Cargo.toml          # Feature flags: mining, recommend, sequential, evaluation, embed, parallel, serde, safetensors, arrow, full
+│   │   ├── Cargo.toml          # Feature flags: mining, recommend, sequential, evaluation, embed, onnx, parallel, serde, safetensors, arrow, full
 │   │   ├── README.md           # crates.io README
 │   │   └── src/
 │   │       ├── lib.rs          # Crate root (#![warn(missing_docs)], #![deny(rustdoc::broken_intra_doc_links)])
 │   │       ├── data/           # CsrMatrix, CsrView, DenseView, Transactions, Sequences
 │   │       ├── math/           # SIMD dot/norm/dist, RNG, activations, scoring helpers
 │   │       ├── mining/         # FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM/EFIM, PrefixSpan, Rules, StreamingMiner
-│   │       ├── recommend/      # ALS (CG/Cholesky/eALS/Anderson), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased
-│   │       ├── sequential/     # FPMC, SASRec/gSASRec, BERT4Rec (full Rust backprop transformer)
+│   │       ├── recommend/      # ALS (CG/Cholesky/eALS/Anderson), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, CoVisitation (covisit.rs), LightFM (lightfm.rs), LightGCN, FM, NMF, ContentBased
+│   │       ├── sequential/     # FPMC, SASRec/gSASRec, BERT4Rec (full Rust backprop transformer), GRU4Rec (gru4rec.rs), NextItemTransition (transition.rs)
 │   │       ├── evaluation/     # Ranking metrics, splits, cross-validation, multi-stage Pipeline
-│   │       ├── embed/          # PCA, IncrementalPCA, PaCMAP, NN-Descent, ANN index (HNSW/random-projection)
+│   │       ├── embed/          # PCA, IncrementalPCA, PaCMAP, NN-Descent, RQ-KMeans (rq_kmeans.rs), ANN index (HNSW)
+│   │       ├── onnx/           # Zero-dependency pure-Rust ONNX protobuf writer & runtime (feature = "onnx")
 │   │       ├── io/             # Portable .rusket safetensors + manifest.json serialization
 │   │       └── arrow/          # Zero-copy Arrow array ingestion (feature = "arrow")
 │   └── rusket-py/              # PyO3 cdylib extension module (rusket._rusket)
@@ -45,7 +46,7 @@ rusket/
 │   ├── model/                  # BaseModel, Miner, ImplicitRecommender, SequentialRecommender, persistence
 │   └── viz/                    # PCA, IncrementalPCA, PaCMAP, NetworkX graph export
 ├── docs/                       # Zensical Markdown documentation
-├── examples/                   # Numbered runnable Python examples (01–15)
+├── examples/                   # Numbered runnable Python examples (01–19)
 ├── benchmarks/                 # Benchmark suite (vs mlxtend, implicit, LibRecommender, PySpark)
 └── tests/                      # pytest + hypothesis suite
 ```
@@ -98,7 +99,7 @@ This format is **byte-identical between Rust and Python**, enabling:
 | **LCM** | Linear-time Closed itemset Mining |
 | **HUPM (EFIM)** | High-Utility Pattern Mining for profit-weighted baskets |
 | **PrefixSpan** | Sequential pattern mining over ordered event logs |
-| **StreamingMiner / FPMiner** | Out-of-core chunked accumulator for billion-row event logs |
+| **StreamingMiner / FPMiner** | Out-of-core chunked accumulator (`AHashMap<i64, Vec<u32>>`) for billion-row event logs |
 | **Association Rules** | 12 metrics (support, confidence, lift, conviction, Zhang's, Jaccard, Kulczynski, etc.) |
 
 ### Recommenders (`recommend` & `sequential`)
@@ -145,7 +146,7 @@ BaseModel (ABC)
 ## Building from Source
 
 ```bash
-# Prerequisites: Rust 1.85+, Python 3.10+, uv
+# Prerequisites: Rust 1.88+, Python 3.10+, uv
 rustup update
 uv sync
 

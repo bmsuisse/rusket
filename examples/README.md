@@ -27,5 +27,7 @@ uv run python examples/01_getting_started.py
 | 15 | [`15_time_aware_sequences.py`](15_time_aware_sequences.py) | Time-aware sequential recommendations with `SASRec` & `FPMC` |
 | 16 | [`16_duckdb_integration.py`](16_duckdb_integration.py) | Direct zero-copy DuckDB ↔ `rusket` integration via Arrow PyCapsule (`mine_duckdb`, `FPMiner`, `from_transactions_csr`, `ALS`/`RP3Beta` → `recommend_table()` → DuckDB JOIN) |
 | 17 | [`17_next_item_prediction.py`](17_next_item_prediction.py) | Pure-Rust next-item prediction with `GRU4Rec` (BOS cold start), `NextItemTransition` (distance decay + backoff + end probability), `group_temporal_split`, and `evaluate_next_item` |
+| 18 | [`18_sota_covisit_lightfm_sid.py`](18_sota_covisit_lightfm_sid.py) | SOTA v0.3.0 showcase: multi-event time-decayed `CoVisitation`, `LightFM` (WARP + cold-start users), `SemanticIDTokenizer` (PRQ-KMeans), and `FEASE` / `RDLAE` |
+| 19 | [`19_onnx_export_and_serving.py`](19_onnx_export_and_serving.py) | Zero-dependency pure-Rust ONNX export (`export_onnx()`) and optional `OnnxSession` serving (`rusket[onnx]`) |
 
-> Some examples require optional packages (`faker`, `polars`, `lancedb`, `plotly`) or download sample datasets on first run.
+> Some examples require optional packages (`faker`, `polars`, `lancedb`, `plotly`, `onnxruntime`) or download sample datasets on first run.
