@@ -5743,6 +5743,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 - add GRU4Rec, NextItemTransition, leakage-free evaluation, FEASE/RDLAE, and core hot-path optimizations
 - add CoVisitation, LightFM, SemanticIDTokenizer, zero-dep ONNX export, and EASE/ALS speedups
+- upgrade PyO3 0.30 and add full Python 3.15 support (v0.3.1)
 
 ### 🐛 Bug Fixes
 
