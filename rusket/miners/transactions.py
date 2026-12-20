@@ -638,19 +638,23 @@ def from_transactions_csr(
 
     from .. import _rusket as _rust
 
-    data = to_dataframe(data)
-
     if isinstance(data, (str, Path)):
         return _from_parquet_csr(str(data), transaction_col, item_col, chunk_size)
 
-    # Fast Rust path for any Arrow PyCapsule stream (PyArrow, Polars, etc.)
+    # Fast Rust path for any Arrow PyCapsule stream (DuckDB, PyArrow, Polars, Pandas 3+, etc.)
     if hasattr(data, "__arrow_c_stream__"):
-        df_type = detect_dataframe_type(data)
         d_any: Any = data
-        cols = list(d_any.column_names) if df_type == "pyarrow" else list(d_any.columns)
+        if hasattr(d_any, "column_names"):
+            cols = list(d_any.column_names)
+        elif hasattr(d_any, "columns"):
+            cols = list(d_any.columns)
+        elif hasattr(d_any, "schema") and hasattr(d_any.schema, "names"):
+            cols = list(d_any.schema.names)
+        else:
+            raise ValueError("Cannot infer column names from Arrow stream; pass a Table/DataFrame/Relation.")
         txn_col = transaction_col or str(cols[0])
         itm_col = item_col or str(cols[1])
-        indptr, indices, vals, _row_labels, col_labels = _rust.arrow_to_csr(data, txn_col, itm_col, None)
+        indptr, indices, _vals, _row_labels, col_labels = _rust.arrow_to_csr(data, txn_col, itm_col, None)
         n_rows = max(0, len(indptr) - 1)
         n_cols = len(col_labels)
         csr = sp.csr_matrix(
@@ -663,6 +667,8 @@ def from_transactions_csr(
         )
         csr.data = np.minimum(csr.data, 1)
         return csr, list(col_labels)
+
+    data = to_dataframe(data)
 
     from rusket._internal._dependencies import import_optional_dependency
 

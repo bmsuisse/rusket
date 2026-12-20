@@ -46,21 +46,52 @@ freq_itemsets = miner.mine(
 
 ## Arrow and DuckDB Integrations
 
-For even higher performance, bypass Pandas entirely using `pyarrow` underneath a DuckDB query engine:
+`rusket` speaks the Arrow PyCapsule interface (`__arrow_c_stream__` / `__arrow_c_schema__`) in both directions, so DuckDB relations stream directly into Rust and recommendations come back as a zero-copy `rusket.Table` that DuckDB can query and join directly.
+
+### 1. Streaming Pattern Mining (`mine_duckdb`)
 
 ```python
 import duckdb
-from rusket.streaming import mine_duckdb
+import rusket
 
 con = duckdb.connect("my_analytics_db.duckdb")
 
-freq = mine_duckdb(
+freq = rusket.mine_duckdb(
     con=con,
-    query="SELECT session_id, product_id FROM sales WHERE region = 'EMEA'",
+    query="SELECT session_id, product_idx FROM sales WHERE region = 'EMEA'",
     n_items=50_000,
     txn_col="session_id",
-    item_col="product_id",
+    item_col="product_idx",
     min_support=0.01,
-    chunk_size=5_000_000
+    method="eclat",
+    chunk_size=5_000_000,
 )
 ```
+
+### 2. Zero-Copy Recommender Round-Trip (`DuckDB → rusket → DuckDB SQL`)
+
+```python
+import duckdb
+import rusket
+
+con = duckdb.connect("my_analytics_db.duckdb")
+
+model = rusket.RP3Beta.from_transactions(
+    con.sql("SELECT user_id, item_id, weight FROM orders"),
+    user_col="user_id",
+    item_col="item_id",
+    rating_col="weight",
+).fit()
+
+# Returns a zero-copy rusket.Table (user_id, item_id, score)
+recs = model.recommend_table(n=5, exclude_seen=True)
+
+con.sql("""
+    SELECT r.user_id, r.item_id, p.category, r.score
+    FROM recs r
+    JOIN products p USING (item_id)
+    ORDER BY r.user_id, r.score DESC
+""").show()
+```
+
+See [`examples/16_duckdb_integration.py`](../examples/16_duckdb_integration.py) for a complete runnable script covering `mine_duckdb`, `FPMiner.add_arrow_stream`, `from_transactions_csr`, `ALS`/`RP3Beta` → `recommend_table()`, and `FPGrowth.from_transactions`.

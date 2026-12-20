@@ -86,7 +86,43 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         _pd = import_optional_dependency("pandas")
         from scipy import sparse as sp
 
+        from .. import _rusket as _rust  # type: ignore[attr-defined]
         from .._internal._compat import to_dataframe
+
+        pl, is_polars_available = try_import_polars()
+        is_polars = is_polars_available and isinstance(data, pl.DataFrame)
+
+        # Direct zero-copy Arrow PyCapsule fast path (DuckDB relations, PyArrow Tables, rusket.Table, etc.)
+        if hasattr(data, "__arrow_c_stream__") and not isinstance(data, _pd.DataFrame) and not is_polars:
+            d_any: Any = data
+            if hasattr(d_any, "column_names"):
+                cols = list(d_any.column_names)
+            elif hasattr(d_any, "columns"):
+                cols = list(d_any.columns)
+            elif hasattr(d_any, "schema") and hasattr(d_any.schema, "names"):
+                cols = list(d_any.schema.names)
+            else:
+                raise ValueError("Cannot infer column names from Arrow stream; pass user_col and item_col.")
+            u_col = user_col or str(cols[0])
+            i_col = item_col or str(cols[1])
+            indptr, indices, vals, row_labels, col_labels = _rust.arrow_to_csr(data, u_col, i_col, rating_col)
+            n_users = max(0, len(indptr) - 1)
+            n_items = len(col_labels)
+            csr = sp.csr_matrix(
+                (
+                    np.asarray(vals, dtype=np.float32),
+                    np.asarray(indices, dtype=np.int32),
+                    np.asarray(indptr, dtype=np.int64),
+                ),
+                shape=(n_users, n_items),
+            )
+            self._user_labels = list(row_labels)
+            self._item_labels = list(col_labels)
+            self.item_names = self._item_labels
+            self._user_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._user_labels)}
+            self._item_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._item_labels)}
+            self._prepared_interactions = csr
+            return self
 
         data = to_dataframe(data)
 
@@ -94,11 +130,10 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         u_col = user_col or str(cols[0])
         i_col = item_col or str(cols[1])
 
-        pl, is_polars_available = try_import_polars()
         is_polars = is_polars_available and isinstance(data, pl.DataFrame)
 
         if not (isinstance(data, _pd.DataFrame) or is_polars):
-            raise TypeError(f"Expected Pandas/Polars/Spark DataFrame, got {type(data)}")
+            raise TypeError(f"Expected Pandas/Polars/Spark/Arrow/DuckDB DataFrame, got {type(data)}")
 
         u_data = data[u_col].to_numpy() if is_polars else data[u_col]
         i_data = data[i_col].to_numpy() if is_polars else data[i_col]
@@ -291,6 +326,77 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             normalize=normalize,
             format=format,
         )
+
+    def recommend_table(
+        self,
+        users: Any = None,
+        n: int = 10,
+        exclude_seen: bool = True,
+    ) -> Any:
+        """Return top-N recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`.
+
+        The returned table implements ``__arrow_c_stream__`` and ``__arrow_c_schema__``,
+        so DuckDB, Polars, PyArrow, and Pandas 3+ can query or join it directly
+        without copying through Python dicts or Pandas:
+
+        >>> recs = model.recommend_table(n=5)
+        >>> con.sql("SELECT * FROM recs JOIN products USING (item_id)").show()
+
+        Parameters
+        ----------
+        users : Sequence[Any], optional
+            Target user IDs (external labels if fitted via ``from_transactions()``,
+            or 0-based internal indices). If ``None``, scores all fitted users.
+        n : int, default=10
+            Number of recommendations per user.
+        exclude_seen : bool, default=True
+            Whether to exclude items the user has already interacted with.
+
+        Returns
+        -------
+        rusket.Table
+            Arrow PyCapsule table with columns ``user_id`` (utf8), ``item_id`` (utf8),
+            and ``score`` (float32).
+        """
+        from .. import _rusket as _rust  # type: ignore[attr-defined]
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+
+        n_users = int(getattr(self, "_n_users", 0))
+        user_labels = self._user_labels
+        item_labels = self._item_labels if self._item_labels is not None else self.item_names
+        user_map = getattr(self, "_user_map", None)
+        if user_map is None and user_labels is not None:
+            user_map = {lbl: idx for idx, lbl in enumerate(user_labels)}
+
+        if users is None:
+            target_indices = list(range(n_users))
+        else:
+            target_indices = []
+            for u in users:
+                if user_map is not None and u in user_map:
+                    target_indices.append(int(user_map[u]))
+                elif isinstance(u, int) and 0 <= u < n_users:
+                    target_indices.append(u)
+                else:
+                    raise ValueError(f"Unknown user {u!r} for model with {n_users} users.")
+
+        out_users: list[str] = []
+        out_items: list[str] = []
+        out_scores: list[float] = []
+
+        for u_idx in target_indices:
+            ids, scores = self.recommend_items(u_idx, n=n, exclude_seen=exclude_seen)
+            u_str = str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
+            for i_raw, s_raw in zip(ids, scores, strict=False):
+                i_idx = int(i_raw)
+                i_str = str(item_labels[i_idx]) if item_labels is not None and i_idx < len(item_labels) else str(i_idx)
+                out_users.append(u_str)
+                out_items.append(i_str)
+                out_scores.append(float(s_raw))
+
+        return _rust.make_recommendations_table(out_users, out_items, out_scores)
 
     def visualize_factors(self, labels: bool = True, n_items: int | None = None) -> Any:
         """Visualizes the item latent space in 3D using PCA.

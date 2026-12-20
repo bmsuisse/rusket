@@ -61,5 +61,18 @@ def to_dataframe(data: Any) -> Any:
         else:
             return data.toPandas()
 
+    # DuckDB relations / connections → Arrow zero-copy (Polars if installed, else Pandas)
+    if mod.startswith("duckdb"):
+        from ._dependencies import import_optional_dependency
+
+        try:
+            pl = import_optional_dependency("polars")
+            return pl.from_arrow(data)
+        except ImportError:
+            if hasattr(data, "df"):
+                return data.df()
+            pa = import_optional_dependency("pyarrow")
+            return pa.Table.from_batches(data.fetch_arrow_reader()).to_pandas()
+
     # Keep polars dataframes instead of coercing them to pandas so we use Rust arrow backend
     return data

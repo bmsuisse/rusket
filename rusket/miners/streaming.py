@@ -245,18 +245,37 @@ def mine_duckdb(
     min_support: float = 0.5,
     max_len: int | None = None,
     chunk_size: int = 1_000_000,
+    method: typing.Literal["fpgrowth", "eclat", "fin", "negfin", "lcm"] = "fpgrowth",
+    use_colnames: bool = True,
+    column_names: list[str] | None = None,
 ) -> pd.DataFrame:
-    """Stream directly from a DuckDB query via Arrow RecordBatches.
+    """Stream directly from a DuckDB query via Arrow PyCapsule / RecordBatches.
 
     This is extremely memory efficient, bypassing Pandas entirely.
     """
     miner = FPMiner(n_items=n_items)
-    arrow_reader = con.execute(query).fetch_record_batch(chunk_size=chunk_size)
+    if hasattr(con, "sql") and type(con).__module__.startswith(("_duckdb", "duckdb")):
+        rel = con.sql(query)
+        miner.add_arrow_stream(rel, txn_col, item_col)
+    else:
+        res = con.execute(query)
+        if hasattr(res, "__arrow_c_stream__"):
+            miner.add_arrow_stream(res, txn_col, item_col)
+        else:
+            arrow_reader = res.fetch_record_batch(chunk_size=chunk_size)
+            if hasattr(arrow_reader, "__arrow_c_stream__"):
+                miner.add_arrow_stream(arrow_reader, txn_col, item_col)
+            else:
+                for batch in arrow_reader:
+                    miner.add_arrow_batch(batch, txn_col, item_col)
 
-    for batch in arrow_reader:
-        miner.add_arrow_batch(batch, txn_col, item_col)
-
-    return miner.mine(min_support=min_support, max_len=max_len)
+    return miner.mine(
+        min_support=min_support,
+        max_len=max_len,
+        method=method,
+        use_colnames=use_colnames,
+        column_names=column_names,
+    )
 
 
 def mine_spark(
