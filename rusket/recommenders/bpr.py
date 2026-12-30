@@ -5,7 +5,7 @@ from __future__ import annotations
 import typing
 from typing import Any
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 

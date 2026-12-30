@@ -209,7 +209,7 @@ def test_spark_mllib_fpgrowth_int() -> None:
         [1, 3],
         [1, 7],
     ]
-    df = _to_dataframe(transactions)  # type: ignore
+    df = _to_dataframe(transactions)
 
     # min_support = 0.9 -> 0 itemsets
     res6 = fpgrowth(df, min_support=0.9, use_colnames=True)
@@ -257,7 +257,7 @@ def test_rust_fpgrowth_compat() -> None:
         ["a", "c", "e", "g"],
         ["i"],
     ]
-    df = _to_dataframe(transactions)  # type: ignore
+    df = _to_dataframe(transactions)
 
     # test cases: (minimum_support, frequent_patterns_num)
     test_cases = [

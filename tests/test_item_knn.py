@@ -44,7 +44,7 @@ def test_item_knn_from_transactions(sample_transactions: pd.DataFrame) -> None:
 
     # recommend_users is not supported
     with pytest.raises(NotImplementedError):
-        model.recommend_users(0, 2)  # type: ignore
+        model.recommend_users(0, 2)
 
 
 def test_item_knn_methods(sample_transactions: pd.DataFrame) -> None:
@@ -54,9 +54,9 @@ def test_item_knn_methods(sample_transactions: pd.DataFrame) -> None:
             user_col="tx_id",
             item_col="item_id",
             method=method,
-            k=2,  # type: ignore
+            k=2,
         ).fit()
-        assert model.w_indptr is not None  # type: ignore
+        assert model.w_indptr is not None
 
 
 def test_item_knn_unfitted() -> None:

@@ -78,7 +78,7 @@ def _make_transaction_df(
 
     # Generate boolean matrix vectorised — no Python loops
     matrix = rng.random((n_rows, n_cols)) < support
-    return pd.DataFrame(matrix.astype(bool), columns=products)  # type: ignore
+    return pd.DataFrame(matrix.astype(bool), columns=products)
 
 
 def _timed(fn, *args, **kwargs):
@@ -340,7 +340,7 @@ huge_rows = df_res[df_res["label"] == "HUGE"]
 if not huge_rows.empty:
     h = huge_rows.iloc[0]
     fig.add_annotation(
-        x=x_labels[int(huge_rows.index[0])],  # type: ignore
+        x=x_labels[int(huge_rows.index[0])],
         y=h["fpgrowth_time_s"],
         text=f"🚀 HUGE: {h['n_rows']:,} rows<br>{h['raw_mb']:.0f} MB input",
         showarrow=True,

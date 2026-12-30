@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 

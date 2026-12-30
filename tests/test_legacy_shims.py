@@ -14,9 +14,9 @@ import rusket
 def test_legacy_top_level_alias_attribute_access():
     """rusket.<old_name> must resolve via plain attribute access, not just import."""
     assert rusket.grouped is rusket.integrations.grouped
-    assert rusket.spark is rusket.integrations.spark
-    assert rusket.cuda is rusket.integrations.cuda
-    assert rusket.gpu is rusket.integrations.gpu
+    assert rusket.spark is rusket.integrations.spark  # ty: ignore[possibly-missing-submodule]
+    assert rusket.cuda is rusket.integrations.cuda  # ty: ignore[possibly-missing-submodule]
+    assert rusket.gpu is rusket.integrations.gpu  # ty: ignore[possibly-missing-submodule]
 
 
 def test_canonical_submodule_attribute_access_after_import():

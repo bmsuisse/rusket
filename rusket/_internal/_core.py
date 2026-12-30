@@ -5,7 +5,7 @@ import time
 import typing
 from typing import TYPE_CHECKING, Any, Literal
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ._compat import to_dataframe
 from ._type_utils import detect_dataframe_type
 
@@ -149,7 +149,7 @@ def _build_result(
 
     filtered_df = result[result["support"] >= min_support].reset_index(drop=True)
     filtered_df.attrs["num_itemsets"] = n_rows
-    return typing.cast("pd.DataFrame", filtered_df)
+    return filtered_df
 
 
 def _validate_dense_array(arr: np.ndarray, null_values: bool, label: str = "input") -> np.ndarray:
@@ -310,7 +310,7 @@ def dispatch(
             )
         return _build_result(raw, n_rows, min_support, col_names, use_colnames)
 
-    df_pd = typing.cast("pd.DataFrame", df)
+    df_pd = df
     n_rows, n_cols = df_pd.shape
     min_count = math.ceil(min_support * n_rows)
     col_names = list(df_pd.columns)

@@ -85,7 +85,7 @@ def _get_rusket_wrapper_cls() -> type:
     mlflow = import_optional_dependency("mlflow")
     import_optional_dependency("mlflow.pyfunc", "mlflow")
 
-    class _RusketWrapper(mlflow.pyfunc.PythonModel):  # type: ignore
+    class _RusketWrapper(mlflow.pyfunc.PythonModel):
         """PyFunc wrapper for rusket models."""
 
         def load_context(self, context: Any) -> None:
@@ -144,7 +144,7 @@ def _get_rusket_wrapper_cls() -> type:
                     rec_arg = u_key
 
                 try:
-                    items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)  # type: ignore
+                    items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)
                 except (ValueError, TypeError):
                     results.append({"user": u, "items": [], "scores": []})
                     continue

@@ -460,7 +460,7 @@ def rules_grouped(
 
         if isinstance(num_itemsets, dict):
             key_int = int(group_id) if group_id.isdigit() else group_id
-            num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))  # type: ignore
+            num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))
         else:
             num_tx = int(num_itemsets)
 
@@ -498,7 +498,7 @@ def rules_grouped(
             if isinstance(num_itemsets, dict):
                 # Try string key, then fallback to int key
                 key_int = int(group_id) if group_id.isdigit() else group_id
-                num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))  # type: ignore
+                num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))
             else:
                 num_tx = int(num_itemsets)
 

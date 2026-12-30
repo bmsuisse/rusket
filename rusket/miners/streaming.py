@@ -10,7 +10,7 @@ import time
 import typing
 from typing import TYPE_CHECKING, Any
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 
 if TYPE_CHECKING:
     import numpy as np
@@ -60,7 +60,7 @@ class FPMiner:
             except ImportError:
                 max_ram_mb = 4000
 
-        self._inner: Any = _rust.FPMiner(n_items, max_ram_mb, hint_n_transactions)  # type: ignore
+        self._inner: Any = _rust.FPMiner(n_items, max_ram_mb, hint_n_transactions)
         self._n_rows: int = 0
 
     @property
@@ -76,12 +76,12 @@ class FPMiner:
     @property
     def n_transactions(self) -> int:
         """Number of distinct transactions accumulated so far."""
-        return self._inner.n_transactions  # type: ignore
+        return self._inner.n_transactions
 
     @property
     def n_items(self) -> int:
         """Number of distinct items (columns)."""
-        return self._inner.n_items  # type: ignore
+        return self._inner.n_items
 
     def add_chunk(
         self,
@@ -174,7 +174,7 @@ class FPMiner:
 
             pd = import_optional_dependency("pandas")
 
-            return pd.DataFrame(columns=["support", "itemsets"])  # type: ignore
+            return pd.DataFrame(columns=["support", "itemsets"])
 
         import numpy as np
 

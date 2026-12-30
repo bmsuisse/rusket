@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from rusket import ALS, evaluate
-from rusket._rusket import (  # type: ignore
+from rusket._rusket import (
     hit_rate_at_k,
     metrics_batch,
     ndcg_at_k,

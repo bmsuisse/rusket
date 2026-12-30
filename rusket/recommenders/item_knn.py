@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     import numpy as np
     import scipy.sparse as sp
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 

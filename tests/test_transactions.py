@@ -284,8 +284,8 @@ class TestFromSpark:
 
         common_cols = sorted(set(spark_result.columns) & set(pd_result.columns))
         pd.testing.assert_frame_equal(
-            spark_result[common_cols].astype(bool).sort_values(by=common_cols).reset_index(drop=True),  # type: ignore
-            pd_result[common_cols].astype(bool).sort_values(by=common_cols).reset_index(drop=True),  # type: ignore
+            spark_result[common_cols].astype(bool).sort_values(by=common_cols).reset_index(drop=True),
+            pd_result[common_cols].astype(bool).sort_values(by=common_cols).reset_index(drop=True),
             check_dtype=False,
         )
 

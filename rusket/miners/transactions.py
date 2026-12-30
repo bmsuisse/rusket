@@ -137,7 +137,7 @@ def from_transactions(
         try:
             _pl = import_optional_dependency("polars")
             pl_df = _pl.from_arrow(typing.cast("Any", data))
-            pandas_df = typing.cast("Any", pl_df.to_pandas())
+            pandas_df = pl_df.to_pandas()
         except ImportError:
             pandas_df = typing.cast("Any", data).to_pandas()
         result_pd = _from_dataframe(
@@ -328,7 +328,7 @@ def from_ratings(
 
     if min_item_count > 1:
         raw_counts = pandas_df[i_col].value_counts()
-        valid_items_idx = typing.cast("Any", raw_counts[raw_counts >= min_item_count].index)
+        valid_items_idx = raw_counts[raw_counts >= min_item_count].index
         pandas_df = pandas_df.loc[pandas_df[i_col].isin(valid_items_idx)]
 
     if pandas_df.empty:
@@ -559,7 +559,7 @@ def _from_dataframe(
             print(f"[{time.strftime('%X')}] Pandas: Filtering items with < {min_item_count} occurrences...")
         raw_counts = df[itm_col].value_counts()
         counts: Any = raw_counts
-        valid_items_idx = typing.cast("Any", counts[counts >= min_item_count].index)
+        valid_items_idx = counts[counts >= min_item_count].index
         df = df.loc[df[itm_col].isin(list(valid_items_idx))]
 
     valid_mask = df[txn_col].notna() & df[itm_col].notna()
@@ -691,7 +691,7 @@ def from_transactions_csr(
     if detect_dataframe_type(data) == "polars":
         data = data.to_pandas()  # type: ignore[union-attr]
 
-    df = typing.cast("pd.DataFrame", data)
+    df = data
     cols = list(df.columns)
     txn_col = transaction_col or str(cols[0])
     itm_col = item_col or str(cols[1])

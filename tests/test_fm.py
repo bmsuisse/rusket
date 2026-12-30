@@ -99,7 +99,7 @@ def test_fm_invalid_inputs():
     model = FM()
 
     with pytest.raises(TypeError):
-        model.fit("not a matrix", [1, 0])  # type: ignore
+        model.fit("not a matrix", [1, 0])
 
     # Mismatched shapes
     X = np.array([[1, 0], [0, 1]])

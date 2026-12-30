@@ -151,7 +151,7 @@ class Recommender:
         cart_set = set(cart_items)
         valid_rules = self.rules_df[
             self.rules_df["antecedents"].apply(lambda ant: set(ant).issubset(cart_set))
-        ].sort_values(by=["lift", "confidence"], ascending=False)  # type: ignore
+        ].sort_values(by=["lift", "confidence"], ascending=False)
 
         if valid_rules.empty:
             return []

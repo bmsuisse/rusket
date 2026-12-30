@@ -16,7 +16,7 @@ def to_networkx(
     source_col: str = "antecedents",
     target_col: str = "consequents",
     edge_attr: str = "lift",
-) -> networkx.DiGraph:  # type: ignore
+) -> networkx.DiGraph:
     """Convert a Rusket association rules DataFrame into a NetworkX Directed Graph.
 
     Nodes represent individual items. Directed edges represent rules
@@ -353,7 +353,7 @@ def plot_pca(
     >>> fig = rusket.viz.plot_pca(coords, title="My embedding")
     """
     try:
-        import plotly.express as px  # type: ignore
+        import plotly.express as px
     except ImportError as err:
         raise ImportError(
             "The 'plotly' library is required to use `plot_pca()`. "
