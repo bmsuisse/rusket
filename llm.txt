@@ -772,7 +772,7 @@ making each evaluation extremely fast.
 ```python
 from rusket.evaluation.optuna import optuna_optimize
 
-optuna_optimize(model_class: 'type', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, search_space: 'list[OptunaSearchSpace] | None' = None, n_trials: 'int' = 50, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42, study: 'Any' = None, mlflow_tracking: 'bool' = False, enable_pruning: 'bool' = False, callbacks: 'list[Any] | None' = None, **study_kwargs: 'Any') -> 'Any'
+optuna_optimize(model_class: 'type[Any]', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, search_space: 'list[OptunaSearchSpace] | None' = None, n_trials: 'int' = 50, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42, study: 'Any' = None, mlflow_tracking: 'bool' = False, enable_pruning: 'bool' = False, callbacks: 'list[Any] | None' = None, **study_kwargs: 'Any') -> 'Any'
 ```
 
 **Parameters**
@@ -843,7 +843,7 @@ Use the class methods to create search space entries::
 ```python
 from rusket.evaluation.optuna import OptunaSearchSpace
 
-OptunaSearchSpace(name: 'str', kind: 'str' = 'float', low: 'Any' = None, high: 'Any' = None, choices: 'list[Any] | None' = None, log: 'bool' = False, step: 'int | float | None' = None) -> None
+OptunaSearchSpace(name: 'str', kind: 'str' = 'float', low: 'Any' = None, high: 'Any' = None, choices: 'list[Any] | None' = None, log: 'bool' = False, step: 'builtins.int | builtins.float | None' = None) -> None
 ```
 
 **Attributes**
@@ -5757,6 +5757,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+### 📦 Miscellaneous
+
+- migrate from basedpyright to ty and add doc snippet tests (#13)
+
 ### 🐛 Bug Fixes
 
 - resolve recommender bugs (#7-#10), speed up SASRec/BERT4Rec, and fix examples/benchmarks
@@ -6928,7 +6932,7 @@ BaseModel (ABC)
 | `verbose: int` | `0` = silent, `1+` = progress logs |
 | `seed: int` | Deterministic RNG seed (never `random_state`) |
 | `fitted: bool` | Set to `True` after `.fit()` or `.mine()` |
-| `export_item_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
+| `export_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
 | `timestamp_col` | Ordered timestamp column for `SequentialRecommender` (`FPMC`, `SASRec`, `BERT4Rec`) |
 
 ---
@@ -6950,7 +6954,7 @@ uv run maturin develop --release
 # Python tests, lint, and type checking
 uv run pytest tests/ -x -q
 uv run ruff check rusket/ tests/ examples/
-uv run basedpyright
+uv run ty check
 ```
 
 
@@ -7006,7 +7010,7 @@ import pandas as pd
 from rusket import FPGrowth
 
 orders = pd.DataFrame({
-    "receipt_id": [1001, 1001, 1001, 1002, 1002, 1003, 1003, 1004],
+    "receipt_id": [1001, 1001, 1001, 1002, 1002, 1003, 1003, 1004, 1004, 1004, 1004],
     "product":    ["milk", "bread", "butter",
                    "milk", "eggs",
                    "bread", "butter",
@@ -7043,7 +7047,7 @@ print(rules[["antecedents", "consequents", "support", "confidence", "lift"]])
 
 ```python
 basket_contents = ["milk", "bread"]
-suggestions = model.recommend_items(basket_contents, n=3)
+suggestions = model.recommend_for_cart(basket_contents, n=3)
 ```
 
 ---
@@ -7072,14 +7076,20 @@ rules = miner.association_rules()
 ### Direct CSR path
 
 ```python
+import numpy as np
 from scipy import sparse as sp
 from rusket import FPGrowth
+
+receipt_ids = [0, 0, 1, 1, 2, 2]
+sku_indices = [0, 1, 0, 2, 0, 1]
+sku_names = ["milk", "bread", "butter"]
+n_receipts, n_skus = 3, len(sku_names)
 
 csr = sp.csr_matrix(
     (np.ones(len(receipt_ids), dtype=np.int8), (receipt_ids, sku_indices)),
     shape=(n_receipts, n_skus),
 )
-freq = FPGrowth(csr).mine(min_support=0.001, column_names=sku_names)
+freq = FPGrowth(csr, item_names=sku_names, min_support=0.5).mine()
 ```
 
 ---
@@ -7101,26 +7111,34 @@ freq = FPGrowth(csr).mine(min_support=0.001, column_names=sku_names)
 `rusket` models use a unified `BaseModel` that provides `.save()` and `.load()` functionality. You can also export trained models to a Vector Database (like LanceDB, FAISS, or Qdrant) for fast, real-time serving in production.
 
 ```python
+import numpy as np
+from scipy import sparse as sp
 import rusket
-from pathlib import Path
+
+interactions = sp.csr_matrix(
+    np.array([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 1]], dtype=np.float32)
+)
 
 # 1. Train the model
-model = rusket.ALS(factors=32).fit(interactions)
+model = rusket.ALS(factors=8, iterations=5, seed=42).fit(interactions)
 
-# 2. Save your trained model to disk
-model.save("my_als_model.pkl")
+# 2. Save your trained model to disk (portable .rusket format)
+model.save("my_als_model.rusket")
 
 # 3. Load it back using the generic loader
-loaded_model = rusket.load_model("my_als_model.pkl")
+loaded_model = rusket.load_model("my_als_model.rusket")
 
 # 4. Export the embeddings for a Vector Database
 items_df = rusket.export_item_factors(
-    loaded_model, 
+    loaded_model,
     normalize=True,     # Best for Cosine Similarity search
-    format="pandas"
+    format="pandas",
 )
+```
 
-# 5. Serve it in real-time (Example using LanceDB)
+Then index `items_df` in your vector database of choice (e.g., LanceDB, Qdrant, pgvector):
+
+```python
 import lancedb
 
 # Create a local vector database

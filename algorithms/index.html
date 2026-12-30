@@ -2091,7 +2091,7 @@
 </span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="n">deduplicate</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
 </span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>    <span class="n">seed</span><span class="o">=</span><span class="mi">42</span><span class="p">,</span>
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="p">)</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">tok</span><span class="o">.</span><span class="n">fit_transform</span><span class="p">(</span><span class="n">embeddings</span><span class="p">)</span>  <span class="c1"># shape: (500, 3), int32 hierarchical IDs</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">tok</span><span class="o">.</span><span class="n">fit</span><span class="p">(</span><span class="n">embeddings</span><span class="p">)</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">embeddings</span><span class="p">)</span>  <span class="c1"># shape: (500, 3), int32 hierarchical IDs</span>
 </span></code></pre></div>
 <hr />
 <h2 id="6-sequential-models">6. Sequential Models<a class="headerlink" href="#6-sequential-models" title="Permanent link">&para;</a></h2>
