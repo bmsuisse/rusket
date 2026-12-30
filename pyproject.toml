@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rusket"
-version = "0.4.0"
+version = "0.4.1"
 description = "Ultra-fast Recommender Engines & Market Basket Analysis for Python, written in Rust."
 readme = "README.md"
 license = "MIT"
@@ -95,7 +95,7 @@ dev = [
     "tqdm>=4",
     "pyspark>=4.1.1",
     "ruff>=0.15.2",
-    "basedpyright>=1.38.1",
+    "ty>=0.0.100",
     "zensical>=0.0.23",
     "openpyxl>=3.1.5",
     "prefixspan>=0.5.2",
@@ -133,12 +133,8 @@ disable_gc = true
 min_rounds = 3
 warmup = false
 
-[tool.basedpyright]
-pythonVersion = "3.10"
-typeCheckingMode = "basic"
+[tool.ty.src]
 include = ["rusket", "tests"]
-venvPath = "."
-venv = ".venv"
 
 [tool.ruff]
 target-version = "py310"
