@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import polars as pl
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from rusket import FPGrowth
@@ -192,7 +193,7 @@ rules_pl.head(5)
 
 # Extract itemsets using PyArrow compute to find transactions containing a specific item
 # For example, let's find all itemsets that contain 'Milk'
-contains_milk = pc.list_element(fi["itemsets"].array, 0) == "Milk"
+contains_milk = pc.list_element(pa.array(fi["itemsets"]), 0) == "Milk"
 
 # Alternatively, if you need to do complex Python-native filtering, you can convert to sets:
 # (Note: this materializes Python objects, so only do this on filtered sub-sets!)

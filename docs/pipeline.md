@@ -9,11 +9,17 @@ The `Pipeline` allows you to effortlessly combine the strengths of different mem
 ## The Retrieve → Rerank → Filter Funnel
 
 ```python
+import numpy as np
+from scipy import sparse as sp
 from rusket import ALS, BPR, Pipeline
 
+interactions = sp.csr_matrix(
+    np.array([[1, 1, 0, 0, 0], [0, 1, 1, 0, 0], [1, 0, 1, 1, 0], [0, 0, 1, 1, 1]], dtype=np.float32)
+)
+
 # Train multiple base models
-als = ALS(factors=64).fit(interactions)
-bpr = BPR(factors=128).fit(interactions)
+als = ALS(factors=8, iterations=5, seed=42).fit(interactions)
+bpr = BPR(factors=8, iterations=10, seed=42).fit(interactions)
 
 # Compose the Pipeline
 pipeline = Pipeline(
@@ -41,9 +47,9 @@ If all configured models expose `user_factors` and `item_factors` (such as `ALS`
 ```python
 # Blazing-fast Batch Scoring utilizing Rust inner loops
 batch_recs = pipeline.recommend_batch(
-    user_ids=[1001, 1002, 1003],
-    n=10,
-    format="polars"  # Avoid pandas memory bloat
+    user_ids=[0, 1, 2],
+    n=3,
+    format="polars",  # Avoid pandas memory bloat
 )
 ```
 
@@ -56,17 +62,21 @@ batch_recs = pipeline.recommend_batch(
 You can supply custom python callbacks to the `filter` argument. This function accepts candidate IDs and their scores, returning filtered arrays.
 
 ```python
-import numpy as np
-
-def exclude_premium_skus(candidate_ids: np.ndarray, candidate_scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def exclude_premium_skus(
+    candidate_ids: list[int], candidate_scores: list[float]
+) -> tuple[list[int], list[float]]:
     """Remove items representing premium-tier items for basic-tier users."""
-    mask = ~np.isin(candidate_ids, [99, 104, 255])  # SKUs to exclude
-    return candidate_ids[mask], candidate_scores[mask]
+    excluded = {99, 104, 255}  # SKUs to exclude
+    pairs = [(i, s) for i, s in zip(candidate_ids, candidate_scores) if i not in excluded]
+    if not pairs:
+        return [], []
+    ids, scores = zip(*pairs)
+    return list(ids), list(scores)
 
 # Create pipeline with an ad-hoc custom filter
 pipeline = Pipeline(
     retrieve=[als],
-    filter=exclude_premium_skus
+    filter=exclude_premium_skus,
 )
 
 recs, scores = pipeline.recommend(user_id=1, n=5)
@@ -85,22 +95,27 @@ By passing `RuleBasedRecommender` instances to the `rules` parameter, their item
 import pandas as pd
 from rusket import Pipeline, ALS, ItemKNN, RuleBasedRecommender
 
-als = ALS(factors=64).fit(interactions)
-knn = ItemKNN(k=50).fit(interactions)
+interactions_df = pd.DataFrame({
+    "user": [0, 0, 1, 1, 2, 2],
+    "item": ["102", "200", "200", "999", "102", "888"],
+})
+
+als = ALS.from_transactions(interactions_df, user_col="user", item_col="item", factors=8, iterations=5, seed=42).fit()
+knn = ItemKNN.from_transactions(interactions_df, user_col="user", item_col="item", k=5).fit()
 
 # 1. Define specific item-to-item business rules
 rules_df = pd.DataFrame({
     "antecedent": ["102", "102"],    # Laptop SKU
     "consequent": ["999", "888"],    # Warranty SKU & Premium Mouse SKU
-    "score": [2.0, 1.5]
+    "score": [2.0, 1.5],
 })
 
 # 2. Build the rule model
 rule_model = RuleBasedRecommender.from_transactions(
-    interactions, 
-    rules=rules_df, 
-    user_col="user", 
-    item_col="item"
+    interactions_df,
+    rules=rules_df,
+    user_col="user",
+    item_col="item",
 ).fit()
 
 # 3. Inject it into the pipeline's `rules` phase
@@ -110,8 +125,6 @@ pipeline = Pipeline(
     rules=rule_model,  # Injects forced correlations
 )
 
-# User 42 interaction history is checked during retrieval. 
-# If they previously interacted with Laptop "102", the warranty "999" 
-# will bypass reranking logic and rank #1.
-recs, scores = pipeline.recommend(user_id=42, n=5)
+# User 0 interacted with Laptop "102", so warranty "999" bypasses reranking and ranks #1.
+recs, scores = pipeline.recommend(user_id=0, n=3)
 ```

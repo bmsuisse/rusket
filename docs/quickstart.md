@@ -46,7 +46,7 @@ import pandas as pd
 from rusket import FPGrowth
 
 orders = pd.DataFrame({
-    "receipt_id": [1001, 1001, 1001, 1002, 1002, 1003, 1003, 1004],
+    "receipt_id": [1001, 1001, 1001, 1002, 1002, 1003, 1003, 1004, 1004, 1004, 1004],
     "product":    ["milk", "bread", "butter",
                    "milk", "eggs",
                    "bread", "butter",
@@ -83,7 +83,7 @@ print(rules[["antecedents", "consequents", "support", "confidence", "lift"]])
 
 ```python
 basket_contents = ["milk", "bread"]
-suggestions = model.recommend_items(basket_contents, n=3)
+suggestions = model.recommend_for_cart(basket_contents, n=3)
 ```
 
 ---
@@ -112,14 +112,20 @@ rules = miner.association_rules()
 ### Direct CSR path
 
 ```python
+import numpy as np
 from scipy import sparse as sp
 from rusket import FPGrowth
+
+receipt_ids = [0, 0, 1, 1, 2, 2]
+sku_indices = [0, 1, 0, 2, 0, 1]
+sku_names = ["milk", "bread", "butter"]
+n_receipts, n_skus = 3, len(sku_names)
 
 csr = sp.csr_matrix(
     (np.ones(len(receipt_ids), dtype=np.int8), (receipt_ids, sku_indices)),
     shape=(n_receipts, n_skus),
 )
-freq = FPGrowth(csr).mine(min_support=0.001, column_names=sku_names)
+freq = FPGrowth(csr, item_names=sku_names, min_support=0.5).mine()
 ```
 
 ---
@@ -141,26 +147,34 @@ freq = FPGrowth(csr).mine(min_support=0.001, column_names=sku_names)
 `rusket` models use a unified `BaseModel` that provides `.save()` and `.load()` functionality. You can also export trained models to a Vector Database (like LanceDB, FAISS, or Qdrant) for fast, real-time serving in production.
 
 ```python
+import numpy as np
+from scipy import sparse as sp
 import rusket
-from pathlib import Path
+
+interactions = sp.csr_matrix(
+    np.array([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 1]], dtype=np.float32)
+)
 
 # 1. Train the model
-model = rusket.ALS(factors=32).fit(interactions)
+model = rusket.ALS(factors=8, iterations=5, seed=42).fit(interactions)
 
-# 2. Save your trained model to disk
-model.save("my_als_model.pkl")
+# 2. Save your trained model to disk (portable .rusket format)
+model.save("my_als_model.rusket")
 
 # 3. Load it back using the generic loader
-loaded_model = rusket.load_model("my_als_model.pkl")
+loaded_model = rusket.load_model("my_als_model.rusket")
 
 # 4. Export the embeddings for a Vector Database
 items_df = rusket.export_item_factors(
-    loaded_model, 
+    loaded_model,
     normalize=True,     # Best for Cosine Similarity search
-    format="pandas"
+    format="pandas",
 )
+```
 
-# 5. Serve it in real-time (Example using LanceDB)
+Then index `items_df` in your vector database of choice (e.g., LanceDB, Qdrant, pgvector):
+
+```python
 import lancedb
 
 # Create a local vector database

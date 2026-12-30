@@ -87,7 +87,7 @@ model = rusket.GRU4Rec(
 model.fit(train_seqs, users=train_users, contexts=train_ctxs)
 
 # Cold-start prediction at position 0 (empty prefix [])
-items, scores = model.recommend([], n=3, user="u1", context="web")
+items, scores = model.recommend_items([], n=3, user="u1", context="web")
 
 # Warm-start on a newer batch with an expanded item vocabulary
 new_seqs = [["A", "B", "E"], ["B", "E", "C"], ["A", "C", "E"]]
@@ -128,7 +128,7 @@ trans = rusket.NextItemTransition(
 trans.fit(seqs, users=users, contexts=ctxs)
 
 # Recommend next item for an active session
-next_items, next_scores = trans.recommend(["A", "B"], n=3, user="u1", context="web")
+next_items, next_scores = trans.recommend_items(["A", "B"], n=3, user="u1", context="web")
 
 # Predict probability that the session ends after ["A", "B"]
 p_end = trans.predict_end_probability(["A", "B"])
