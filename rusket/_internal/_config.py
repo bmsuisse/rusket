@@ -91,8 +91,10 @@ def _run_pending_cuda_autodetect() -> None:
         return
     _CUDA_AUTODETECT_PENDING = False
 
+    import importlib
+
     try:
-        import cupy  # type: ignore[import-untyped]
+        cupy = importlib.import_module("cupy")
 
         if cupy.cuda.runtime.getDeviceCount() > 0:
             enable_cuda()
@@ -101,7 +103,7 @@ def _run_pending_cuda_autodetect() -> None:
         pass
 
     try:
-        import torch  # type: ignore[import-untyped]
+        torch = importlib.import_module("torch")
 
         if torch.cuda.is_available():
             enable_cuda()

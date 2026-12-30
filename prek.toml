@@ -13,7 +13,7 @@ hooks = [
 [[repos]]
 repo = "local"
 hooks = [
-    { id = "basedpyright", name = "basedpyright", language = "system", entry = "uv run --frozen basedpyright", pass_filenames = false, files = '\.py$' },
+    { id = "ty", name = "ty", language = "system", entry = "uv run --frozen ty check", pass_filenames = false, files = '\.py$' },
     { id = "cargo-fmt", name = "cargo fmt", language = "system", entry = "cargo fmt --all -- --check", pass_filenames = false, files = '\.rs$' },
     { id = "cargo-clippy", name = "cargo clippy", language = "system", entry = "cargo clippy --workspace --all-targets --all-features -- -D warnings", pass_filenames = false, files = '\.(rs|toml)$' },
 ]

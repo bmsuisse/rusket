@@ -61,8 +61,9 @@ class RuleMinerMixin:
             pd = import_optional_dependency("pandas")
 
             empty_df = pd.DataFrame(columns=["antecedents", "consequents"] + return_metrics)
-            if hasattr(self, "_convert_to_orig_type"):
-                return self._convert_to_orig_type(empty_df)  # type: ignore[attr-defined]
+            convert = getattr(self, "_convert_to_orig_type", None)
+            if callable(convert):
+                return convert(empty_df)
             return empty_df
 
         # self._num_itemsets must be set by Model.__init__
@@ -82,8 +83,9 @@ class RuleMinerMixin:
             min_threshold=min_threshold,
             return_metrics=return_metrics,
         )
-        if hasattr(self, "_convert_to_orig_type"):
-            return self._convert_to_orig_type(result_df)  # type: ignore[attr-defined]
+        convert = getattr(self, "_convert_to_orig_type", None)
+        if callable(convert):
+            return convert(result_df)
         return result_df
 
     def rules_grouped(

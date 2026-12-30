@@ -162,7 +162,7 @@ class PrefixSpan(Miner):
         return res
 
     @classmethod
-    def mine_grouped(
+    def mine_grouped(  # ty: ignore[incompatible-method-override]
         cls,
         df: Any,
         group_col: str,

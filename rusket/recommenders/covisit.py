@@ -87,7 +87,7 @@ class CoVisitation(SequentialRecommender):
         )
 
     @classmethod
-    def from_transactions(  # type: ignore[override]
+    def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
         data: Any,
         transaction_col: str | None = None,

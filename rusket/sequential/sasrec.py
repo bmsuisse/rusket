@@ -304,8 +304,10 @@ class SASRec(SequentialRecommender):
             valid_indices = [idx for idx, i in enumerate(user_sequence) if i > 0]
             seq = [int(user_sequence[idx]) for idx in valid_indices]
             ts_seq = [int(user_ts[idx]) for idx in valid_indices] if user_ts else []
+        elif isinstance(user_id, bool):
+            raise TypeError("user_id must be an integer user ID or a sequence of item IDs, not bool.")
         else:
-            raw_seq = list(user_id)  # type: ignore[arg-type]
+            raw_seq = list(user_id)
             raw_ts = list(timestamps) if timestamps else []
             item_map = getattr(self, "_item_map", None) or {}
             if item_map:

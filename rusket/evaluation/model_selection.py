@@ -318,7 +318,7 @@ def _get_rust_model_kind(model_class: type) -> str | None:
 def _cross_validate_rust_generic(
     *,
     kind: str,
-    model_class: type,
+    model_class: type[Any],
     df: pd.DataFrame,
     user_col: str,
     item_col: str,
@@ -506,7 +506,7 @@ def _cross_validate_rust_generic(
 
 def _cross_validate_rust(
     *,
-    model_class: type,
+    model_class: type[Any],
     df: pd.DataFrame,
     user_col: str,
     item_col: str,
@@ -668,7 +668,7 @@ def _cross_validate_rust(
 
 def _cross_validate_python(
     *,
-    model_class: type,
+    model_class: type[Any],
     df: pd.DataFrame,
     user_col: str,
     item_col: str,

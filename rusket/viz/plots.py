@@ -211,7 +211,7 @@ def compute_pca_3d(data: np.ndarray) -> np.ndarray:
     """
     from .pca import pca3
 
-    return pca3(data)  # type: ignore[return-value]
+    return pca3(data).data
 
 
 def visualize_latent_space(

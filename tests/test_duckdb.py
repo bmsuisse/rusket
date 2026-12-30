@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -52,7 +52,7 @@ def _make_db() -> Any:
 
 
 @pytest.mark.parametrize("method", ["fpgrowth", "eclat", "negfin", "lcm"])
-def test_mine_duckdb_real(method: str) -> None:
+def test_mine_duckdb_real(method: Literal["fpgrowth", "eclat", "fin", "negfin", "lcm"]) -> None:
     con = _make_db()
     names = [r[0] for r in con.execute("SELECT item_id FROM products ORDER BY item_idx").fetchall()]
     freq = rusket.mine_duckdb(
@@ -64,7 +64,7 @@ def test_mine_duckdb_real(method: str) -> None:
         min_support=0.3,
         max_len=3,
         chunk_size=10,
-        method=method,  # type: ignore[arg-type]
+        method=method,
         column_names=names,
     )
     assert len(freq) > 0
@@ -121,9 +121,9 @@ def test_from_transactions_csr_duckdb_relation() -> None:
         (rusket.SANSA, {"l2": 1.0, "density": 1.0, "target_nnz_per_row": 8, "refinement_steps": 4}),
     ],
 )
-def test_recommenders_from_duckdb_and_table_roundtrip(cls: type, kwargs: dict[str, object]) -> None:
+def test_recommenders_from_duckdb_and_table_roundtrip(cls: type[Any], kwargs: dict[str, Any]) -> None:
     con = _make_db()
-    model = cls.from_transactions(  # type: ignore[attr-defined]
+    model = cls.from_transactions(
         con.sql("SELECT user_id, item_id, weight FROM orders"),
         user_col="user_id",
         item_col="item_id",

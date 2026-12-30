@@ -100,7 +100,7 @@ class NextItemTransition(SequentialRecommender):
         self._item_map: dict[Any, int] = {}
         self._rev_item_map: list[Any] = []
         self._user_map: dict[Any, int] = {}
-        self._user_labels: list[Any] = []
+        self._user_labels: list[Any] | None = []
         self._context_map: dict[Any, int] = {}
         self._context_labels: list[Any] = []
         self._profile_cols: list[tuple[str, ...]] = []
@@ -123,7 +123,7 @@ class NextItemTransition(SequentialRecommender):
         )
 
     @classmethod
-    def from_transactions(  # type: ignore[override]
+    def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
         data: Any,
         transaction_col: str | None = None,

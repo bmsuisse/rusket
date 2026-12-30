@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 class EmbeddingMixin:
@@ -12,6 +12,12 @@ class EmbeddingMixin:
     - ``item_factors`` property returning a (n_items, factors) ndarray
     - ``_item_labels`` attribute (optional list of item labels)
     """
+
+    if TYPE_CHECKING:
+        _item_labels: list[Any] | None
+
+        @property
+        def item_factors(self) -> Any: ...
 
     def pca(self, n_components: int = 3, normalize: bool = True) -> Any:
         """Reduces the item embeddings to `n_components` dimensions using PCA.

@@ -241,7 +241,8 @@ class FPMiner:
         """
         if not hasattr(self, "_result") or self._result is None or kwargs:
             self.fit(**kwargs)
-        return self._result  # type: ignore[return-value]
+        assert self._result is not None
+        return self._result
 
 
 def mine_duckdb(

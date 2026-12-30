@@ -162,14 +162,15 @@ def from_transactions(
             valid_items = item_counts.filter(F.col("count") >= min_item_count).select(_itm_c)
             data = spark_df.join(valid_items, on=_itm_c, how="inner").select(*spark_df.columns)
 
-        if hasattr(data, "toArrow"):
+        spark_data: Any = data
+        if hasattr(spark_data, "toArrow"):
             from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
-            pandas_df = data.toArrow().to_pandas(types_mapper=pd.ArrowDtype)  # type: ignore[union-attr]
+            pandas_df = spark_data.toArrow().to_pandas(types_mapper=pd.ArrowDtype)
         else:
-            pandas_df = data.toPandas()  # type: ignore[union-attr]
+            pandas_df = spark_data.toPandas()
 
         result_pd = _from_dataframe(pandas_df, transaction_col, item_col, min_item_count=1, verbose=verbose)
         # Convert back via Arrow for efficiency
@@ -177,7 +178,7 @@ def from_transactions(
 
         _pa = import_optional_dependency("pyarrow")
 
-        spark = data.sparkSession  # type: ignore[union-attr]
+        spark = spark_data.sparkSession
         arrow_table = _pa.Table.from_pandas(result_pd.astype(bool))
         return spark.createDataFrame(arrow_table)
 
@@ -360,7 +361,8 @@ def from_ratings(
         return _pl.from_pandas(result_pd)
     if df_type == "spark":
         _pa = import_optional_dependency("pyarrow")
-        return data.sparkSession.createDataFrame(_pa.Table.from_pandas(result_pd))  # type: ignore[union-attr]
+        spark_data: Any = data
+        return spark_data.sparkSession.createDataFrame(_pa.Table.from_pandas(result_pd))
     return result_pd
 
 

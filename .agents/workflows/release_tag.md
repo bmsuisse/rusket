@@ -12,7 +12,7 @@ uv run ruff format
 2. Run linter and type checker just to be safe:
 ```bash
 uv run ruff check
-uv run basedpyright
+uv run ty check
 ```
 
 3. Ensure all tests still pass:

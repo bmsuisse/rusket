@@ -12,6 +12,7 @@ This test introspects every public class in rusket and verifies that:
 from __future__ import annotations
 
 import inspect
+from typing import Any
 
 import pytest
 
@@ -133,7 +134,7 @@ class TestRecommenderMethods:
         assert hasattr(cls, "recommend_items"), f"{cls.__name__} must have recommend_items"
 
     @pytest.mark.parametrize("cls", ALL_RECOMMENDERS, ids=lambda c: c.__name__)
-    def test_recommend_items_signature(self, cls: type) -> None:
+    def test_recommend_items_signature(self, cls: type[Any]) -> None:
         sig = inspect.signature(cls.recommend_items)
         params = list(sig.parameters.keys())
         # Must accept (self, user_id, n, ...) at minimum
@@ -177,7 +178,7 @@ class TestDocstrings:
     """Key methods must use NumPy-style docstrings (Parameters / Returns)."""
 
     @pytest.mark.parametrize("cls", ALL_RECOMMENDERS, ids=lambda c: c.__name__)
-    def test_recommend_items_docstring_style(self, cls: type) -> None:
+    def test_recommend_items_docstring_style(self, cls: type[Any]) -> None:
         doc = cls.recommend_items.__doc__
         if doc is None:
             pytest.skip(f"{cls.__name__}.recommend_items has no docstring")
@@ -198,7 +199,7 @@ class TestExcludeSeen:
     """All recommender recommend_items must support exclude_seen."""
 
     @pytest.mark.parametrize("cls", ALL_RECOMMENDERS, ids=lambda c: c.__name__)
-    def test_has_exclude_seen(self, cls: type) -> None:
+    def test_has_exclude_seen(self, cls: type[Any]) -> None:
         sig = inspect.signature(cls.recommend_items)
         assert "exclude_seen" in sig.parameters, f"{cls.__name__}.recommend_items must have exclude_seen parameter"
 

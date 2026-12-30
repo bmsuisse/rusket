@@ -284,7 +284,7 @@ class FPTestEx2:
 
 
 class FPTestEx2All(FPTestEx2):
-    def setUp(self, fpalgo: Callable) -> None:  # type: ignore[override]
+    def setUp(self, fpalgo: Callable) -> None:  # ty: ignore[incompatible-method-override]
         self.fpalgo = fpalgo
         FPTestEx2.setUp(self)
 
@@ -320,7 +320,7 @@ class FPTestEx3:
 
 
 class FPTestEx3All(FPTestEx3):
-    def setUp(self, fpalgo: Callable) -> None:  # type: ignore[override]
+    def setUp(self, fpalgo: Callable) -> None:  # ty: ignore[incompatible-method-override]
         self.fpalgo = fpalgo
         FPTestEx3.setUp(self)
 
