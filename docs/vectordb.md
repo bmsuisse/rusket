@@ -63,8 +63,8 @@ purchases = pd.DataFrame({
     "item_id":  [101, 102, 101, 103, 102, 103, 104, 101, 104],
 })
 
-als = rusket.ALS(factors=64, iterations=15).from_transactions(
-    purchases, user_col="user_id", item_col="item_id"
+als = rusket.ALS.from_transactions(
+    purchases, user_col="user_id", item_col="item_id", factors=64, iterations=15
 ).fit()
 
 # ── Export item embeddings to Qdrant ───────────────────────────────
@@ -280,8 +280,8 @@ from sentence_transformers import SentenceTransformer
 # ═══════════════════════════════════════════════════════════════════
 # STEP 1: Train the recommender
 # ═══════════════════════════════════════════════════════════════════
-als = rusket.ALS(factors=64, iterations=15, alpha=40.0).from_transactions(
-    purchase_log, user_col="user_id", item_col="item_id", rating_col="quantity"
+als = rusket.ALS.from_transactions(
+    purchase_log, user_col="user_id", item_col="item_id", rating_col="quantity", factors=64, iterations=15, alpha=40.0
 ).fit()
 
 # ═══════════════════════════════════════════════════════════════════
@@ -343,8 +343,8 @@ from qdrant_client.models import Filter, FieldCondition, MatchValue, Range
 import rusket
 
 # ── Setup (one-time) ──────────────────────────────────────────────
-als = rusket.ALS(factors=64, iterations=15).from_transactions(
-    purchases, user_col="user_id", item_col="item_id"
+als = rusket.ALS.from_transactions(
+    purchases, user_col="user_id", item_col="item_id", factors=64, iterations=15
 ).fit()
 
 client = QdrantClient("localhost", port=6333)

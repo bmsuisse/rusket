@@ -130,11 +130,9 @@ def main() -> None:
     use_synthetic = "--synthetic" in sys.argv
 
     import numpy as np
-    from rusket.als import ALS
-    from rusket.bpr import BPR
-    from rusket.prefixspan import PrefixSpan
 
     import rusket
+    from rusket import ALS, BPR, PrefixSpan
 
     if use_synthetic:
         print("Using synthetic data …")
@@ -168,7 +166,7 @@ def main() -> None:
         factors=64,
         iterations=15,
         alpha=40.0,
-        verbose=True,
+        verbose=1,
     ).fit()
 
     # Recommend for user 0
@@ -211,7 +209,7 @@ def main() -> None:
         item_col="product_id",
         factors=64,
         iterations=50,
-        verbose=True,
+        verbose=1,
     ).fit()
     bpr_ids, bpr_scores = bpr.recommend_items(user_id=user_id, n=5)
     print(f"\nTop-5 BPR recommendations for user {user_id}:")

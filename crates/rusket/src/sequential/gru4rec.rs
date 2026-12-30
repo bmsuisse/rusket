@@ -842,6 +842,67 @@ impl Gru4RecModel {
         }
     }
 
+    /// Validate deserialized model dimensions and buffer lengths before inference.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let d = self.factors;
+        if d == 0 || self.max_seq == 0 {
+            return Err(format!(
+                "invalid Gru4RecModel dims: factors={d}, max_seq={}",
+                self.max_seq
+            ));
+        }
+        let item_len = self
+            .n_items
+            .checked_add(SPECIAL_TOKENS)
+            .and_then(|r| r.checked_mul(d))
+            .ok_or("item_emb size overflow")?;
+        let user_len = self
+            .n_users
+            .checked_add(1)
+            .and_then(|r| r.checked_mul(d))
+            .ok_or("user_emb size overflow")?;
+        let ctx_len = self
+            .n_contexts
+            .checked_add(1)
+            .and_then(|r| r.checked_mul(d))
+            .ok_or("context_emb size overflow")?;
+        let d2 = d.checked_mul(d).ok_or("factors^2 overflow")?;
+        if self.item_emb.len() != item_len {
+            return Err(format!(
+                "Gru4RecModel item_emb len {} != expected {item_len}",
+                self.item_emb.len()
+            ));
+        }
+        if self.user_emb.len() != user_len || self.context_emb.len() != ctx_len {
+            return Err("Gru4RecModel user/context embedding length mismatch".into());
+        }
+        for (name, buf) in [
+            ("w_ir", &self.w_ir),
+            ("w_iz", &self.w_iz),
+            ("w_in", &self.w_in),
+            ("w_hr", &self.w_hr),
+            ("w_hz", &self.w_hz),
+            ("w_hn", &self.w_hn),
+        ] {
+            if buf.len() != d2 {
+                return Err(format!("Gru4RecModel {name} len {} != expected {d2}", buf.len()));
+            }
+        }
+        for (name, buf) in [
+            ("b_ir", &self.b_ir),
+            ("b_iz", &self.b_iz),
+            ("b_in", &self.b_in),
+            ("b_hr", &self.b_hr),
+            ("b_hz", &self.b_hz),
+            ("b_hn", &self.b_hn),
+        ] {
+            if buf.len() != d {
+                return Err(format!("Gru4RecModel {name} len {} != expected {d}", buf.len()));
+            }
+        }
+        Ok(())
+    }
+
     /// Transfer GRU weights and matched embedding rows from a prior model into `self`.
     pub fn warm_start_from(
         &mut self,

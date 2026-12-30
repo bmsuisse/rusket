@@ -91,9 +91,9 @@ model = SASRec.from_transactions(
     max_seq=50,  # use last 50 interactions as context
     learning_rate=5e-4,
     iterations=15,
-    random_state=42,
+    seed=42,
     verbose=0,
-)
+).fit()
 
 print(f"⚡ SASRec trained in {time.perf_counter() - t0:.1f}s")
 ```

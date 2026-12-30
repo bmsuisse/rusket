@@ -116,7 +116,7 @@ class RuleMinerMixin:
         pyspark.sql.DataFrame
             A PySpark DataFrame containing association rules for each group.
         """
-        from ..integrations.spark import rules_grouped
+        from ..integrations.grouped import rules_grouped
 
         if num_itemsets is None:
             num_itemsets = getattr(self, "_num_itemsets", 0)

@@ -27,7 +27,7 @@ df = pd.DataFrame({"user_id": [1, 1, 2], "item_id": [10, 20, 10]})
 mlflow.set_experiment("rusket-als")
 with mlflow.start_run():
     # Model parameters and training time will be automatically logged to MLflow
-    model = rusket.ALS(factors=64, iterations=15).from_transactions(df).fit()
+    model = rusket.ALS.from_transactions(df, factors=64, iterations=15).fit()
 ```
 
 ### Saving and Loading Models

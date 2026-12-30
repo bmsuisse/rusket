@@ -75,12 +75,46 @@ def load_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]  #
     return df
 
 
+def _make_synthetic_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]  # noqa: F821
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(7)
+    catalog = [
+        ("85123", "WHITE HANGING HEART T-LIGHT HOLDER", 2.95),
+        ("84029", "RED WOOLLY HOTTIE WHITE HEART.", 4.25),
+        ("22423", "REGENCY CAKESTAND 3 TIER", 12.75),
+        ("85099", "JUMBO BAG RED RETROSPOT", 2.08),
+        ("47566", "PARTY BUNTING", 4.95),
+        ("22720", "SET OF 3 CAKE TINS PANTRY DESIGN", 4.95),
+    ]
+    rows = []
+    for inv in range(1, 401):
+        cust = 10000 + int(rng.integers(0, 60))
+        chosen = rng.choice(len(catalog), size=int(rng.integers(2, 4)), replace=False)
+        for idx in chosen:
+            code, desc, price = catalog[int(idx)]
+            qty = int(rng.integers(1, 6))
+            rows.append(
+                {
+                    "Invoice": f"{inv:06d}",
+                    "StockCode": code,
+                    "Description": desc,
+                    "Quantity": qty,
+                    "Price": price,
+                    "Revenue": round(qty * price, 2),
+                    "Customer_ID": cust,
+                    "Country": "United Kingdom",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def main() -> None:
-    from rusket.hupm import HUPM
-
     import rusket
+    from rusket import HUPM, FPGrowth
 
-    df = load_retail_with_revenue()
+    df = _make_synthetic_retail_with_revenue() if "--synthetic" in sys.argv else load_retail_with_revenue()
 
     # -----------------------------------------------------------------------
     # Step 1: Mine high-revenue product bundles
@@ -110,22 +144,28 @@ def main() -> None:
     print(top.to_string(index=False))
 
     # -----------------------------------------------------------------------
-    # Step 2: Association rules on high-revenue itemsets
+    # Step 2: Association rules on the same transactions via FPGrowth
     # -----------------------------------------------------------------------
-    print("\n── Step 2: Revenue-aware association rules ──")
-    rules = model.association_rules(metric="confidence", min_threshold=0.3)
+    print("\n── Step 2: Frequent-pattern association rules ──")
+    fp_model = FPGrowth.from_transactions(
+        df,
+        transaction_col="Invoice",
+        item_col="Description",
+        min_support=0.05,
+        use_colnames=True,
+    )
+    fp_model.mine()
+    rules = fp_model.association_rules(metric="confidence", min_threshold=0.3)
     if rules.empty:
-        print("  No rules found. Try lowering min_utility or min_threshold.")
+        print("  No rules found. Try lowering min_support or min_threshold.")
     else:
         print(f"  Found {len(rules):,} rules")
         top_rules = rules.sort_values("lift", ascending=False).head(10)
         print(top_rules[["antecedents", "consequents", "support", "confidence", "lift"]].to_string(index=False))
 
-        # Cart recommendation based on revenue-aware rules
-        if not rules.empty:
-            first_antecedent = list(rules["antecedents"].iloc[0])
-            recs = model.recommend_items(first_antecedent, n=3)
-            print(f"\n  Cart {first_antecedent} → recommendations: {recs}")
+        first_antecedent = list(rules["antecedents"].iloc[0])
+        recs = fp_model.recommend_for_cart(first_antecedent, n=3)
+        print(f"\n  Cart {first_antecedent} → recommendations: {recs}")
 
     # -----------------------------------------------------------------------
     # Step 3: Customer saturation analysis

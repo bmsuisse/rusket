@@ -68,17 +68,16 @@ events = pd.DataFrame({
 # 2. Initialize and fit the model
 # We set time_aware=True so the Transformer learns how the physical time 
 # elapsed between events affects the next item!
-model = SASRec(
+model = SASRec.from_transactions(
+    events,
+    user_col="user_id",
+    item_col="item_id",
+    timestamp_col="timestamp",
     factors=64,
     n_layers=2,
     max_seq=50,
     time_aware=True,
-    max_time_steps=256
-).from_transactions(
-    events, 
-    user_col="user_id", 
-    item_col="item_id", 
-    timestamp_col="timestamp"
+    max_time_steps=256,
 ).fit()  # Always call .fit()
 
 # 3. Predict the next item based on an ad-hoc chronological sequence

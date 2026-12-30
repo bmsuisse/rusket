@@ -491,19 +491,19 @@ def run_scenario(label: str, mat: sparse.csr_matrix) -> dict:
     method_results = []
 
     print("\n  Method: rusket ALS  cg_iters=3  (fast)", flush=True)
-    r = run_method_rusket(mat, "rusket cg=3", cg_iters=3, verbose=False)
+    r = run_method_rusket(mat, "rusket cg=3", cg_iters=3, verbose=0)
     method_results.append(r)
 
     print("\n  Method: rusket ALS  Cholesky (exact)", flush=True)
-    r = run_method_rusket(mat, "rusket cholesky", cg_iters=3, use_cholesky=True, verbose=False)
+    r = run_method_rusket(mat, "rusket cholesky", cg_iters=3, use_cholesky=True, verbose=0)
     method_results.append(r)
 
     print("\n  Method: rusket ALS  cg_iters=10 (default)", flush=True)
-    r = run_method_rusket(mat, "rusket cg=10", cg_iters=10, verbose=False)
+    r = run_method_rusket(mat, "rusket cg=10", cg_iters=10, verbose=0)
     method_results.append(r)
 
     print("\n  Method: rusket ALS  eALS (fastest)", flush=True)
-    r = run_method_rusket(mat, "rusket eALS", cg_iters=0, use_eals=True, verbose=False)
+    r = run_method_rusket(mat, "rusket eALS", cg_iters=0, use_eals=True, verbose=0)
     method_results.append(r)
 
     print("\n  Method: implicit ALS", flush=True)

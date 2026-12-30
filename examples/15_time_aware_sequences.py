@@ -39,17 +39,18 @@ def main():
     )
 
     print("\n--- SASRec (Self-Attentive Sequential Recommendation) ---")
-    # Initialize the SASRec model with time_aware=True
-    sasrec = SASRec(
+    # Fit the model, passing the timestamp column
+    sasrec = SASRec.from_transactions(
+        events,
+        user_col="user_id",
+        item_col="item_id",
+        timestamp_col="timestamp",
         factors=16,
         n_layers=2,
         time_aware=True,
         max_time_steps=256,  # The maximum number of days difference to track
         iterations=100,
     )
-
-    # Fit the model, passing the timestamp column
-    sasrec = sasrec.from_transactions(events, user_col="user_id", item_col="item_id", timestamp_col="timestamp")
     sasrec.fit()
 
     # Predict the next item for an anonymous session
@@ -64,11 +65,17 @@ def main():
     print(f"Prediction for slow session: {slow_items} (Scores: {slow_scores})")
 
     print("\n--- FPMC (Factorized Personalized Markov Chains) ---")
-    # Initialize the FPMC model with time_aware=True
-    fpmc = FPMC(factors=16, time_aware=True, max_time_steps=256, iterations=100)
-
     # Fit FPMC
-    fpmc = fpmc.from_transactions(events, user_col="user_id", item_col="item_id", timestamp_col="timestamp")
+    fpmc = FPMC.from_transactions(
+        events,
+        user_col="user_id",
+        item_col="item_id",
+        timestamp_col="timestamp",
+        factors=16,
+        time_aware=True,
+        max_time_steps=256,
+        iterations=100,
+    )
     fpmc.fit()
 
     # FPMC makes predictions per unique user based on their last known interaction

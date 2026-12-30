@@ -63,11 +63,9 @@ ALS produces both **user** and **item** factor matrices.
 Both are needed for the patterns below.
 
 ```python
-als = (
-    rusket.ALS(factors=64, iterations=15, regularization=0.1)
-    .from_transactions(purchases, user_col="user_id", item_col="item_id")
-    .fit()
-)
+als = rusket.ALS.from_transactions(
+    purchases, user_col="user_id", item_col="item_id", factors=64, iterations=15, regularization=0.1
+).fit()
 
 print(f"User factors : {als.user_factors.shape}")   # (500, 64)
 print(f"Item factors : {als.item_factors.shape}")    # (200, 64)

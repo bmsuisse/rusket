@@ -77,9 +77,9 @@ model = LightGCN.from_transactions(
     learning_rate=1e-3,
     lambda_=1e-4,  # L2 regularisation
     iterations=30,
-    random_state=42,
+    seed=42,
     verbose=0,
-)
+).fit()
 
 print(f"⚡ LightGCN trained in {time.perf_counter() - t0:.1f}s")
 ```

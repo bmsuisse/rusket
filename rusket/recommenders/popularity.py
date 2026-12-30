@@ -123,6 +123,8 @@ class PopularityRecommender(ImplicitRecommender):
         if n == 0:
             return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
+        from .._internal._validation import top_n_finite
+
         scores = self._item_scores.copy()
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
@@ -131,9 +133,7 @@ class PopularityRecommender(ImplicitRecommender):
             seen = self._fit_indices[start:end]
             scores[seen] = -np.inf
 
-        top_n = np.argsort(scores)[::-1][:n]
-        top_n = top_n[np.isfinite(scores[top_n])]
-        return top_n.astype(np.intp), scores[top_n].astype(np.float32)
+        return top_n_finite(scores, n, index_dtype=np.intp)
 
     # ── helpers ────────────────────────────────────────────────────────
 

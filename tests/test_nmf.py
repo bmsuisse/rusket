@@ -90,3 +90,16 @@ def test_nmf_factors_nonnegative() -> None:
 
     assert np.all(model.user_factors >= 0), "User factors contain negative values"
     assert np.all(model.item_factors >= 0), "Item factors contain negative values"
+
+
+def test_nmf_exclude_seen_never_returns_neg_inf() -> None:
+    X = sp.csr_matrix(np.array([[1.0, 1.0], [1.0, 0.0]], dtype=np.float32))
+    model = NMF(factors=2, iterations=5, seed=42).fit(X)
+
+    ids_all_seen, scores_all_seen = model.recommend_items(0, n=5, exclude_seen=True)
+    assert ids_all_seen.size == 0
+    assert scores_all_seen.size == 0
+
+    ids_partial, scores_partial = model.recommend_items(1, n=5, exclude_seen=True)
+    assert list(ids_partial) == [1]
+    assert np.all(np.isfinite(scores_partial))

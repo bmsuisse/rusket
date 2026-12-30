@@ -454,6 +454,9 @@ impl PySasRecModel {
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let inner: SasRecModel = serde_json::from_str(s)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -466,8 +469,12 @@ impl PySasRecModel {
 
     /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = serde_json::from_slice(state)
+        let inner: SasRecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
+        self.inner = inner;
         Ok(())
     }
 
@@ -476,6 +483,9 @@ impl PySasRecModel {
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let inner: SasRecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -598,6 +608,9 @@ impl PyBert4RecModel {
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let inner: Bert4RecModel = serde_json::from_str(s)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -610,8 +623,12 @@ impl PyBert4RecModel {
 
     /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = serde_json::from_slice(state)
+        let inner: Bert4RecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
+        self.inner = inner;
         Ok(())
     }
 
@@ -620,6 +637,9 @@ impl PyBert4RecModel {
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let inner: Bert4RecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
         Ok(Self { inner })
     }
 

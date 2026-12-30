@@ -31,18 +31,19 @@ def main() -> None:
     # ── 2. fpgrowth on Polars — same API as pandas ──────────────────────────────
     freq = fpgrowth(df_pl, min_support=0.05, use_colnames=True)
     print(f"Frequent itemsets: {len(freq):,}")
-    print(freq.sort_values("support", ascending=False).head(8).to_string(index=False))
+    print(freq.sort("support", descending=True).head(8))
     print()
 
-    # ── 3. Association rules ─────────────────────────────────────────────────────
+    # ── 3. Association rules (returned as a Pandas DataFrame) ────────────────────
     rules = association_rules(freq, num_itemsets=n_rows, metric="lift", min_threshold=1.1)
     print(f"Rules: {len(rules):,}")
-    print(
-        rules[["antecedents", "consequents", "confidence", "lift"]]
-        .sort_values("lift", ascending=False)
-        .head(6)
-        .to_string(index=False)
-    )
+    if not rules.empty:
+        print(
+            rules[["antecedents", "consequents", "confidence", "lift"]]
+            .sort_values("lift", ascending=False)
+            .head(6)
+            .to_string(index=False)
+        )
 
 
 if __name__ == "__main__":

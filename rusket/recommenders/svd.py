@@ -249,9 +249,9 @@ class SVD(ImplicitRecommender):
                     elif fit_indptr is not None and fit_indices is not None:
                         seen = fit_indices[fit_indptr[user_id] : fit_indptr[user_id + 1]]
                         scores[seen] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                top_n = top_n[np.isfinite(scores[top_n])]
-                return top_n.astype(np.int32), scores[top_n].astype(np.float32)
+                from .._internal._validation import top_n_finite
+
+                return top_n_finite(scores, n, index_dtype=np.int32)
 
         interactions = getattr(self, "_interactions", None)
         fit_indptr = getattr(self, "_fit_indptr", None)
@@ -356,11 +356,13 @@ class SVD(ImplicitRecommender):
             indices,
         )
 
-        data = {
-            "user_id": np.asarray(u_ids),
-            "item_id": np.asarray(i_ids),
-            "score": np.asarray(scores),
-        }
+        u_arr = np.asarray(u_ids)
+        i_arr = np.asarray(i_ids)
+        s_arr = np.asarray(scores)
+        user_labels = getattr(self, "_user_labels", None)
+        item_labels = getattr(self, "_item_labels", None)
+        has_u_labels = user_labels is not None and len(user_labels) == self._n_users
+        has_i_labels = item_labels is not None and len(item_labels) == self._n_items
 
         if format == "polars":
             try:
@@ -368,7 +370,12 @@ class SVD(ImplicitRecommender):
 
                 pl = import_optional_dependency("polars")
 
-                return pl.DataFrame(data)
+                df_pl = pl.DataFrame({"user_id": u_arr, "item_id": i_arr, "score": s_arr})
+                if has_u_labels and user_labels is not None:
+                    df_pl = df_pl.with_columns(pl.col("user_id").replace_strict(dict(enumerate(user_labels))))
+                if has_i_labels and item_labels is not None:
+                    df_pl = df_pl.with_columns(pl.col("item_id").replace_strict(dict(enumerate(item_labels))))
+                return df_pl
             except ImportError:
                 pass
 
@@ -376,7 +383,13 @@ class SVD(ImplicitRecommender):
 
         pd = import_optional_dependency("pandas")
 
-        return pd.DataFrame(data)
+        user_out: Any = (
+            np.asarray(user_labels, dtype=object)[u_arr] if has_u_labels and user_labels is not None else u_arr
+        )
+        item_out: Any = (
+            np.asarray(item_labels, dtype=object)[i_arr] if has_i_labels and item_labels is not None else i_arr
+        )
+        return pd.DataFrame({"user_id": user_out, "item_id": item_out, "score": s_arr})
 
     def recommend_users(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
         """Top-N users for an item."""

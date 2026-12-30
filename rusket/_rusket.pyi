@@ -222,6 +222,7 @@ def bpr_fit_implicit(
     iterations: int,
     seed: int,
     verbose: bool,
+    data: npt.NDArray[np.float32] | None = None,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]: ...
 def ease_fit(
     indptr: npt.NDArray[np.int64],

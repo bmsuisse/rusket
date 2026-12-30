@@ -86,3 +86,44 @@ def test_popularity_user_out_of_bounds() -> None:
     model = PopularityRecommender().fit(X)
     with pytest.raises(ValueError):
         model.recommend_items(5)
+
+
+def test_popularity_exclude_seen_all_seen_returns_empty() -> None:
+    X = sp.csr_matrix(np.array([[1.0, 1.0], [1.0, 0.0]], dtype=np.float32))
+    pop = PopularityRecommender().fit(X)
+
+    ids, scores = pop.recommend_items(0, n=5, exclude_seen=True)
+    assert ids.dtype == np.intp
+    assert scores.dtype == np.float32
+    assert ids.size == 0
+    assert scores.size == 0
+
+
+def test_popularity_exclude_seen_fewer_unseen_than_n() -> None:
+    X = sp.csr_matrix(
+        np.array(
+            [
+                [1.0, 1.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    pop = PopularityRecommender().fit(X)
+
+    # User 0 has seen {0, 1}, so only unseen items {2, 3} should be returned.
+    ids, scores = pop.recommend_items(0, n=10, exclude_seen=True)
+    assert list(ids) == [2, 3]
+    assert np.all(np.isfinite(scores))
+    np.testing.assert_allclose(scores, [2.0, 1.0])
+
+    # n == 0 returns empty arrays with expected dtypes; n < 0 raises ValueError.
+    e_ids, e_scores = pop.recommend_items(0, n=0, exclude_seen=True)
+    assert e_ids.dtype == np.intp
+    assert e_scores.dtype == np.float32
+    assert e_ids.size == 0
+    assert e_scores.size == 0
+
+    with pytest.raises(ValueError, match="non-negative"):
+        pop.recommend_items(0, n=-2, exclude_seen=True)

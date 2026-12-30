@@ -1,3 +1,5 @@
+from typing import Literal
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -150,3 +152,111 @@ def test_item_knn_fused_gram_matches_old_scipy_path(method: str) -> None:
             assert new_pairs[idx] == pytest.approx(old_pairs[idx], rel=1e-4, abs=1e-5), (
                 f"row {row} item {idx} score mismatch"
             )
+
+
+def test_item_knn_similar_items_reproducer_and_dtypes() -> None:
+    X = sp.csr_matrix(
+        np.array(
+            [
+                [1, 1, 1, 0, 0],
+                [1, 1, 0, 0, 0],
+                [0, 0, 0, 1, 1],
+            ],
+            dtype=np.float32,
+        )
+    )
+    model = ItemKNN(method="cosine", k=5).fit(X)
+    ids, scores = model.similar_items(0, n=3)
+
+    assert ids.dtype == np.int32
+    assert scores.dtype == np.float32
+    assert list(ids) == [1, 2]
+    assert np.all(np.isfinite(scores))
+    np.testing.assert_allclose(scores, [1.0, 1.0 / np.sqrt(2.0)], rtol=1e-5, atol=1e-6)
+
+
+def test_item_knn_similar_items_edge_cases() -> None:
+    unfitted = ItemKNN(method="cosine", k=5)
+    with pytest.raises(RuntimeError):
+        unfitted.similar_items(0, n=3)
+
+    # Item 3 is isolated (zero interactions).
+    X = sp.csr_matrix(
+        np.array(
+            [
+                [1, 1, 1, 0],
+                [1, 1, 0, 0],
+                [1, 0, 1, 0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    model = ItemKNN(method="cosine", k=5).fit(X)
+
+    for bad_id in (-1, 4, 99):
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.similar_items(bad_id, n=2)
+
+    for n in (0, -3):
+        ids, scores = model.similar_items(0, n=n)
+        assert ids.dtype == np.int32
+        assert scores.dtype == np.float32
+        assert ids.size == 0
+        assert scores.size == 0
+
+    # Isolated item returns empty arrays.
+    iso_ids, iso_scores = model.similar_items(3, n=5)
+    assert iso_ids.size == 0
+    assert iso_scores.size == 0
+
+    # Tie-breaking is ascending item_id and n > neighbors truncates cleanly.
+    tie_ids, tie_scores = model.similar_items(0, n=10)
+    assert list(tie_ids) == [1, 2]
+    assert tie_scores[0] == pytest.approx(tie_scores[1], rel=1e-6)
+
+    # Self-entries and non-finite entries in stored similarity matrix are filtered.
+    model.w_indptr = np.array([0, 4, 4, 4, 4], dtype=np.int64)
+    model.w_indices = np.array([0, 2, 1, 3], dtype=np.int32)
+    model.w_data = np.array([1.0, 0.5, 0.5, np.nan], dtype=np.float32)
+    f_ids, f_scores = model.similar_items(0, n=5)
+    assert list(f_ids) == [1, 2]
+    np.testing.assert_allclose(f_scores, [0.5, 0.5])
+
+
+@pytest.mark.parametrize("method", ["bm25", "tfidf", "cosine", "count"])
+def test_item_knn_duplicate_csr_matches_canonical_without_mutation(
+    method: Literal["bm25", "tfidf", "cosine", "count"],
+) -> None:
+    rows = np.array([0, 0, 0, 1, 1, 2, 2, 3, 3, 4], dtype=np.int32)
+    cols = np.array([0, 0, 1, 0, 2, 1, 2, 0, 1, 2], dtype=np.int32)
+    data = np.array([1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+
+    csr_clean = sp.csr_matrix((data, (rows, cols)), shape=(5, 3))
+    csr_clean.sum_duplicates()
+    csr_clean.sort_indices()
+
+    indptr = np.array([0, 3, 5, 7, 9, 10], dtype=np.int64)
+    csr_dup = sp.csr_matrix((data.copy(), cols.copy(), indptr.copy()), shape=(5, 3))
+    csr_dup._has_canonical_format = False
+    orig_data = csr_dup.data.copy()
+    orig_indices = csr_dup.indices.copy()
+    orig_indptr = csr_dup.indptr.copy()
+
+    m_clean = ItemKNN(method=method, k=3).fit(csr_clean)
+    m_dup = ItemKNN(method=method, k=3).fit(csr_dup)
+
+    # Caller's matrix must not be mutated.
+    np.testing.assert_array_equal(csr_dup.data, orig_data)
+    np.testing.assert_array_equal(csr_dup.indices, orig_indices)
+    np.testing.assert_array_equal(csr_dup.indptr, orig_indptr)
+    assert csr_dup.has_canonical_format is False
+
+    ids_clean, scores_clean = m_clean.recommend_items(0, n=3, exclude_seen=False)
+    ids_dup, scores_dup = m_dup.recommend_items(0, n=3, exclude_seen=False)
+    assert list(ids_clean) == list(ids_dup)
+    np.testing.assert_allclose(scores_clean, scores_dup, rtol=1e-5, atol=1e-6)
+
+    sim_clean_ids, sim_clean_scores = m_clean.similar_items(0, n=3)
+    sim_dup_ids, sim_dup_scores = m_dup.similar_items(0, n=3)
+    assert list(sim_clean_ids) == list(sim_dup_ids)
+    np.testing.assert_allclose(sim_clean_scores, sim_dup_scores, rtol=1e-5, atol=1e-6)

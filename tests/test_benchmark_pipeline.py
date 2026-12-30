@@ -39,28 +39,28 @@ def _generate_interactions(n_users: int, n_items: int, avg: int, seed: int = 42)
 def small_als() -> ALS:
     """500 users × 1000 items."""
     df = _generate_interactions(500, 1000, 20)
-    return ALS(factors=32, iterations=5, seed=42).from_transactions(df, user_col="user_id", item_col="item_id").fit()
+    return ALS.from_transactions(df, user_col="user_id", item_col="item_id", factors=32, iterations=5, seed=42).fit()
 
 
 @pytest.fixture(scope="module")
 def small_bpr() -> BPR:
     """500 users × 1000 items."""
     df = _generate_interactions(500, 1000, 20)
-    return BPR(factors=32, iterations=50, seed=42).from_transactions(df, user_col="user_id", item_col="item_id").fit()
+    return BPR.from_transactions(df, user_col="user_id", item_col="item_id", factors=32, iterations=50, seed=42).fit()
 
 
 @pytest.fixture(scope="module")
 def medium_als() -> ALS:
     """2000 users × 5000 items."""
     df = _generate_interactions(2000, 5000, 30, seed=99)
-    return ALS(factors=64, iterations=5, seed=99).from_transactions(df, user_col="user_id", item_col="item_id").fit()
+    return ALS.from_transactions(df, user_col="user_id", item_col="item_id", factors=64, iterations=5, seed=99).fit()
 
 
 @pytest.fixture(scope="module")
 def large_als() -> ALS:
     """10000 users × 20000 items."""
     df = _generate_interactions(10000, 20000, 25, seed=77)
-    return ALS(factors=64, iterations=3, seed=77).from_transactions(df, user_col="user_id", item_col="item_id").fit()
+    return ALS.from_transactions(df, user_col="user_id", item_col="item_id", factors=64, iterations=3, seed=77).fit()
 
 
 # ---------------------------------------------------------------------------

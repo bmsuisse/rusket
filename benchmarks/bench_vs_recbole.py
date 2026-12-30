@@ -22,23 +22,26 @@ import scipy.sparse
 if not hasattr(scipy.sparse.dok_matrix, '_update'):
     scipy.sparse.dok_matrix._update = scipy.sparse.dok_matrix.update
 
-# We must mock it inside recbole before it crashes
-import recbole.config.configurator  # noqa: E402
+try:
+    import recbole.config.configurator  # noqa: E402
 
+    def silent_settings(self):
+        pass
 
-def silent_settings(self):
-    pass
+    recbole.config.configurator.Config.compatibility_settings = silent_settings
 
+    from recbole.config import Config  # noqa: E402
+    from recbole.data import create_dataset, data_preparation  # noqa: E402
+    from recbole.model.general_recommender import BPR as RecBoleBPR  # noqa: E402
+    from recbole.model.general_recommender import EASE as RecBoleEASE  # noqa: E402
+    from recbole.model.general_recommender import ItemKNN as RecBoleItemKNN  # noqa: E402
+    from recbole.model.general_recommender import LightGCN as RecBoleLightGCN  # noqa: E402
+    from recbole.trainer import Trainer  # noqa: E402
 
-recbole.config.configurator.Config.compatibility_settings = silent_settings
-
-from recbole.config import Config  # noqa: E402
-from recbole.data import create_dataset, data_preparation  # noqa: E402
-from recbole.model.general_recommender import BPR as RecBoleBPR  # noqa: E402
-from recbole.model.general_recommender import EASE as RecBoleEASE  # noqa: E402
-from recbole.model.general_recommender import ItemKNN as RecBoleItemKNN  # noqa: E402
-from recbole.model.general_recommender import LightGCN as RecBoleLightGCN  # noqa: E402
-from recbole.trainer import Trainer  # noqa: E402
+    HAS_RECBOLE = True
+except ImportError:
+    HAS_RECBOLE = False
+    print("recbole not installed — skipping RecBole comparison, benchmarking rusket only.")
 
 import rusket  # noqa: E402
 
@@ -98,44 +101,56 @@ def run_rusket_benchmark():
     print("=" * 50)
 
     print("\n[ItemKNN]")
-    rec_time = run_recbole_benchmark("ItemKNN", {"epochs": 1, "state": "INFO", "data_path": "data/"})
+    rec_time = run_recbole_benchmark("ItemKNN", {"epochs": 1, "state": "INFO", "data_path": "data/"}) if HAS_RECBOLE else None
     t0 = time.perf_counter()
     rusket.ItemKNN.from_transactions(df, "user_id", "item_id", k=100).fit()
     rus_time = time.perf_counter() - t0
 
-    print(f"RecBole Fit Time: {rec_time:.4f}s")
-    print(f"Rusket Fit Time:  {rus_time:.4f}s")
-    print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    if rec_time is not None:
+        print(f"RecBole Fit Time: {rec_time:.4f}s")
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
+        print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    else:
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
 
     print("\n[BPR (10 epochs)]")
-    rec_time = run_recbole_benchmark("BPR", {"epochs": 10, "state": "INFO", "data_path": "data/"})
+    rec_time = run_recbole_benchmark("BPR", {"epochs": 10, "state": "INFO", "data_path": "data/"}) if HAS_RECBOLE else None
     t0 = time.perf_counter()
     rusket.BPR.from_transactions(df, "user_id", "item_id", iterations=10).fit()
     rus_time = time.perf_counter() - t0
 
-    print(f"RecBole Fit Time: {rec_time:.4f}s")
-    print(f"Rusket Fit Time:  {rus_time:.4f}s")
-    print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    if rec_time is not None:
+        print(f"RecBole Fit Time: {rec_time:.4f}s")
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
+        print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    else:
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
 
     print("\n[EASE]")
-    rec_time = run_recbole_benchmark("EASE", {"epochs": 1, "state": "INFO", "data_path": "data/"})
+    rec_time = run_recbole_benchmark("EASE", {"epochs": 1, "state": "INFO", "data_path": "data/"}) if HAS_RECBOLE else None
     t0 = time.perf_counter()
     rusket.EASE.from_transactions(df, "user_id", "item_id").fit()
     rus_time = time.perf_counter() - t0
 
-    print(f"RecBole Fit Time: {rec_time:.4f}s")
-    print(f"Rusket Fit Time:  {rus_time:.4f}s")
-    print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    if rec_time is not None:
+        print(f"RecBole Fit Time: {rec_time:.4f}s")
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
+        print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    else:
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
 
     print("\n[LightGCN (10 epochs)]")
-    rec_time = run_recbole_benchmark("LightGCN", {"epochs": 10, "state": "INFO", "data_path": "data/"})
+    rec_time = run_recbole_benchmark("LightGCN", {"epochs": 10, "state": "INFO", "data_path": "data/"}) if HAS_RECBOLE else None
     t0 = time.perf_counter()
     rusket.LightGCN.from_transactions(df, "user_id", "item_id", iterations=10).fit()
     rus_time = time.perf_counter() - t0
 
-    print(f"RecBole Fit Time: {rec_time:.4f}s")
-    print(f"Rusket Fit Time:  {rus_time:.4f}s")
-    print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    if rec_time is not None:
+        print(f"RecBole Fit Time: {rec_time:.4f}s")
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
+        print(f"Speedup: {rec_time / rus_time:.1f}x faster")
+    else:
+        print(f"Rusket Fit Time:  {rus_time:.4f}s")
 
 
 if __name__ == "__main__":

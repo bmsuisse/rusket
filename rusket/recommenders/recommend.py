@@ -121,12 +121,10 @@ class Recommender:
         except (AttributeError, IndexError):
             pass
 
-        # Get top N
-        top_idx = np.argpartition(hybrid_scores, -n)[-n:]
-        top_idx = top_idx[np.argsort(-hybrid_scores[top_idx])]
-        top_scores = hybrid_scores[top_idx]
+        # Get top N finite scores safely (handles n == 0, n >= n_items, and all-seen users)
+        from .._internal._validation import top_n_finite
 
-        return top_idx, top_scores
+        return top_n_finite(hybrid_scores, n, index_dtype=np.intp)
 
     def predict_next_chunk(self, user_history_df: pd.DataFrame, user_col: str = "user_id", k: int = 5) -> pd.DataFrame:
         """Batch-rank the next best products for every user in *user_history_df*."""

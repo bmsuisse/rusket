@@ -196,7 +196,7 @@ class PrefixSpan(Miner):
         pyspark.sql.DataFrame
             A PySpark DataFrame containing group_col, support, and sequence.
         """
-        from ..integrations.spark import prefixspan_grouped
+        from ..integrations.grouped import prefixspan_grouped
 
         return prefixspan_grouped(
             df=df,

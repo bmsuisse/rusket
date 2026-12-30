@@ -31,13 +31,13 @@ def main() -> None:
     print(f"Sparse memory: {sparse_mb:.1f} MB  ({dense_mb / sparse_mb:.1f}× smaller)\n")
 
     # ── 2. fpgrowth on sparse DF — exact same API ───────────────────────────────
-    freq = fpgrowth(df_sparse, min_support=0.01, use_colnames=True)
+    freq = fpgrowth(df_sparse, min_support=0.002, use_colnames=True)
     print(f"Frequent itemsets: {len(freq):,}")
     print(freq.sort_values("support", ascending=False).head(5).to_string(index=False))
     print()
 
     # ── 3. Rules ─────────────────────────────────────────────────────────────────
-    rules = association_rules(freq, num_itemsets=n_rows, metric="confidence", min_threshold=0.5)
+    rules = association_rules(freq, num_itemsets=n_rows, metric="confidence", min_threshold=0.01)
     print(f"Rules (confidence ≥ 0.5): {len(rules):,}")
     if not rules.empty:
         print(

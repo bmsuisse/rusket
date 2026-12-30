@@ -34,26 +34,32 @@ def main() -> None:
     for factors in [64, 128, 256]:
         print(f"─── Testing K={factors} Latent Factors ───")
 
-        m_chol = ALS(
+        m_chol = ALS.from_transactions(
+            interactions,
+            user_col="user",
+            item_col="item",
             factors=factors,
             iterations=10,
             use_cholesky=True,
             use_eals=False,
             verbose=0,
-        ).from_transactions(interactions, user_col="user", item_col="item")
+        )
 
         t0 = time.perf_counter()
         m_chol.fit()
         t_chol = time.perf_counter() - t0
 
-        m_eals = ALS(
+        m_eals = ALS.from_transactions(
+            interactions,
+            user_col="user",
+            item_col="item",
             factors=factors,
             iterations=10,
             use_cholesky=False,
             use_eals=True,
             eals_iters=1,
             verbose=0,
-        ).from_transactions(interactions, user_col="user", item_col="item")
+        )
 
         t0 = time.perf_counter()
         m_eals.fit()

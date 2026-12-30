@@ -264,7 +264,7 @@ mat.indptr  = indptr
 mat.indices = mmap_indices
 mat.data    = mmap_data
 
-model = ALS(factors=64, iterations=5, alpha=40.0, verbose=True, cg_iters=3)
+model = ALS(factors=64, iterations=5, alpha=40.0, verbose=1, cg_iters=3)
 model.fit(mat)
 ```
 

@@ -173,6 +173,8 @@ class NMF(ImplicitRecommender):
         if n == 0:
             return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
+        from .._internal._validation import top_n_finite
+
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
 
@@ -190,9 +192,7 @@ class NMF(ImplicitRecommender):
                     end = self._fit_indptr[user_id + 1]
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                top_n = top_n[np.isfinite(scores[top_n])]
-                return top_n.astype(np.intp), scores[top_n].astype(np.float32)
+                return top_n_finite(scores, n, index_dtype=np.intp)
 
         scores = self._user_factors[user_id] @ self._item_factors.T
 
@@ -202,9 +202,7 @@ class NMF(ImplicitRecommender):
             seen = self._fit_indices[start:end]
             scores[seen] = -np.inf
 
-        top_n = np.argsort(scores)[::-1][:n]
-        top_n = top_n[np.isfinite(scores[top_n])]
-        return top_n.astype(np.intp), scores[top_n].astype(np.float32)
+        return top_n_finite(scores, n, index_dtype=np.intp)
 
     # ── helpers ────────────────────────────────────────────────────────
 

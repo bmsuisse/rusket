@@ -46,7 +46,11 @@ def main() -> None:
         print(f"🧮 Extracted {len(items_df)} item embeddings")
 
         print("\n🚀 Indexing into LanceDB...")
-        import lancedb
+        try:
+            import lancedb
+        except ImportError:
+            print("  lancedb not installed — skipping vector search demo (`pip install lancedb`).")
+            return
 
         db = lancedb.connect(Path(temp_dir) / "lancedb")
         table = db.create_table("items", data=items_df)

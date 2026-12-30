@@ -146,6 +146,9 @@ impl PyGru4RecModel {
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let inner: Gru4RecModel = serde_json::from_str(s)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Gru4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Gru4RecModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -158,8 +161,12 @@ impl PyGru4RecModel {
 
     /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = serde_json::from_slice(state)
+        let inner: Gru4RecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Gru4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Gru4RecModel state: {e}")))?;
+        self.inner = inner;
         Ok(())
     }
 
@@ -168,6 +175,9 @@ impl PyGru4RecModel {
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let inner: Gru4RecModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize Gru4RecModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid Gru4RecModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -358,6 +368,9 @@ impl PyTransitionModel {
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let inner: NextItemTransitionModel = serde_json::from_str(s)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize NextItemTransitionModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid NextItemTransitionModel state: {e}")))?;
         Ok(Self { inner })
     }
 
@@ -370,8 +383,12 @@ impl PyTransitionModel {
 
     /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        self.inner = serde_json::from_slice(state)
+        let inner: NextItemTransitionModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize NextItemTransitionModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid NextItemTransitionModel state: {e}")))?;
+        self.inner = inner;
         Ok(())
     }
 
@@ -380,6 +397,9 @@ impl PyTransitionModel {
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let inner: NextItemTransitionModel = serde_json::from_slice(state)
             .map_err(|e| PyValueError::new_err(format!("failed to deserialize NextItemTransitionModel: {e}")))?;
+        inner
+            .validate()
+            .map_err(|e| PyValueError::new_err(format!("invalid NextItemTransitionModel state: {e}")))?;
         Ok(Self { inner })
     }
 

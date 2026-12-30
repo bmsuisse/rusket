@@ -133,12 +133,13 @@ def from_transactions(
     if _is_arrow:
         from rusket._internal._dependencies import import_optional_dependency
 
-        _pd = import_optional_dependency("pandas")
-        _pl = import_optional_dependency("polars")
         _pa = import_optional_dependency("pyarrow")
-
-        pl_df = _pl.from_arrow(typing.cast("Any", data))
-        pandas_df = typing.cast("Any", pl_df.to_pandas())
+        try:
+            _pl = import_optional_dependency("polars")
+            pl_df = _pl.from_arrow(typing.cast("Any", data))
+            pandas_df = typing.cast("Any", pl_df.to_pandas())
+        except ImportError:
+            pandas_df = typing.cast("Any", data).to_pandas()
         result_pd = _from_dataframe(
             pandas_df, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose
         )
@@ -332,18 +333,24 @@ def from_ratings(
     if pandas_df.empty:
         result_pd = _pd.DataFrame()
     else:
-        u_codes, u_uniques = _pd.factorize(pandas_df[u_col], sort=False)
-        i_codes, i_uniques = _pd.factorize(pandas_df[i_col], sort=True)
-        vals = pandas_df[rating_col].to_numpy(dtype=np.float32, copy=False)
-        csr = sp.csr_matrix(
-            (vals, (u_codes.astype(np.int64), i_codes.astype(np.int64))),
-            shape=(len(u_uniques), len(i_uniques)),
-        )
-        csr.sum_duplicates()
-        result_pd = _pd.DataFrame.sparse.from_spmatrix(
-            csr,
-            columns=[str(c) for c in i_uniques],
-        )
+        valid_mask = pandas_df[u_col].notna() & pandas_df[i_col].notna() & pandas_df[rating_col].notna()
+        if not bool(valid_mask.all()):
+            pandas_df = pandas_df.loc[valid_mask]
+        if pandas_df.empty:
+            result_pd = _pd.DataFrame()
+        else:
+            u_codes, u_uniques = _pd.factorize(pandas_df[u_col], sort=False)
+            i_codes, i_uniques = _pd.factorize(pandas_df[i_col], sort=True)
+            vals = pandas_df[rating_col].to_numpy(dtype=np.float32, copy=False)
+            csr = sp.csr_matrix(
+                (vals, (u_codes.astype(np.int64), i_codes.astype(np.int64))),
+                shape=(len(u_uniques), len(i_uniques)),
+            )
+            csr.sum_duplicates()
+            result_pd = _pd.DataFrame.sparse.from_spmatrix(
+                csr,
+                columns=[str(c) for c in i_uniques],
+            )
 
     if df_type == "pyarrow":
         _pa = import_optional_dependency("pyarrow")
@@ -553,6 +560,10 @@ def _from_dataframe(
         valid_items_idx = typing.cast("Any", counts[counts >= min_item_count].index)
         df = df.loc[df[itm_col].isin(list(valid_items_idx))]
 
+    valid_mask = df[txn_col].notna() & df[itm_col].notna()
+    if not bool(valid_mask.all()):
+        df = df.loc[valid_mask]
+
     if df.empty:
         return pd.DataFrame()
 
@@ -682,6 +693,10 @@ def from_transactions_csr(
     cols = list(df.columns)
     txn_col = transaction_col or str(cols[0])
     itm_col = item_col or str(cols[1])
+
+    valid_mask = df[txn_col].notna() & df[itm_col].notna()
+    if not bool(valid_mask.all()):
+        df = df.loc[valid_mask]
 
     if df.empty:
         return sp.csr_matrix((0, 0), dtype=np.int8), []

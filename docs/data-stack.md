@@ -86,7 +86,7 @@ itemsets = rusket.FPGrowth.from_transactions(
 ).mine()
 
 # Direct CSR matrix conversion for recommenders
-csr = rusket.from_polars(pl_df, user_col="order_id", item_col="item")
+csr, item_names = rusket.from_transactions_csr(pl_df, transaction_col="order_id", item_col="item")
 ```
 
 For more Polars patterns, see [Polars Support](polars.md).

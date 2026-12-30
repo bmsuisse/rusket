@@ -22,7 +22,7 @@ use crate::math::scoring::top_k_from_scores;
 use crate::math::simd::dot;
 use crate::progress::ProgressObserver;
 
-use super::transformer::{Activation, AdamW, AdamWState, LayerNorm, TransformerBlock, gbce_loss_and_grad};
+use super::transformer::{Activation, AdamW, LayerNorm, SparseEmbAdam, TransformerBlock, gbce_loss_and_grad};
 
 /// Maximum negative-sampling retries per negative slot before giving up.
 const MAX_NEG_TRIES: usize = 8;
@@ -246,9 +246,9 @@ impl SasRec {
             .collect();
 
         let opt = AdamW::new(eff_wd);
-        let mut item_state = AdamWState::zeros(model.item_emb.len());
-        let mut pos_state = AdamWState::zeros(model.pos_emb.len());
-        let mut time_state = AdamWState::zeros(model.time_emb.len());
+        let mut item_state = SparseEmbAdam::new(n_items, d);
+        let mut pos_state = SparseEmbAdam::new(max_seq, d);
+        let mut time_state = SparseEmbAdam::new(max_time_steps, d);
         let mut layer_states: Vec<_> = model.layers.iter().map(|l| l.init_adam_state()).collect();
         let mut final_ln_state = model.final_ln.init_adam_state();
 
@@ -343,7 +343,7 @@ impl SasRec {
                         let mut picked = None;
                         for _ in 0..MAX_NEG_TRIES {
                             let cand = rng.next_usize(n_items);
-                            if cand != target_pos && !seen.contains(&cand) {
+                            if cand != target_pos && !seen.contains(&cand) && !neg_ids.contains(&cand) {
                                 picked = Some(cand);
                                 break;
                             }
@@ -376,6 +376,7 @@ impl SasRec {
 
                     let d_pos = d_pos_raw * inv_seq;
                     let d_repr = &mut d_out_h[t * d..(t + 1) * d];
+                    item_state.mark_touched(target_pos);
                     for f in 0..d {
                         let ip = model.item_emb[pos_off + f];
                         item_grads[pos_off + f] += d_pos * repr[f];
@@ -384,6 +385,7 @@ impl SasRec {
                     for (j, &neg) in neg_ids.iter().enumerate() {
                         let d_neg = d_neg_logits[j] * inv_seq;
                         let neg_off = neg * d;
+                        item_state.mark_touched(neg);
                         for f in 0..d {
                             let ine = model.item_emb[neg_off + f];
                             item_grads[neg_off + f] += d_neg * repr[f];
@@ -406,6 +408,11 @@ impl SasRec {
                     let rev_pos = seq_len - 1 - pos;
                     let dh_row = &d_h[pos * d..(pos + 1) * d];
                     let tb = if max_time_steps > 0 { time_buckets[pos] } else { None };
+                    item_state.mark_touched(item);
+                    pos_state.mark_touched(rev_pos);
+                    if let Some(b) = tb {
+                        time_state.mark_touched(b);
+                    }
                     for f in 0..d {
                         let g = dh_row[f];
                         item_grads[item * d + f] += g;
@@ -416,41 +423,12 @@ impl SasRec {
                     }
                 }
 
-                // One AdamW step per sequence.
+                // One AdamW step per sequence (sparse lazy-decay updates for embedding tables).
                 step += 1;
-                opt.step_slice(
-                    &mut model.item_emb,
-                    &item_grads,
-                    &mut item_state.m,
-                    &mut item_state.v,
-                    lr,
-                    step,
-                    true,
-                );
-                item_grads.fill(0.0);
-
-                opt.step_slice(
-                    &mut model.pos_emb,
-                    &pos_grads,
-                    &mut pos_state.m,
-                    &mut pos_state.v,
-                    lr,
-                    step,
-                    true,
-                );
-                pos_grads.fill(0.0);
-
+                item_state.step_touched(&mut model.item_emb, &mut item_grads, &opt, lr);
+                pos_state.step_touched(&mut model.pos_emb, &mut pos_grads, &opt, lr);
                 if max_time_steps > 0 {
-                    opt.step_slice(
-                        &mut model.time_emb,
-                        &time_grads,
-                        &mut time_state.m,
-                        &mut time_state.v,
-                        lr,
-                        step,
-                        true,
-                    );
-                    time_grads.fill(0.0);
+                    time_state.step_touched(&mut model.time_emb, &mut time_grads, &opt, lr);
                 }
 
                 model
@@ -469,6 +447,12 @@ impl SasRec {
                     &format!("gSASRec epoch {}/{} loss={avg_loss:.4}", iter + 1, self.iterations),
                 );
             }
+        }
+
+        item_state.flush_decay(&mut model.item_emb);
+        pos_state.flush_decay(&mut model.pos_emb);
+        if max_time_steps > 0 {
+            time_state.flush_decay(&mut model.time_emb);
         }
 
         Ok(model)
@@ -550,6 +534,50 @@ impl SasRecModel {
             layers,
             final_ln: LayerNorm::new(d),
         })
+    }
+
+    /// Validate deserialized model dimensions and buffer lengths before inference.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.d == 0 || self.n_heads == 0 || !self.d.is_multiple_of(self.n_heads) {
+            return Err(format!(
+                "invalid SasRecModel dims: d={}, n_heads={}",
+                self.d, self.n_heads
+            ));
+        }
+        if self.max_seq == 0 {
+            return Err("SasRecModel max_seq must be > 0".into());
+        }
+        let item_len = self.n_items.checked_mul(self.d).ok_or("item_emb size overflow")?;
+        if self.item_emb.len() != item_len {
+            return Err(format!(
+                "SasRecModel item_emb len {} != expected {item_len}",
+                self.item_emb.len()
+            ));
+        }
+        let pos_len = self.max_seq.checked_mul(self.d).ok_or("pos_emb size overflow")?;
+        if self.pos_emb.len() != pos_len {
+            return Err(format!(
+                "SasRecModel pos_emb len {} != expected {pos_len}",
+                self.pos_emb.len()
+            ));
+        }
+        let time_len = self
+            .max_time_steps
+            .checked_mul(self.d)
+            .ok_or("time_emb size overflow")?;
+        if self.time_emb.len() != time_len {
+            return Err(format!(
+                "SasRecModel time_emb len {} != expected {time_len}",
+                self.time_emb.len()
+            ));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            layer
+                .validate(self.d, self.n_heads)
+                .map_err(|e| format!("SasRecModel layer {i}: {e}"))?;
+        }
+        self.final_ln.validate(self.d, "SasRecModel final_ln")?;
+        Ok(())
     }
 
     /// Number of catalog items.

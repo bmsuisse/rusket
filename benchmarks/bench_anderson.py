@@ -57,7 +57,7 @@ def bench(mat, label, *, factors=64, iterations=10, cg_iters=3, anderson_m=0):
         anderson_m=anderson_m,
         alpha=40.0,
         regularization=0.01,
-        verbose=False,
+        verbose=0,
         seed=42,
     )
     t0 = time.perf_counter()

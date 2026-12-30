@@ -27,7 +27,8 @@ def sasrec_unfitted(big_interactions):
         factors=64,
         n_layers=2,
         max_seq=50,
-        iterations=10,
+        # Right-sized for full 2-layer Transformer BPTT workload under 60s benchmark timeout.
+        iterations=3,
         seed=42,
     )
 
@@ -39,13 +40,26 @@ def sasrec_fitted(sasrec_unfitted):
     return sasrec_unfitted.fit()
 
 
-def test_benchmark_sasrec_fit(benchmark, sasrec_unfitted):
-    def run_fit():
-        sasrec_unfitted.fitted = False
-        sasrec_unfitted.fit()
+def test_benchmark_sasrec_fit(benchmark, big_interactions):
+    state: dict[str, rusket.SASRec] = {}
 
-    # We may want to reduce rounds if it's too slow
-    benchmark.pedantic(run_fit, iterations=1, rounds=3)
+    def setup():
+        state["model"] = rusket.SASRec.from_transactions(
+            big_interactions,
+            user_col="user_id",
+            item_col="item_id",
+            factors=64,
+            n_layers=2,
+            max_seq=50,
+            iterations=3,
+            seed=42,
+        )
+
+    def run_fit():
+        state["model"].fit()
+
+    # Full 2-layer Transformer BPTT takes ~3.4-6s/epoch; 2 rounds keeps total < 40s.
+    benchmark.pedantic(run_fit, setup=setup, iterations=1, rounds=2)
 
 
 def test_benchmark_sasrec_predict_single(benchmark, sasrec_fitted):

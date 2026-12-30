@@ -46,6 +46,7 @@ class HUPM(Miner):
         self.utilities = utilities
         self.min_utility = min_utility
         self.max_len = max_len
+        self._item_decoder: list[Any] | None = None
 
     @classmethod
     def from_transactions(
@@ -92,11 +93,18 @@ class HUPM(Miner):
         except ImportError:
             is_polars = False
 
+        item_decoder: list[Any] | None = None
         if is_polars:
             from rusket._internal._dependencies import import_optional_dependency
 
             pl = import_optional_dependency("polars")
 
+            is_int = data.schema[item_col].is_integer()
+            if not is_int:
+                uniques = data[item_col].drop_nulls().unique(maintain_order=True).to_list()
+                item_decoder = uniques
+                item_map = {val: idx for idx, val in enumerate(uniques)}
+                data = data.with_columns(pl.col(item_col).replace_strict(item_map, return_dtype=pl.Int64))
             grouped = data.group_by(transaction_col).agg(
                 [pl.col(item_col).alias("items"), pl.col(utility_col).alias("utils")]
             )
@@ -109,11 +117,19 @@ class HUPM(Miner):
 
             if not isinstance(data, pd.DataFrame):
                 raise TypeError(f"Expected Pandas or Polars DataFrame, got {type(data)}")
+            if not pd.api.types.is_integer_dtype(data[item_col].dtype):
+                valid_mask = data[transaction_col].notna() & data[item_col].notna() & data[utility_col].notna()
+                data = data.loc[valid_mask].copy()
+                codes, uniques = pd.factorize(data[item_col], sort=False)
+                item_decoder = list(uniques)
+                data[item_col] = codes.astype(int)
             grouped = data.groupby(transaction_col).agg(items=(item_col, list), utils=(utility_col, list))
             transactions = grouped["items"].tolist()
             utilities = grouped["utils"].tolist()
 
-        return cls(transactions=transactions, utilities=utilities, min_utility=min_utility, max_len=max_len)
+        model = cls(transactions=transactions, utilities=utilities, min_utility=min_utility, max_len=max_len)
+        model._item_decoder = item_decoder
+        return model
 
     def mine(self, **kwargs: Any) -> pd.DataFrame:
         """Mine high-utility itemsets.
@@ -135,12 +151,17 @@ class HUPM(Miner):
 
         data_list = cast(list[list[int]], self.data)
         total_utils, patterns = _rust.hupm_mine_py(data_list, self.utilities, min_utility, max_len)
+        if self._item_decoder is not None:
+            decoder = self._item_decoder
+            decoded_patterns: list[list[Any]] = [[decoder[int(i)] for i in p] for p in patterns]
+        else:
+            decoded_patterns = patterns
 
         res = (
             pd.DataFrame(
                 {
                     "utility": total_utils,
-                    "itemset": patterns,
+                    "itemset": decoded_patterns,
                 }
             )
             .sort_values(by="utility", ascending=False)
@@ -185,7 +206,7 @@ class HUPM(Miner):
         pyspark.sql.DataFrame
             A PySpark DataFrame containing group_col, utility, and itemset.
         """
-        from ..integrations.spark import hupm_grouped
+        from ..integrations.grouped import hupm_grouped
 
         return hupm_grouped(
             df=df,

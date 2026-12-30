@@ -330,7 +330,7 @@ def run_benchmark():
     print("\n  [LightGCN]")
     t, ndcg = bench_rusket(
         "LightGCN", rusket.LightGCN, train_df, test_df, n_users, n_items,
-        factors=64, iterations=10, learning_rate=0.001, regularization=1e-5, seed=42,
+        factors=64, iterations=10, learning_rate=0.001, lambda_=1e-5, seed=42,
     )
     print(f"    rusket LightGCN:     {t:.3f}s  NDCG@10={ndcg:.4f}")
     results.append(("LightGCN", "rusket", t, ndcg))

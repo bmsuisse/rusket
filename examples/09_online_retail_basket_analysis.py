@@ -110,13 +110,50 @@ def load_retail() -> pd.DataFrame:  # type: ignore[name-defined]  # noqa: F821
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    download_dataset()
-    df = load_retail()
+def _make_synthetic_retail() -> pd.DataFrame:  # type: ignore[name-defined]  # noqa: F821
+    import numpy as np
+    import pandas as pd
 
-    from rusket.fpgrowth import FPGrowth
+    rng = np.random.default_rng(42)
+    catalog = [
+        ("85123", "WHITE HANGING HEART T-LIGHT HOLDER"),
+        ("84029", "RED WOOLLY HOTTIE WHITE HEART."),
+        ("22423", "REGENCY CAKESTAND 3 TIER"),
+        ("85099", "JUMBO BAG RED RETROSPOT"),
+        ("47566", "PARTY BUNTING"),
+        ("20725", "LUNCH BAG RED RETROSPOT"),
+        ("21212", "PACK OF 72 RETROSPOT CAKE CASES"),
+        ("22720", "SET OF 3 CAKE TINS PANTRY DESIGN"),
+    ]
+    rows = []
+    for inv in range(1, 501):
+        cust = 10000 + int(rng.integers(0, 80))
+        chosen = rng.choice(len(catalog), size=int(rng.integers(2, 5)), replace=False)
+        for idx in chosen:
+            code, desc = catalog[int(idx)]
+            rows.append(
+                {
+                    "Invoice": f"{inv:06d}",
+                    "StockCode": code,
+                    "Description": desc,
+                    "Quantity": int(rng.integers(1, 6)),
+                    "Price": float(rng.uniform(1.5, 12.0)),
+                    "Customer_ID": cust,
+                    "Country": "United Kingdom",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def main() -> None:
+    if "--synthetic" in sys.argv:
+        df = _make_synthetic_retail()
+    else:
+        download_dataset()
+        df = load_retail()
 
     import rusket
+    from rusket import FPGrowth
 
     # -----------------------------------------------------------------------
     # 3a. Convert to one-hot encoded basket matrix

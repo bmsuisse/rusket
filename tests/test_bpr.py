@@ -129,3 +129,77 @@ def test_different_seed_different_factors():
     m2 = BPR(factors=8, iterations=5, seed=2)
     m2.fit(csr)
     assert not np.allclose(m1.user_factors, m2.user_factors)
+
+
+@pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+def test_bpr_rejects_non_finite_csr_weights(bad_value: float) -> None:
+    X_bad = sp.csr_matrix(
+        np.array(
+            [[1.0, bad_value, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]],
+            dtype=np.float32,
+        )
+    )
+    with pytest.raises(ArithmeticError, match="non-finite"):
+        BPR(factors=2, iterations=10, seed=42).fit(X_bad)
+
+
+def test_bpr_rejects_cancelling_inf_duplicates_and_direct_ffi() -> None:
+    from rusket import _rusket as _rust
+
+    csr_dup_inf = sp.csr_matrix(
+        (
+            np.array([np.inf, -np.inf, 1.0], dtype=np.float32),
+            np.array([0, 0, 1], dtype=np.int32),
+            np.array([0, 2, 3], dtype=np.int64),
+        ),
+        shape=(2, 2),
+    )
+    csr_dup_inf._has_canonical_format = False
+    with pytest.raises(ArithmeticError, match="non-finite"):
+        BPR(factors=2, iterations=5, seed=42).fit(csr_dup_inf)
+
+    with pytest.raises(ArithmeticError, match="non-finite"):
+        _rust.bpr_fit_implicit(
+            np.array([0, 1], dtype=np.int64),
+            np.array([0], dtype=np.int32),
+            1,
+            2,
+            2,
+            0.05,
+            0.01,
+            5,
+            42,
+            False,
+            data=np.array([np.nan], dtype=np.float32),
+        )
+
+
+def test_bpr_ignores_non_positive_weights_as_positives() -> None:
+    X_pos = sp.csr_matrix(np.array([[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]], dtype=np.float32))
+    X_neg = sp.csr_matrix(np.array([[1.0, -2.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]], dtype=np.float32))
+    m_pos = BPR(factors=4, iterations=10, seed=42).fit(X_pos)
+    m_neg = BPR(factors=4, iterations=10, seed=42).fit(X_neg)
+    np.testing.assert_allclose(m_neg.user_factors, m_pos.user_factors)
+    np.testing.assert_allclose(m_neg.item_factors, m_pos.item_factors)
+
+    # All-negative matrix trains no triplets and yields finite initial factors.
+    X_all_neg = sp.csr_matrix(np.array([[-1.0, -2.0], [-3.0, 0.0]], dtype=np.float32))
+    m_all_neg = BPR(factors=2, iterations=5, seed=7).fit(X_all_neg)
+    assert m_all_neg.fitted
+    assert np.all(np.isfinite(m_all_neg.user_factors))
+    assert np.all(np.isfinite(m_all_neg.item_factors))
+
+    # Duplicate entries (+1, -1) cancel to zero and match the reduced matrix.
+    csr_cancel = sp.csr_matrix(
+        (
+            np.array([1.0, -1.0, 1.0], dtype=np.float32),
+            np.array([1, 1, 0], dtype=np.int32),
+            np.array([0, 3], dtype=np.int64),
+        ),
+        shape=(1, 2),
+    )
+    csr_cancel._has_canonical_format = False
+    m_cancel = BPR(factors=2, iterations=5, seed=7).fit(csr_cancel)
+    m_clean = BPR(factors=2, iterations=5, seed=7).fit(sp.csr_matrix(np.array([[1.0, 0.0]], dtype=np.float32)))
+    np.testing.assert_allclose(m_cancel.user_factors, m_clean.user_factors)
+    np.testing.assert_allclose(m_cancel.item_factors, m_clean.item_factors)

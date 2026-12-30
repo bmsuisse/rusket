@@ -91,7 +91,7 @@ def bench(
         alpha=ALPHA,
         iterations=iterations,
         seed=42,
-        verbose=False,
+        verbose=0,
         cg_iters=cg_iters,
         use_cholesky=use_cholesky,
         use_eals=use_eals,

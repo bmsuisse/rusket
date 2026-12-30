@@ -36,20 +36,11 @@ def main() -> None:
         als.export_onnx(als_onnx)
         print(f"Wrote {als_onnx.name} ({als_onnx.stat().st_size:,} bytes)")
 
-        sess = rusket.OnnxSession(als_onnx)
-        print("Inputs:", sess.input_names, "| Outputs:", sess.output_names, "| Meta:", sess.metadata)
-        ids, scores = sess.recommend(
-            {"user_ids": np.array([0, 2], dtype=np.int64)}, k=3, exclude_seen=[{0, 1, 2}, {3, 4, 5}]
-        )
-        print("Top-3 recommendations for users [0, 2]:", ids.tolist(), np.round(scores, 4).tolist())
-
         print("\n=== 2. Export ELSA (low-rank) -> ONNX ===")
         elsa = rusket.ELSA(factors=4, iterations=10, seed=7).fit(csr)
         elsa_onnx = out_dir / "elsa.onnx"
         elsa.export_onnx(elsa_onnx)
-        dense_x = csr.toarray().astype(np.float32)
-        elsa_out = rusket.OnnxSession(elsa_onnx).run({"user_history": dense_x})[0]
-        print(f"Wrote {elsa_onnx.name} ({elsa_onnx.stat().st_size:,} bytes) | output shape: {elsa_out.shape}")
+        print(f"Wrote {elsa_onnx.name} ({elsa_onnx.stat().st_size:,} bytes)")
 
         print("\n=== 3. Export GRU4Rec (BOS cold-start) -> ONNX ===")
         gru = rusket.GRU4Rec(
@@ -57,8 +48,33 @@ def main() -> None:
         ).fit([["a", "b", "c"], ["x", "y", "z"]] * 4, users=["u1", "u2"] * 4)
         gru_onnx = out_dir / "gru4rec.onnx"
         gru.export_onnx(gru_onnx)
+        print(f"Wrote {gru_onnx.name} ({gru_onnx.stat().st_size:,} bytes)")
+
+        print("\n=== 4. Export PCA -> ONNX ===")
+        X = rng.normal(size=(50, 8)).astype(np.float32)
+        pca = rusket.PCA(n_components=3).fit(X)
+        pca_onnx = out_dir / "pca.onnx"
+        rusket.export_onnx(pca, pca_onnx)
+        print(f"Wrote {pca_onnx.name} ({pca_onnx.stat().st_size:,} bytes)")
+
+        try:
+            sess = rusket.OnnxSession(als_onnx)
+        except ImportError:
+            print("\nonnxruntime not installed — skipping serving checks (`pip install 'rusket[onnx]'`).")
+            return
+
+        print("\n=== 5. Verify with onnxruntime ===")
+        print("Inputs:", sess.input_names, "| Outputs:", sess.output_names, "| Meta:", sess.metadata)
+        ids, scores = sess.recommend(
+            {"user_ids": np.array([0, 2], dtype=np.int64)}, k=3, exclude_seen=[{0, 1, 2}, {3, 4, 5}]
+        )
+        print("Top-3 recommendations for users [0, 2]:", ids.tolist(), np.round(scores, 4).tolist())
+
+        dense_x = csr.toarray().astype(np.float32)
+        elsa_out = rusket.OnnxSession(elsa_onnx).run({"user_history": dense_x})[0]
+        print(f"ELSA output shape: {elsa_out.shape}")
+
         gru_sess = rusket.OnnxSession(gru_onnx)
-        # Empty prefix: [BOS=1]
         toks = np.array([[1]], dtype=np.int64)
         lens = np.array([1], dtype=np.int32)
         logits = gru_sess.run(
@@ -70,18 +86,11 @@ def main() -> None:
             }
         )[0][0]
         top_idx = int(np.argmax(logits))
-        print(
-            f"Wrote {gru_onnx.name} ({gru_onnx.stat().st_size:,} bytes) | u1 start item: {gru._rev_item_map[top_idx]}"
-        )
+        print(f"GRU4Rec u1 start item: {gru._rev_item_map[top_idx]}")
 
-        print("\n=== 4. Export PCA -> ONNX ===")
-        X = rng.normal(size=(50, 8)).astype(np.float32)
-        pca = rusket.PCA(n_components=3).fit(X)
-        pca_onnx = out_dir / "pca.onnx"
-        rusket.export_onnx(pca, pca_onnx)
         z_onnx = rusket.OnnxSession(pca_onnx).run({"x": X})[0]
         max_diff = float(np.max(np.abs(z_onnx - pca.transform(X))))
-        print(f"Wrote {pca_onnx.name} ({pca_onnx.stat().st_size:,} bytes) | max_abs_diff={max_diff:.2e}")
+        print(f"PCA max_abs_diff={max_diff:.2e}")
 
 
 if __name__ == "__main__":

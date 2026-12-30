@@ -11,8 +11,12 @@
 //!
 //! All code is safe Rust (zero `unsafe`).
 
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, MatMut, MatRef, Par};
+
 use crate::math::activations::{log_sigmoid, sigmoid, softmax_in_place};
 use crate::math::rng::{XorShift64, randn_vec};
+use crate::math::simd::dot;
 
 /// Layer normalization epsilon.
 pub(crate) const LN_EPS: f32 = 1e-6;
@@ -174,6 +178,136 @@ impl AdamWState {
     }
 }
 
+/// Sparse per-row AdamW state with exact lazy decoupled weight decay.
+///
+/// Updates only rows touched during a step in `O(n_touched * d)` while keeping
+/// untouched rows mathematically equivalent via [`Self::flush_decay`].
+#[derive(Debug, Clone)]
+pub struct SparseEmbAdam {
+    n_rows: usize,
+    d: usize,
+    m: Vec<f32>,
+    v: Vec<f32>,
+    row_step: Vec<u64>,
+    row_decay: Vec<f64>,
+    cum_decay: f64,
+    touched_stamp: Vec<u32>,
+    current_stamp: u32,
+    touched_rows: Vec<usize>,
+}
+
+impl SparseEmbAdam {
+    /// Allocate zero-initialized sparse AdamW state for `(n_rows, d)` embeddings.
+    pub fn new(n_rows: usize, d: usize) -> Self {
+        let total = n_rows * d;
+        Self {
+            n_rows,
+            d,
+            m: vec![0.0_f32; total],
+            v: vec![0.0_f32; total],
+            row_step: vec![0_u64; n_rows],
+            row_decay: vec![1.0_f64; n_rows],
+            cum_decay: 1.0,
+            touched_stamp: vec![0_u32; n_rows],
+            current_stamp: 1,
+            touched_rows: Vec::new(),
+        }
+    }
+
+    /// Record `row` as having accumulated gradients for the current step.
+    #[inline]
+    pub fn mark_touched(&mut self, row: usize) {
+        if self.touched_stamp[row] != self.current_stamp {
+            self.touched_stamp[row] = self.current_stamp;
+            self.touched_rows.push(row);
+        }
+    }
+
+    /// Apply lazy decoupled weight decay and Adam update to all touched rows, then zero their grads.
+    pub fn step_touched(&mut self, param: &mut [f32], grads: &mut [f32], opt: &AdamW, lr: f32) {
+        let d = self.d;
+        if self.n_rows == 0 || d == 0 {
+            self.touched_rows.clear();
+            return;
+        }
+        let factor = if opt.weight_decay > 0.0 {
+            (1.0 - (lr as f64) * (opt.weight_decay as f64)).max(0.0)
+        } else {
+            1.0
+        };
+        if factor == 0.0 {
+            param.fill(0.0);
+            self.cum_decay = 1.0;
+            self.row_decay.fill(1.0);
+        } else {
+            self.cum_decay *= factor;
+            if self.cum_decay < 1e-12 {
+                self.flush_decay(param);
+            }
+        }
+
+        let one_minus_b1 = 1.0 - opt.beta1;
+        let one_minus_b2 = 1.0 - opt.beta2;
+        for &row in &self.touched_rows {
+            let prev = self.row_decay[row];
+            let decay = if factor == 0.0 || prev <= 0.0 {
+                1.0_f32
+            } else {
+                (self.cum_decay / prev) as f32
+            };
+            self.row_decay[row] = self.cum_decay;
+            let rs = self.row_step[row].saturating_add(1);
+            self.row_step[row] = rs;
+            let bc1 = (1.0 - (opt.beta1 as f64).powf(rs as f64)) as f32;
+            let bc2 = (1.0 - (opt.beta2 as f64).powf(rs as f64)) as f32;
+
+            let off = row * d;
+            for i in off..off + d {
+                let g = grads[i];
+                let mi = opt.beta1 * self.m[i] + one_minus_b1 * g;
+                let vi = opt.beta2 * self.v[i] + one_minus_b2 * g * g;
+                self.m[i] = mi;
+                self.v[i] = vi;
+                let m_hat = mi / bc1;
+                let v_hat = vi / bc2;
+                param[i] = param[i] * decay - lr * m_hat / (v_hat.sqrt() + opt.eps);
+                grads[i] = 0.0;
+            }
+        }
+
+        self.touched_rows.clear();
+        self.current_stamp = self.current_stamp.wrapping_add(1);
+        if self.current_stamp == 0 {
+            self.touched_stamp.fill(0);
+            self.current_stamp = 1;
+        }
+    }
+
+    /// Materialize pending lazy weight decay across all embedding rows (including untouched rows).
+    pub fn flush_decay(&mut self, param: &mut [f32]) {
+        if self.cum_decay == 1.0 && self.row_decay.iter().all(|&r| r == 1.0) {
+            return;
+        }
+        let d = self.d;
+        for row in 0..self.n_rows {
+            let prev = self.row_decay[row];
+            let scale = if prev > 0.0 {
+                (self.cum_decay / prev) as f32
+            } else {
+                1.0
+            };
+            if scale != 1.0 {
+                let off = row * d;
+                for v in &mut param[off..off + d] {
+                    *v *= scale;
+                }
+            }
+            self.row_decay[row] = 1.0;
+        }
+        self.cum_decay = 1.0;
+    }
+}
+
 /// Learnable affine LayerNorm parameters and cached activations for exact backprop.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -212,6 +346,18 @@ pub struct LayerNormCache {
 }
 
 impl LayerNorm {
+    /// Validate internal buffer dimensions against `d_model`.
+    pub fn validate(&self, d_model: usize, label: &str) -> Result<(), String> {
+        if self.gamma.len() != d_model || self.beta.len() != d_model {
+            return Err(format!(
+                "{label} length mismatch: gamma={}, beta={}, expected {d_model}",
+                self.gamma.len(),
+                self.beta.len()
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new [`LayerNorm`] with `gamma = 1` and `beta = 0`.
     pub fn new(d_model: usize) -> Self {
         Self {
@@ -466,57 +612,52 @@ pub struct TransformerBlockCache {
 /// Dense matrix multiply `C = A * B`, where `A: (m, k)`, `B: (k, n)`, `C: (m, n)`.
 #[inline]
 fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
-    c.fill(0.0);
-    for i in 0..m {
-        let c_row = &mut c[i * n..(i + 1) * n];
-        let a_row = &a[i * k..(i + 1) * k];
-        for p in 0..k {
-            let a_ip = a_row[p];
-            if a_ip == 0.0 {
-                continue;
-            }
-            let b_row = &b[p * n..(p + 1) * n];
-            for j in 0..n {
-                c_row[j] += a_ip * b_row[j];
-            }
-        }
+    if m == 0 || k == 0 || n == 0 {
+        c.fill(0.0);
+        return;
     }
+    let a_mat = MatRef::from_row_major_slice(a, m, k);
+    let b_mat = MatRef::from_row_major_slice(b, k, n);
+    let mut c_mat = MatMut::from_row_major_slice_mut(c, m, n);
+    faer_matmul(c_mat.as_mut(), Accum::Replace, a_mat, b_mat, 1.0_f32, Par::Seq);
 }
 
 /// Accumulate `dB += A^T * dC`, where `A: (m, k)`, `dC: (m, n)`, `dB: (k, n)`.
 #[inline]
 fn matmul_at_b_acc(a: &[f32], dc: &[f32], db: &mut [f32], m: usize, k: usize, n: usize) {
-    for i in 0..m {
-        let a_row = &a[i * k..(i + 1) * k];
-        let dc_row = &dc[i * n..(i + 1) * n];
-        for p in 0..k {
-            let a_ip = a_row[p];
-            if a_ip == 0.0 {
-                continue;
-            }
-            let db_row = &mut db[p * n..(p + 1) * n];
-            for j in 0..n {
-                db_row[j] += a_ip * dc_row[j];
-            }
-        }
+    if m == 0 || k == 0 || n == 0 {
+        return;
     }
+    let a_mat = MatRef::from_row_major_slice(a, m, k);
+    let dc_mat = MatRef::from_row_major_slice(dc, m, n);
+    let mut db_mat = MatMut::from_row_major_slice_mut(db, k, n);
+    faer_matmul(
+        db_mat.as_mut(),
+        Accum::Add,
+        a_mat.transpose(),
+        dc_mat,
+        1.0_f32,
+        Par::Seq,
+    );
 }
 
 /// Accumulate `dA += dC * B^T`, where `dC: (m, n)`, `B: (k, n)`, `dA: (m, k)`.
 #[inline]
 fn matmul_a_bt_acc(dc: &[f32], b: &[f32], da: &mut [f32], m: usize, k: usize, n: usize) {
-    for i in 0..m {
-        let dc_row = &dc[i * n..(i + 1) * n];
-        let da_row = &mut da[i * k..(i + 1) * k];
-        for p in 0..k {
-            let b_row = &b[p * n..(p + 1) * n];
-            let mut sum = 0.0_f32;
-            for j in 0..n {
-                sum += dc_row[j] * b_row[j];
-            }
-            da_row[p] += sum;
-        }
+    if m == 0 || k == 0 || n == 0 {
+        return;
     }
+    let dc_mat = MatRef::from_row_major_slice(dc, m, n);
+    let b_mat = MatRef::from_row_major_slice(b, k, n);
+    let mut da_mat = MatMut::from_row_major_slice_mut(da, m, k);
+    faer_matmul(
+        da_mat.as_mut(),
+        Accum::Add,
+        dc_mat,
+        b_mat.transpose(),
+        1.0_f32,
+        Par::Seq,
+    );
 }
 
 impl TransformerBlock {
@@ -641,11 +782,7 @@ impl TransformerBlock {
                     }
                     any_valid = true;
                     let kj = &k[j * d + h_off..j * d + h_off + d_h];
-                    let mut s = 0.0_f32;
-                    for c in 0..d_h {
-                        s += qi[c] * kj[c];
-                    }
-                    row[j] = s * scale;
+                    row[j] = dot(qi, kj) * scale;
                 }
                 if !any_valid {
                     row.fill(0.0);
@@ -721,10 +858,125 @@ impl TransformerBlock {
         (out, cache)
     }
 
-    /// Inference-only forward pass (no dropout, no activation caching).
+    /// Validate all tensor dimensions and attention configuration invariants.
+    pub fn validate(&self, d_model: usize, n_heads: usize) -> Result<(), String> {
+        if d_model == 0 || n_heads == 0 || !d_model.is_multiple_of(n_heads) {
+            return Err(format!(
+                "invalid TransformerBlock dims: d_model={d_model}, n_heads={n_heads}"
+            ));
+        }
+        if self.d_model != d_model || self.n_heads != n_heads {
+            return Err(format!(
+                "TransformerBlock mismatch: got d_model={}, n_heads={}, expected ({d_model}, {n_heads})",
+                self.d_model, self.n_heads
+            ));
+        }
+        if self.d_ff == 0 {
+            return Err("TransformerBlock d_ff must be > 0".into());
+        }
+        self.ln1.validate(d_model, "ln1")?;
+        self.ln2.validate(d_model, "ln2")?;
+        let d2 = d_model.checked_mul(d_model).ok_or("d_model^2 overflow")?;
+        let dff = d_model.checked_mul(self.d_ff).ok_or("d_model*d_ff overflow")?;
+        if self.w_q.len() != d2 || self.w_k.len() != d2 || self.w_v.len() != d2 || self.w_o.len() != d2 {
+            return Err("TransformerBlock attention projection length mismatch".into());
+        }
+        if self.w1.len() != dff || self.b1.len() != self.d_ff || self.w2.len() != dff || self.b2.len() != d_model {
+            return Err("TransformerBlock FFN weight/bias length mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Inference-only forward pass (no dropout, no activation caching, minimal scratch buffers).
     pub fn forward_eval(&self, x: &[f32], seq_len: usize, valid_mask: Option<&[bool]>) -> Vec<f32> {
-        let (out, _) = self.forward_train(x, seq_len, valid_mask, None);
-        out
+        let d = self.d_model;
+        let d_h = d / self.n_heads;
+        let scale = 1.0 / (d_h as f32).sqrt();
+
+        // 1. Pre-LN1 into single buffer (no cache).
+        let mut n1 = x.to_vec();
+        for i in 0..seq_len {
+            self.ln1.forward_row_in_place(&mut n1[i * d..(i + 1) * d]);
+        }
+
+        // 2. Q, K, V projections.
+        let mut q = vec![0.0_f32; seq_len * d];
+        let mut k = vec![0.0_f32; seq_len * d];
+        let mut v = vec![0.0_f32; seq_len * d];
+        matmul(&n1, &self.w_q, &mut q, seq_len, d, d);
+        matmul(&n1, &self.w_k, &mut k, seq_len, d, d);
+        matmul(&n1, &self.w_v, &mut v, seq_len, d, d);
+
+        // 3. Multi-head scaled dot-product attention reusing one seq_len score buffer.
+        let mut ctx = vec![0.0_f32; seq_len * d];
+        let mut attn_row = vec![0.0_f32; seq_len];
+        for h in 0..self.n_heads {
+            let h_off = h * d_h;
+            for i in 0..seq_len {
+                if valid_mask.is_some_and(|m| !m[i]) {
+                    continue;
+                }
+                let max_j = if self.causal { i + 1 } else { seq_len };
+                attn_row[..max_j].fill(f32::NEG_INFINITY);
+
+                let qi = &q[i * d + h_off..i * d + h_off + d_h];
+                let mut any_valid = false;
+                for j in 0..max_j {
+                    if valid_mask.is_some_and(|m| !m[j]) {
+                        continue;
+                    }
+                    any_valid = true;
+                    let kj = &k[j * d + h_off..j * d + h_off + d_h];
+                    attn_row[j] = dot(qi, kj) * scale;
+                }
+                if !any_valid {
+                    continue;
+                }
+                softmax_in_place(&mut attn_row[..max_j]);
+
+                let ctx_i = &mut ctx[i * d + h_off..i * d + h_off + d_h];
+                for j in 0..max_j {
+                    let w = attn_row[j];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let vj = &v[j * d + h_off..j * d + h_off + d_h];
+                    for c in 0..d_h {
+                        ctx_i[c] += w * vj[c];
+                    }
+                }
+            }
+        }
+
+        // 4. Output projection + residual into `u`.
+        let mut u = vec![0.0_f32; seq_len * d];
+        matmul(&ctx, &self.w_o, &mut u, seq_len, d, d);
+        for (dst, &src) in u.iter_mut().zip(x) {
+            *dst += src;
+        }
+
+        // 5. Pre-LN2 + FFN + residual, reusing buffers.
+        let mut n2 = u.clone();
+        for i in 0..seq_len {
+            self.ln2.forward_row_in_place(&mut n2[i * d..(i + 1) * d]);
+        }
+        let mut h = vec![0.0_f32; seq_len * self.d_ff];
+        matmul(&n2, &self.w1, &mut h, seq_len, d, self.d_ff);
+        for i in 0..seq_len {
+            let off = i * self.d_ff;
+            for j in 0..self.d_ff {
+                h[off + j] = apply_activation(h[off + j] + self.b1[j], self.activation);
+            }
+        }
+        let mut ffn_out = vec![0.0_f32; seq_len * d];
+        matmul(&h, &self.w2, &mut ffn_out, seq_len, self.d_ff, d);
+        for i in 0..seq_len {
+            let off = i * d;
+            for j in 0..d {
+                u[off + j] += ffn_out[off + j] + self.b2[j];
+            }
+        }
+        u
     }
 
     /// Exact backward pass accumulating parameter gradients and returning `d_x`.
@@ -1144,5 +1396,44 @@ mod tests {
             final_loss < init_loss * 0.01,
             "loss did not shrink: {final_loss} vs {init_loss}"
         );
+    }
+
+    #[test]
+    fn forward_eval_matches_forward_train_without_dropout() {
+        let seq_len = 5;
+        let d = 8;
+        let x = randn_vec(seq_len * d, 0.4, 7);
+        for causal in [false, true] {
+            for act in [Activation::Relu, Activation::Gelu] {
+                for valid in [None, Some(vec![true, true, false, true, true])] {
+                    let block = TransformerBlock::new(d, 2, 16, act, causal, 0.25, 19);
+                    let (train_out, _) = block.forward_train(&x, seq_len, valid.as_deref(), None);
+                    let eval_out = block.forward_eval(&x, seq_len, valid.as_deref());
+                    for (i, (a, b)) in train_out.iter().zip(&eval_out).enumerate() {
+                        assert!(
+                            (a - b).abs() < 1e-5,
+                            "causal={causal} act={act:?} valid={valid:?} idx={i}: train={a} eval={b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_emb_adam_flushes_untouched_rows() {
+        let opt = AdamW::new(0.5);
+        let mut emb = vec![1.0_f32, 2.0, 3.0, 4.0];
+        let mut grads = vec![0.0_f32; 4];
+        let mut state = SparseEmbAdam::new(2, 2);
+        grads[0] = 0.25;
+        state.mark_touched(0);
+        state.step_touched(&mut emb, &mut grads, &opt, 0.1);
+        assert_eq!(grads, vec![0.0; 4]);
+        // Untouched row 1 is unchanged until flush_decay, then shrinks by (1 - 0.1 * 0.5).
+        assert_eq!(&emb[2..4], &[3.0, 4.0]);
+        state.flush_decay(&mut emb);
+        assert!((emb[2] - 3.0 * 0.95).abs() < 1e-6);
+        assert!((emb[3] - 4.0 * 0.95).abs() < 1e-6);
     }
 }

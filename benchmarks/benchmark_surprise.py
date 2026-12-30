@@ -1,12 +1,19 @@
 import time
 
-# surprise
-import implicit
+# optional competitors
+try:
+    import implicit  # type: ignore[import-untyped]
+except ImportError:
+    implicit = None
 import numpy as np
 from scipy import sparse
 from sklearn.metrics import ndcg_score
-from surprise import SVD, Dataset
-from surprise.model_selection import split
+
+try:
+    from surprise import SVD, Dataset  # type: ignore[import-untyped]
+    from surprise.model_selection import split  # type: ignore[import-untyped]
+except ImportError:
+    SVD = Dataset = split = None  # type: ignore[assignment]
 
 # rusket
 from rusket import BPR
@@ -158,6 +165,15 @@ def evaluate_ndcg_implicit(algo, testset, trainset, mat, n=10):
 
 
 def main():
+    if Dataset is None or split is None or SVD is None:
+        print("surprise not installed — skipping Surprise comparison (`pip install scikit-surprise`).")
+        rng = np.random.default_rng(42)
+        mat = sparse.random(500, 300, density=0.05, format="csr", random_state=rng, dtype=np.float32)
+        t0 = time.time()
+        BPR(factors=64, iterations=50, learning_rate=0.01, regularization=0.01, seed=42).fit(mat)
+        print(f"Rusket BPR synthetic fit time: {time.time() - t0:.2f}s")
+        return
+
     data = load_ml100k()
 
     # 80/20 train/test split
@@ -181,29 +197,34 @@ def main():
     print(f"Rusket BPR Training Time: {rusket_time:.2f}s")
 
     print("\n--- Training Implicit BPR ---")
-    start_time = time.time()
-    algo_implicit = implicit.bpr.BayesianPersonalizedRanking(
-        factors=64,
-        iterations=50,
-        learning_rate=0.01,
-        regularization=0.01,
-        random_state=42,
-    )
-    algo_implicit.fit(mat)
-    implicit_time = time.time() - start_time
-    print(f"Implicit BPR Training Time: {implicit_time:.2f}s")
+    if implicit is not None:
+        start_time = time.time()
+        algo_implicit = implicit.bpr.BayesianPersonalizedRanking(
+            factors=64,
+            iterations=50,
+            learning_rate=0.01,
+            regularization=0.01,
+            random_state=42,
+        )
+        algo_implicit.fit(mat)
+        implicit_time = time.time() - start_time
+        print(f"Implicit BPR Training Time: {implicit_time:.2f}s")
+        print(f"Speedup: Rusket vs Implicit: {implicit_time / rusket_time:.2f}x faster")
+    else:
+        algo_implicit = None
+        print("implicit not installed — skipping Implicit comparison.")
 
     print(f"\nSpeedup: Rusket vs Surprise: {surprise_time / rusket_time:.2f}x faster")
-    print(f"Speedup: Rusket vs Implicit: {implicit_time / rusket_time:.2f}x faster")
 
     print("\n--- Evaluating NDCG@10 ---")
     print("Evaluating Rusket BPR... (this is fast natively)")
     score_bpr = evaluate_ndcg(algo_bpr, testset, trainset, n=10)
     print(f"Rusket BPR NDCG@10:   {score_bpr:.4f}")
 
-    print("Evaluating Implicit BPR...")
-    score_implicit = evaluate_ndcg_implicit(algo_implicit, testset, trainset, mat, n=10)
-    print(f"Implicit BPR NDCG@10: {score_implicit:.4f}")
+    if algo_implicit is not None:
+        print("Evaluating Implicit BPR...")
+        score_implicit = evaluate_ndcg_implicit(algo_implicit, testset, trainset, mat, n=10)
+        print(f"Implicit BPR NDCG@10: {score_implicit:.4f}")
 
     print("Evaluating Surprise SVD... (this might take a minute)")
     score_svd = evaluate_ndcg(algo_svd, testset, trainset, n=10)
