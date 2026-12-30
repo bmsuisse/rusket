@@ -143,8 +143,10 @@ def to_networkxr(
     >>> import rusket
     >>> G = rusket.viz.to_networkxr(rules, edge_attr="lift")
     """
+    import importlib
+
     try:
-        import networkxr as nxr  # type: ignore[import-not-found]
+        nxr = importlib.import_module("networkxr")
     except ImportError as err:
         raise ImportError(
             "The 'networkxr' library is required to use `to_networkxr()`. "
