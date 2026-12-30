@@ -28,21 +28,23 @@ con = duckdb.connect()
 con.execute("""
     CREATE TABLE orders AS
     SELECT * FROM (VALUES
-        (1, 'milk'), (1, 'bread'),
-        (2, 'milk'), (2, 'bread'), (2, 'butter'),
-        (3, 'bread'), (3, 'butter'),
-        (4, 'milk'), (4, 'bread'), (4, 'eggs')
-    ) AS t(order_id, item)
+        (1, 0), (1, 1),
+        (2, 0), (2, 1), (2, 2),
+        (3, 1), (3, 2),
+        (4, 0), (4, 1), (4, 3)
+    ) AS t(order_id, item_idx)
 """)
 
 # One-shot SQL mining
 itemsets = rusket.mine_duckdb(
     con,
-    "SELECT order_id, item FROM orders",
-    transaction_col="order_id",
-    item_col="item",
+    "SELECT order_id, item_idx FROM orders",
+    n_items=4,
+    txn_col="order_id",
+    item_col="item_idx",
     min_support=0.5,
     method="fpgrowth",
+    column_names=["milk", "bread", "butter", "eggs"],
 )
 ```
 
@@ -51,11 +53,9 @@ For datasets larger than memory, stream Arrow batches incrementally through `FPM
 ```python
 import rusket
 
-miner = rusket.FPMiner(min_support=0.5)
-reader = con.execute("SELECT order_id, item FROM orders").fetch_record_batch(1024)
-for batch in reader:
-    miner.add_arrow_batch(batch)
-streamed_itemsets = miner.mine()
+miner = rusket.FPMiner(n_items=4)
+miner.add_arrow_stream(con.sql("SELECT order_id, item_idx FROM orders"), "order_id", "item_idx")
+streamed_itemsets = miner.mine(min_support=0.5)
 ```
 
 You can also score users in bulk and return an Arrow/DataFrame table directly via `model.recommend_table()` for seamless DuckDB registration:
@@ -85,8 +85,9 @@ itemsets = rusket.FPGrowth.from_transactions(
     pl_df, transaction_col="order_id", item_col="item", min_support=0.5
 ).mine()
 
-# Direct CSR matrix conversion for recommenders
-csr = rusket.from_polars(pl_df, user_col="order_id", item_col="item")
+# One-hot encode to Polars DataFrame, or build a CSR matrix directly for recommenders
+ohe_pl = rusket.from_polars(pl_df, transaction_col="order_id", item_col="item")
+csr, item_names = rusket.from_transactions_csr(pl_df, transaction_col="order_id", item_col="item")
 ```
 
 For more Polars patterns, see [Polars Support](polars.md).

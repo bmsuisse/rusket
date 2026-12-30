@@ -114,9 +114,8 @@ def main() -> None:
     download_dataset()
     df = load_retail()
 
-    from rusket.fpgrowth import FPGrowth
-
     import rusket
+    from rusket import FPGrowth
 
     # -----------------------------------------------------------------------
     # 3a. Convert to one-hot encoded basket matrix

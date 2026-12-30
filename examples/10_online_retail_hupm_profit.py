@@ -76,15 +76,20 @@ def load_retail_with_revenue() -> pd.DataFrame:  # type: ignore[name-defined]  #
 
 
 def main() -> None:
-    from rusket.hupm import HUPM
+    import pandas as pd
 
     import rusket
+    from rusket import HUPM, FPGrowth
 
     df = load_retail_with_revenue()
 
     # -----------------------------------------------------------------------
     # Step 1: Mine high-revenue product bundles
     # -----------------------------------------------------------------------
+    # HUPM expects integer item IDs; map descriptions <-> integer codes.
+    item_codes, item_names = pd.factorize(df["Description"])
+    df["ItemID"] = item_codes.astype(int)
+
     # We want bundles that together generate a high total revenue.
     # min_utility = £200 means the bundle's combined revenue across all
     # transactions must exceed £200.
@@ -93,7 +98,7 @@ def main() -> None:
     model = HUPM.from_transactions(
         df,
         transaction_col="Invoice",
-        item_col="Description",
+        item_col="ItemID",
         utility_col="Revenue",
         min_utility=200.0,
         max_len=3,
@@ -105,27 +110,34 @@ def main() -> None:
         print("  No bundles found — the dataset may be small. Try min_utility=50.")
         return
 
+    hupm_results["bundle"] = hupm_results["itemset"].apply(lambda ids: [item_names[i] for i in ids])
     top = hupm_results.sort_values("utility", ascending=False).head(10)
     print("\nTop 10 highest-revenue product bundles:")
-    print(top.to_string(index=False))
+    print(top[["utility", "bundle"]].to_string(index=False))
 
     # -----------------------------------------------------------------------
-    # Step 2: Association rules on high-revenue itemsets
+    # Step 2: Association rules on the same transactions
     # -----------------------------------------------------------------------
-    print("\n── Step 2: Revenue-aware association rules ──")
-    rules = model.association_rules(metric="confidence", min_threshold=0.3)
+    print("\n── Step 2: Association rules on retail baskets ──")
+    fp_model = FPGrowth.from_transactions(
+        df,
+        transaction_col="Invoice",
+        item_col="Description",
+        min_support=0.02,
+        use_colnames=True,
+    )
+    fp_model.mine()
+    rules = fp_model.association_rules(metric="confidence", min_threshold=0.3)
     if rules.empty:
-        print("  No rules found. Try lowering min_utility or min_threshold.")
+        print("  No rules found. Try lowering min_support or min_threshold.")
     else:
         print(f"  Found {len(rules):,} rules")
         top_rules = rules.sort_values("lift", ascending=False).head(10)
         print(top_rules[["antecedents", "consequents", "support", "confidence", "lift"]].to_string(index=False))
 
-        # Cart recommendation based on revenue-aware rules
-        if not rules.empty:
-            first_antecedent = list(rules["antecedents"].iloc[0])
-            recs = model.recommend_items(first_antecedent, n=3)
-            print(f"\n  Cart {first_antecedent} → recommendations: {recs}")
+        first_antecedent = list(rules["antecedents"].iloc[0])
+        recs = fp_model.recommend_for_cart(first_antecedent, n=3)
+        print(f"\n  Cart {first_antecedent} → recommendations: {recs}")
 
     # -----------------------------------------------------------------------
     # Step 3: Customer saturation analysis

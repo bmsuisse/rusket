@@ -53,10 +53,15 @@ print(scores)
 For sequential recommenders (`GRU4Rec`, `NextItemTransition`, `SASRec`, `BERT4Rec`, `FPMC`), `evaluate_next_item()` evaluates every prefix position `0..len(seq)` and reports `hit_at_1`, `hit_at_{k}`, `mrr_at_{k}`, `count`, and `unseen_item` across slices: `all`, `first`, `second`, `third`, `fourth`, `first_five`, and per-context slices when `contexts` are passed.
 
 ```python
+seq_model = rusket.GRU4Rec(factors=8, epochs=3, batch_size=2, seed=42).fit(
+    [["A", "B", "C"], ["B", "C", "D"], ["A", "C", "D"]],
+    users=["u1", "u2", "u1"],
+    contexts=["web", "app", "web"],
+)
 metrics = rusket.evaluate_next_item(
     seq_model,
     sequences=[["A", "B", "C"], ["B", "C", "D"]],
-    k=5,
+    k=3,
     users=["u1", "u2"],
     contexts=["web", "app"],
     exclude_seen=True,
@@ -82,6 +87,16 @@ print(metrics["first"])
 import pandas as pd
 import rusket
 
+events_df = pd.DataFrame({
+    "order_id": ["o1", "o1", "o2", "o2", "o3", "o3"],
+    "item_id": ["A", "B", "B", "C", "A", "C"],
+    "ts": pd.to_datetime([
+        "2026-01-10", "2026-01-11",
+        "2026-02-10", "2026-02-11",
+        "2026-03-10", "2026-03-11",
+    ]),
+})
+
 # Zero-leakage group temporal split (quarantines groups spanning boundaries or with null timestamps)
 train_df, val_df, test_df, excluded = rusket.group_temporal_split(
     events_df,
@@ -99,15 +114,21 @@ train_df, val_df, test_df, excluded = rusket.group_temporal_split(
 `cross_validate` runs k-fold evaluation and returns a `CrossValidationResult` with per-fold metrics and summary statistics:
 
 ```python
+import pandas as pd
 import rusket
+
+interactions_df = pd.DataFrame({
+    "user": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3],
+    "item": [0, 1, 2, 1, 2, 3, 0, 2, 3, 0, 1, 3],
+})
 
 result = rusket.cross_validate(
     rusket.ALS,
     interactions_df,
-    param_grid={"factors": [16, 32], "regularization": [0.01, 0.1]},
+    param_grid={"factors": [8, 16], "regularization": [0.01, 0.1], "iterations": [5]},
     user_col="user",
     item_col="item",
-    k=10,
+    k=3,
     n_folds=3,
     metric="ndcg",
 )
@@ -123,20 +144,22 @@ Use `optuna_optimize` and `OptunaSearchSpace` to run Bayesian hyperparameter sea
 ```python
 import rusket
 
-best_params, best_score = rusket.optuna_optimize(
+result = rusket.optuna_optimize(
     rusket.ALS,
     interactions_df,
     search_space=[
-        rusket.OptunaSearchSpace.int("factors", 16, 128),
+        rusket.OptunaSearchSpace.int("factors", 4, 16),
         rusket.OptunaSearchSpace.float("regularization", 1e-3, 1.0, log=True),
         rusket.OptunaSearchSpace.float("alpha", 1.0, 60.0),
     ],
     user_col="user",
     item_col="item",
-    k=10,
-    n_trials=20,
+    k=3,
+    n_trials=3,
+    n_folds=2,
     metric="ndcg",
 )
+print(result.best_params, result.best_score)
 ```
 
 For a full walkthrough, see [Notebook 6: Optuna Hyperparameter Tuning](notebooks/6_optuna_tuning.md).

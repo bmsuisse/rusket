@@ -14,7 +14,7 @@ pip install rusket
 import numpy as np
 import pandas as pd
 import polars as pl
-from rusket import FPGrowth, Eclat, FPGrowth, association_rules
+from rusket import FPGrowth, Eclat, association_rules
 from rusket import ALS, eALS, BPR, PrefixSpan, HUPM, Recommender
 ```
 
@@ -164,7 +164,7 @@ freq = FPGrowth.from_transactions(
 from rusket import FPGrowth
 
 baskets = [["Milk", "Bread"], ["Milk", "Eggs", "Butter"], ["Bread", "Eggs"]]
-freq = FPGrowth(baskets, min_support=0.5, use_colnames=True).mine()
+freq = FPGrowth.from_transactions(baskets, min_support=0.5, use_colnames=True).mine()
 ```
 
 ---
@@ -198,8 +198,11 @@ model = ALS.from_transactions(
 ### Get personalised recommendations
 
 ```python
-skus, scores = model.recommend_items(user_id=1002, n=5, exclude_seen=True)
-top_customers, scores = model.recommend_users(item_id="B22", n=100)
+# recommend_items / recommend_users take 0-based internal indices
+skus, scores = model.recommend_items(user_id=1, n=5, exclude_seen=True)
+top_customers, scores = model.recommend_users(item_id=1, n=3)
+# Or pass original external user IDs via recommend_table()
+recs_table = model.recommend_table(users=[1002], n=5, exclude_seen=True)
 ```
 
 ### Access latent factors (item embeddings) directly
@@ -233,7 +236,7 @@ model = eALS.from_transactions(
 ).fit()
 
 # Exact same API as ALS — all methods work identically
-skus, scores = model.recommend_items(user_id=1002, n=5)
+skus, scores = model.recommend_items(user_id=1, n=5)
 ```
 
 !!! tip
@@ -264,7 +267,7 @@ mat.indptr  = indptr
 mat.indices = mmap_indices
 mat.data    = mmap_data
 
-model = ALS(factors=64, iterations=5, alpha=40.0, verbose=True, cg_iters=3)
+model = ALS(factors=64, iterations=5, alpha=40.0, verbose=1, cg_iters=3)
 model.fit(mat)
 ```
 
@@ -340,17 +343,14 @@ from rusket import HUPM
 
 receipts = pd.DataFrame({
     "receipt_id": [1, 1, 1, 2, 2, 3, 3, 4, 4, 4],
-    "product":    ["champagne", "foie_gras", "truffle_oil",
-                   "champagne", "truffle_oil",
-                   "foie_gras", "truffle_oil",
-                   "champagne", "foie_gras", "truffle_oil"],
+    "product_id": [101, 102, 103, 101, 103, 102, 103, 101, 102, 103],
     "margin":     [18.50, 14.00, 8.00, 18.50, 8.00, 14.00, 8.00, 18.50, 14.00, 8.00],
 })
 
 high_value = HUPM.from_transactions(
     receipts,
     transaction_col="receipt_id",
-    item_col="product",
+    item_col="product_id",
     utility_col="margin",
     min_utility=30.0,
 ).mine()
@@ -384,16 +384,16 @@ freq = FPGrowth.from_transactions(
 ### Streaming 1B+ Rows from Spark
 
 ```python
-from rusket import FPMiner
+from rusket.streaming import mine_spark
 
 spark_df = spark.table("silver_transactions")
-frequent_itemsets = FPMiner(
+frequent_itemsets = mine_spark(
     spark_df,
     n_items=500_000,
     txn_col="transaction_id",
     item_col="product_id",
     min_support=0.001,
-).mine()
+)
 ```
 
 ### Distributed Parallel Mining (Grouped)
@@ -449,7 +449,7 @@ recommendations_pl = als.batch_recommend(n=10, format="polars")
 
 # 3. Export L2-normalized item and user factors directly to Spark for Delta tables
 user_factors_df = als.export_user_factors(normalize=True, format="spark")
-item_factors_df = als.export_item_factors(normalize=True, format="spark")
+item_factors_df = als.export_factors(normalize=True, format="spark")
 
 # 4. Save to Delta
 user_factors_df.write.format("delta").mode("overwrite").saveAsTable("silver_layer.user_embeddings")
@@ -509,26 +509,32 @@ You can also use a `Pipeline` to forcefully inject curated item associations. It
 import pandas as pd
 from rusket import ALS, Pipeline, RuleBasedRecommender
 
-als = ALS(factors=64).fit(interactions)
+interactions_df = pd.DataFrame({
+    "user_id": [0, 0, 1, 1, 2, 2],
+    "item_id": [102, 105, 105, 999, 102, 108],
+})
+
+als = ALS.from_transactions(
+    interactions_df, user_col="user_id", item_col="item_id", factors=8, iterations=5, seed=42
+).fit()
 
 # "When buying headphones (102), always push the warranty (999)"
 rules_df = pd.DataFrame({
     "antecedent": [102],
     "consequent": [999],
-    "score": [2.0]
+    "score": [2.0],
 })
-rules = RuleBasedRecommender.from_transactions(
-    interactions, rules=rules_df, user_col="user_id", item_col="item_id"
+rule_model = RuleBasedRecommender.from_transactions(
+    interactions_df, rules=rules_df, user_col="user_id", item_col="item_id"
 ).fit()
 
 pipeline = Pipeline(
     retrieve=[als],
-    rules=rules, 
+    rules=rule_model,
 )
 
-# If the user previously interacted with item 102, 
-# item 999 will rank #1 globally.
-recs, scores = pipeline.recommend(user_id=42, n=5)
+# If user 0 previously interacted with item 102, item 999 ranks #1 globally.
+recs, scores = pipeline.recommend(user_id=0, n=3)
 ```
 
 ---
@@ -538,7 +544,7 @@ recs, scores = pipeline.recommend(user_id=42, n=5)
 ```python
 import lancedb
 # Direct export from model
-df_vectors = model.export_item_factors()
+df_vectors = model.export_factors()
 db = lancedb.connect("./lancedb")
 table = db.create_table("item_embeddings", data=df_vectors, mode="overwrite")
 ```
@@ -549,7 +555,7 @@ table = db.create_table("item_embeddings", data=df_vectors, mode="overwrite")
 
 ```python
 # Built-in interactive 2D PaCMAP visualization via fluent API
-fig = model.fit().pacmap2().plot(title="Latent Item Space")
+fig = model.pacmap2().plot(title="Latent Item Space")
 fig.show()
 ```
 
@@ -566,20 +572,23 @@ Here is how `rusket` addresses the three main types of cold starts:
 If you have an existing ALS model and a new user signs up and clicks on a few items, you don't need to retrain the entire matrix. You can instantly "fold in" their early interactions (e.g. from an onboarding flow) to compute their latent factors on the fly:
 
 ```python
+import numpy as np
+from scipy.sparse import csr_matrix
 import rusket
 
-# Assume model is already fitted on millions of users
-model = rusket.ALS(factors=64).fit(X)
+# Assume model is already fitted on interaction matrix X
+X = csr_matrix(np.random.default_rng(42).integers(0, 2, size=(20, 10)).astype(np.float32))
+model = rusket.ALS(factors=8, iterations=5, seed=42).fit(X)
 
-# A new user views items [3, 105, 992]
-new_user_items = [3, 105, 992]
+# A new user views items [0, 3, 7]
+new_user_items = [0, 3, 7]
 
-# Instantly compute their 64-dimensional latent factor vector
+# Instantly compute their 8-dimensional latent factor vector
 user_factors = model.recalculate_user(new_user_items)
 
 # You can now multiply this vector against model.item_factors to score all items
 scores = model.item_factors.dot(user_factors)
-top_items = scores.argsort()[::-1][:10]
+top_items = scores.argsort()[::-1][:5]
 ```
 
 ### 2. Handling System Cold Starts (Knowledge & Context-Aware)
@@ -621,15 +630,19 @@ When a new product is added to the catalog and no one has interacted with it yet
 By providing an `item_embeddings` matrix (e.g., dense vectors generated from OpenAI based on product descriptions), the `Recommender` intelligently blends behavioral CF scores with semantic similarity:
 
 ```python
+import numpy as np
 from rusket import Recommender
+
+# Reuse fitted ALS model and dense item embeddings (e.g., from an LLM encoder)
+llm_text_embeddings = np.random.default_rng(42).standard_normal((als.item_factors.shape[0], 16)).astype(np.float32)
 
 # Set alpha=0.0 for pure Content-Based semantic recommender, or alpha=0.5 for Hybrid
 rec = Recommender(
-    model=als_model, 
-    item_embeddings=llm_text_embeddings
+    model=als,
+    item_embeddings=llm_text_embeddings,
 )
 
-items, scores = rec.recommend_for_user(user_id=123, alpha=0.5)
+items, scores = rec.recommend_for_user(user_id=0, n=3, alpha=0.5)
 ```
 
 ---
@@ -641,16 +654,23 @@ items, scores = rec.recommend_for_user(user_id=123, alpha=0.5)
 ### Basic usage
 
 ```python
+import pandas as pd
 import rusket
+
+df = pd.DataFrame({
+    "user_id": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3],
+    "item_id": [0, 1, 2, 1, 2, 3, 0, 2, 3, 0, 1, 3],
+})
 
 result = rusket.optuna_optimize(
     rusket.ALS,
     df,
     user_col="user_id",
     item_col="item_id",
-    n_trials=50,
+    n_trials=3,
+    n_folds=2,
     metric="ndcg",
-    k=10,
+    k=3,
 )
 
 print(f"Best score: {result.best_score:.4f}")
@@ -668,19 +688,20 @@ result = optuna_optimize(
     user_col="user_id",
     item_col="item_id",
     search_space=[
-        OptunaSearchSpace.int("factors", 16, 256, log=True),
+        OptunaSearchSpace.int("factors", 4, 32, log=True),
         OptunaSearchSpace.float("alpha", 1.0, 100.0, log=True),
         OptunaSearchSpace.float("regularization", 1e-4, 1.0, log=True),
-        OptunaSearchSpace.int("iterations", 5, 30),
+        OptunaSearchSpace.int("iterations", 2, 10),
     ],
-    n_trials=100,
-    n_folds=3,
+    n_trials=3,
+    n_folds=2,
+    k=3,
     metric="precision",
     refit_best=True,
 )
 
 # result.best_model is already fitted on the full dataset
-items, scores = result.best_model.recommend_items(user_id=42, n=10)
+items, scores = result.best_model.recommend_items(user_id=0, n=3)
 ```
 
 ### MLflow experiment tracking
@@ -695,7 +716,8 @@ pip install mlflow optuna-integration
 import mlflow
 import rusket
 
-mlflow.set_tracking_uri("http://localhost:5000")
+# Point to your tracking server (e.g. "http://localhost:5000") or local SQLite store
+mlflow.set_tracking_uri("sqlite:///mlflow.db")
 mlflow.set_experiment("als-tuning")
 
 result = rusket.optuna_optimize(
@@ -703,7 +725,9 @@ result = rusket.optuna_optimize(
     df,
     user_col="user_id",
     item_col="item_id",
-    n_trials=50,
+    n_trials=3,
+    n_folds=2,
+    k=3,
     metric="ndcg",
     mlflow_tracking=True,  # ← logs every trial to MLflow
 )
@@ -714,12 +738,17 @@ result = rusket.optuna_optimize(
 Pass any Optuna-compatible callback to `study.optimize()`:
 
 ```python
+def my_custom_callback(study, trial):
+    pass
+
 result = rusket.optuna_optimize(
     rusket.ALS,
     df,
     user_col="user_id",
     item_col="item_id",
-    n_trials=50,
+    n_trials=3,
+    n_folds=2,
+    k=3,
     callbacks=[my_custom_callback],
 )
 ```

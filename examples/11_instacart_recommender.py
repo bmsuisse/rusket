@@ -130,11 +130,9 @@ def main() -> None:
     use_synthetic = "--synthetic" in sys.argv
 
     import numpy as np
-    from rusket.als import ALS
-    from rusket.bpr import BPR
-    from rusket.prefixspan import PrefixSpan
 
     import rusket
+    from rusket import ALS, BPR, PrefixSpan
 
     if use_synthetic:
         print("Using synthetic data …")

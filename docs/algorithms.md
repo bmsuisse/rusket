@@ -208,7 +208,7 @@ tok = rusket.SemanticIDTokenizer(
     deduplicate=False,
     seed=42,
 )
-codes = tok.fit_transform(embeddings)  # shape: (500, 3), int32 hierarchical IDs
+codes = tok.fit(embeddings).encode(embeddings)  # shape: (500, 3), int32 hierarchical IDs
 ```
 
 ---
