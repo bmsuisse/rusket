@@ -1835,6 +1835,7 @@ BPR.fit(interactions: 'Any' = None) -> 'BPR'
 | --- | --- |
 | RuntimeError |  | If the model is already fitted. |
 | TypeError |  | If the input matrix is not a recognizable sparse matrix or numpy array. |
+| ArithmeticError |  | If ``interactions`` contains non-finite (``NaN`` or ``Inf``) values. |
 
 ---
 
@@ -2908,6 +2909,31 @@ ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `ItemKNN.similar_items`
+
+Return the top-N most similar items to ``item_id`` from the similarity graph.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.similar_items
+
+ItemKNN.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Zero-based item index. |
+| n | int, default=10 | Number of similar items to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``, sorted by descending similarity score with ascending item-ID tie breaking. |
 
 ---
 
