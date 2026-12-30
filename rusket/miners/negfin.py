@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..model import Miner, RuleMinerMixin
+from ..model._base import _reject_unknown_kwargs
+from ..model._miner import _validate_max_len, _validate_min_support
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -52,16 +54,12 @@ class NegFIN(Miner, RuleMinerMixin):
         pd.DataFrame
             DataFrame with columns 'support' and 'itemsets'.
         """
-        min_support = kwargs.get("min_support", getattr(self, "min_support", 0.5))
-        null_values = kwargs.get("null_values", getattr(self, "null_values", False))
-        use_colnames = kwargs.get("use_colnames", getattr(self, "use_colnames", True))
-        max_len = kwargs.get("max_len", getattr(self, "max_len", None))
-        verbose = kwargs.get("verbose", getattr(self, "verbose", 0))
-
-        if min_support <= 0.0:
-            raise ValueError(
-                f"`min_support` must be a positive number within the interval `(0, 1]`. Got {min_support}."
-            )
+        min_support = _validate_min_support(kwargs.pop("min_support", getattr(self, "min_support", 0.5)))
+        null_values = kwargs.pop("null_values", getattr(self, "null_values", False))
+        use_colnames = kwargs.pop("use_colnames", getattr(self, "use_colnames", True))
+        max_len = _validate_max_len(kwargs.pop("max_len", getattr(self, "max_len", None)))
+        verbose = kwargs.pop("verbose", getattr(self, "verbose", 0))
+        _reject_unknown_kwargs(f"{type(self).__name__}.mine", kwargs)
 
         from .._internal._core import dispatch
 
@@ -75,4 +73,8 @@ class NegFIN(Miner, RuleMinerMixin):
             self.item_names,
             verbose,
         )  # type: ignore[arg-type]
-        return self._convert_to_orig_type(result_df)
+        result = self._convert_to_orig_type(result_df)
+        self._result = result
+        self.fitted = True
+        self._invalidate_rules_cache()
+        return result

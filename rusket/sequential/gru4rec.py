@@ -70,9 +70,11 @@ class GRU4Rec(SequentialRecommender):
         min_item_groups: int = 1,
         min_user_groups: int = 1,
         seed: int = 42,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.verbose = verbose
         self.factors = factors
         self.max_seq = max_seq
         self.epochs = epochs
@@ -127,8 +129,8 @@ class GRU4Rec(SequentialRecommender):
         auto-fit — chain ``.fit()`` explicitly.
         """
         from .._internal._compat import to_dataframe
+        from .._internal._type_utils import to_python_scalar
 
-        _ = verbose
         df = to_dataframe(data)
         if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
             df = df.to_pandas()
@@ -141,7 +143,7 @@ class GRU4Rec(SequentialRecommender):
             sort_cols.append(timestamp_col)
         df = df.sort_values(sort_cols, kind="stable")
 
-        model = cls(**kwargs)
+        model = cls(verbose=verbose, **kwargs)
         grouped = df.groupby(txn_col, sort=False)
 
         seqs: list[list[Any]] = []
@@ -150,13 +152,13 @@ class GRU4Rec(SequentialRecommender):
         groups: list[Any] | None = [] if group_col is not None else None
 
         for _, g in grouped:
-            seqs.append(g[it_col].tolist())
+            seqs.append([to_python_scalar(v) for v in g[it_col].tolist()])
             if users is not None and user_col is not None:
-                users.append(g[user_col].iloc[0])
+                users.append(to_python_scalar(g[user_col].iloc[0]))
             if contexts is not None and context_col is not None:
-                contexts.append(g[context_col].iloc[0])
+                contexts.append(to_python_scalar(g[context_col].iloc[0]))
             if groups is not None and group_col is not None:
-                groups.append(g[group_col].iloc[0])
+                groups.append(to_python_scalar(g[group_col].iloc[0]))
 
         model._pending_sequences = seqs
         model._pending_users = users
@@ -441,14 +443,23 @@ class GRU4Rec(SequentialRecommender):
 
     def _restore_lookup_maps(self) -> None:
         """Rebuild typed lookup dicts from ordered label lists after portable ``.rusket`` load."""
-        if self._rev_item_map:
-            self._item_map = {it: idx for idx, it in enumerate(self._rev_item_map)}
-            self._item_labels = list(self._rev_item_map)
-            self.item_names = list(self._rev_item_map)
-        if self._user_labels:
-            self._user_map = {u: idx + 1 for idx, u in enumerate(self._user_labels)}
-        if self._context_labels:
-            self._context_map = {c: idx + 1 for idx, c in enumerate(self._context_labels)}
+        rev_item_map = getattr(self, "_rev_item_map", None)
+        if rev_item_map:
+            self._item_map = {it: idx for idx, it in enumerate(rev_item_map)}
+            self._item_labels = list(rev_item_map)
+            self.item_names = list(rev_item_map)
+        elif not hasattr(self, "_item_map"):
+            self._item_map = {}
+        user_labels = getattr(self, "_user_labels", None)
+        if user_labels:
+            self._user_map = {u: idx + 1 for idx, u in enumerate(user_labels)}
+        elif not hasattr(self, "_user_map"):
+            self._user_map = {}
+        context_labels = getattr(self, "_context_labels", None)
+        if context_labels:
+            self._context_map = {c: idx + 1 for idx, c in enumerate(context_labels)}
+        elif not hasattr(self, "_context_map"):
+            self._context_map = {}
 
     def _check_fitted(self) -> None:
         if not self.fitted or self._rust_model is None:

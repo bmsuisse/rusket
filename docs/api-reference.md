@@ -2061,7 +2061,7 @@ inference, particularly on datasets with strong item-item correlations.
 ```python
 from rusket.recommenders.ease import EASE
 
-EASE(regularization: 'float' = 500.0, diag_max: 'float | None' = None, delta: 'float' = 0.0, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any') -> 'None'
+EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, use_cuda: 'bool | None' = None, *, diag_max: 'float | None' = None, delta: 'float' = 0.0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -2768,7 +2768,7 @@ zero GPU requirement.
 ```python
 from rusket.recommenders.covisit import CoVisitation
 
-CoVisitation(max_time_gap: 'float' = 86400.0, time_decay: "Literal['inverse', 'exponential']" = 'inverse', time_decay_tau: 'float' = 3600.0, recency_half_life: 'float' = 0.0, alpha: 'float' = 0.5, beta: 'float' = 0.5, top_k_neighbors: 'int' = 50, max_session_len: 'int' = 50, symmetric: 'bool' = False, event_weights: 'dict[tuple[Any, Any], float] | None' = None, **kwargs: 'Any') -> 'None'
+CoVisitation(max_time_gap: 'float' = 86400.0, time_decay: "Literal['inverse', 'exponential']" = 'inverse', time_decay_tau: 'float' = 3600.0, recency_half_life: 'float' = 0.0, alpha: 'float' = 0.5, beta: 'float' = 0.5, top_k_neighbors: 'int' = 50, max_session_len: 'int' = 50, symmetric: 'bool' = False, event_weights: 'dict[tuple[Any, Any], float] | None' = None, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3064,7 +3064,7 @@ user, and context embedding rows by original label).
 ```python
 from rusket.sequential.gru4rec import GRU4Rec
 
-GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, seed: 'int' = 42, **kwargs: 'Any') -> 'None'
+GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3164,7 +3164,7 @@ Combines:
 ```python
 from rusket.sequential.transition import NextItemTransition
 
-NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_weight: 'float' = 0.0, anchor_positions: 'int' = 3, user_weight: 'float' = 0.5, context_weight: 'float' = 0.2, start_weight: 'float' = 0.05, popularity_weight: 'float' = 0.01, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, recency_half_life: 'float' = 90.0, profile_top_k: 'int' = 20, **kwargs: 'Any') -> 'None'
+NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_weight: 'float' = 0.0, anchor_positions: 'int' = 3, user_weight: 'float' = 0.5, context_weight: 'float' = 0.2, start_weight: 'float' = 0.05, popularity_weight: 'float' = 0.01, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, recency_half_life: 'float' = 90.0, profile_top_k: 'int' = 20, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3504,7 +3504,7 @@ on Python 3.10–3.14 and NumPy 2.x.
 ```python
 from rusket.recommenders.lightfm import LightFM
 
-LightFM(factors: 'int' = 32, loss: "Literal['warp', 'bpr', 'logistic']" = 'warp', learning_rate: 'float' = 0.05, user_alpha: 'float' = 0.0, item_alpha: 'float' = 0.0, max_sampled: 'int' = 10, epochs: 'int' = 20, seed: 'int' = 42, **kwargs: 'Any') -> 'None'
+LightFM(factors: 'int' = 32, loss: "Literal['warp', 'bpr', 'logistic']" = 'warp', learning_rate: 'float' = 0.05, user_alpha: 'float' = 0.0, item_alpha: 'float' = 0.0, max_sampled: 'int' = 10, epochs: 'int' = 20, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3569,7 +3569,7 @@ on long sequences.
 ```python
 from rusket.sequential.sasrec import SASRec
 
-SASRec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, learning_rate: 'float' = 0.0005, lambda_: 'float' = 0.0001, iterations: 'int' = 20, seed: 'int | None' = None, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float' = 0.0001, **kwargs: 'Any') -> 'None'
+SASRec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, learning_rate: 'float' = 0.0005, lambda_: 'float | None' = None, iterations: 'int' = 20, seed: 'int | None' = None, time_aware: 'bool' = False, max_time_steps: 'int' = 256, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3610,7 +3610,7 @@ Top-N items for a user or an ad-hoc sequence.
 ```python
 from rusket.sequential.sasrec import SASRec.recommend_items
 
-SASRec.recommend_items(user_id: 'int | list[int]', timestamps: 'list[int] | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+SASRec.recommend_items(user_id: 'int | list[Any]', timestamps: 'list[int] | None' = None, n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -3643,7 +3643,7 @@ bidirectional attention to learn sequence representations, trained via a Cloze
 ```python
 from rusket.sequential.bert4rec import BERT4Rec
 
-BERT4Rec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, mask_prob: 'float' = 0.2, learning_rate: 'float' = 0.001, lambda_: 'float' = 0.0001, iterations: 'int' = 20, seed: 'int | None' = None, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float' = 0.0001, **kwargs: 'Any') -> 'None'
+BERT4Rec(factors: 'int' = 64, n_layers: 'int' = 2, max_seq: 'int' = 50, mask_prob: 'float' = 0.2, learning_rate: 'float' = 0.001, lambda_: 'float | None' = None, iterations: 'int' = 20, seed: 'int | None' = None, verbose: 'int' = 0, use_cuda: 'bool | None' = None, n_heads: 'int' = 1, dropout: 'float' = 0.0, n_negatives: 'int' = 16, gbce_t: 'float' = 0.75, weight_decay: 'float | None' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**

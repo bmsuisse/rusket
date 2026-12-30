@@ -46,7 +46,7 @@ def test_recbole_bpr_equivalent(mock_interactions):
 
 def test_recbole_itemknn_equivalent(mock_interactions):
     """Equivalent to TestGeneralRecommender.test_itemknn"""
-    model = ItemKNN(k=2, shrinkage=0.5)
+    model = ItemKNN(k=2)
     model.fit(mock_interactions)
     assert model.fitted
 

@@ -446,8 +446,8 @@ impl SansaModel {
         }
 
         // Apply -diag_inv and add x (so diagonal entries cancel toward 0).
-        for j in 0..self.n_items {
-            scores[j] = -scores[j] * self.diag_inv[j];
+        for (j, score) in scores.iter_mut().enumerate().take(self.n_items) {
+            *score = -*score * self.diag_inv[j];
         }
         for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
             scores[i_raw as usize] += u_i;

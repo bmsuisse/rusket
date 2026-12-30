@@ -45,7 +45,7 @@ class BPR(ImplicitRecommender):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = factors
         self.learning_rate = float(learning_rate)
         self.regularization = float(regularization)

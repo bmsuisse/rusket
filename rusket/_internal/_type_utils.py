@@ -91,3 +91,36 @@ def try_import_polars() -> tuple[Any, bool]:
         return pl, True
     except ImportError:
         return None, False
+
+
+def to_python_scalar(val: Any) -> Any:
+    """Convert a NumPy scalar (e.g. ``np.int64``) to its native Python scalar.
+
+    Leaves all non-NumPy values untouched without importing NumPy at module load.
+    """
+    if type(val).__module__ == "numpy" and hasattr(val, "item"):
+        return val.item()
+    return val
+
+
+def series_to_epoch_seconds(series: Any) -> Any:
+    """Convert a numeric or datetime pandas Series to int64 Unix epoch seconds.
+
+    Handles nullable pandas numeric dtypes (``Int64``/``Float64``), arbitrary
+    datetime64 resolutions (``s``/``ms``/``us``/``ns``), and timezone-aware
+    datetime columns without hardcoding nanosecond units.
+    """
+    from ._dependencies import import_optional_dependency
+
+    np = import_optional_dependency("numpy")
+    pd = import_optional_dependency("pandas")
+
+    dtype = getattr(series, "dtype", None)
+    if pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype):
+        return np.asarray(series.to_numpy(dtype=np.float64, na_value=0.0), dtype=np.int64)
+
+    dt_utc = pd.to_datetime(series, utc=True)
+    # Normalize any pandas 2/3 resolution (s, ms, us, ns) to nanoseconds before dividing.
+    ns_utc = dt_utc.astype("datetime64[ns, UTC]")
+    epoch_ns = ns_utc.astype("int64")
+    return np.asarray(epoch_ns // 10**9, dtype=np.int64)

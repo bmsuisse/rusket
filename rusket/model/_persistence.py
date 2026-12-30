@@ -35,10 +35,45 @@ _RUST_DTYPE_ATTRS: dict[str, str] = {
     "_item_factors": "float32",
     "_user_biases": "float32",
     "_item_biases": "float32",
+    "_user_factors_flat": "float32",
+    "_item_factors_flat": "float32",
+    "_user_biases_f32": "float32",
+    "_item_biases_f32": "float32",
     "_y_factors": "float32",
     "_item_weights": "float32",
+    "item_weights": "float32",
+    "_item_pop_weights": "float32",
     "user_factors_": "float32",
     "item_factors_": "float32",
+    "w_": "float32",
+    "v_": "float32",
+    "w1_indptr": "int64",
+    "w1_indices": "int32",
+    "w1_data": "float32",
+    "w2_indptr": "int64",
+    "w2_indices": "int32",
+    "w2_data": "float32",
+    "diag_inv": "float32",
+    "user_norm": "float32",
+    "item_norm": "float32",
+    "v_k": "float32",
+    "a_norm_indptr": "int64",
+    "a_norm_indices": "int32",
+    "a_norm_data": "float32",
+    "a_norm_t_indptr": "int64",
+    "a_norm_t_indices": "int32",
+    "a_norm_t_data": "float32",
+    "_user_feature_embeddings": "float32",
+    "_item_feature_embeddings": "float32",
+    "_user_feature_biases": "float32",
+    "_item_feature_biases": "float32",
+    "_vu": "float32",
+    "_viu": "float32",
+    "_vil": "float32",
+    "_vli": "float32",
+    "_vtime": "float32",
+    "_item_emb": "float32",
+    "_time_emb": "float32",
 }
 
 
@@ -66,14 +101,121 @@ def _normalize_rust_dtypes(instance: Any) -> Any:
     return instance
 
 
-def _is_json_primitive(value: Any) -> bool:
+_UNENCODABLE = object()
+_TYPE_TAG = "__rusket_type__"
+
+
+def _is_numeric_ndarray(arr: Any, np: Any) -> bool:
+    return arr.dtype.kind in ("b", "i", "u", "f")
+
+
+def _encode_portable_value(value: Any, tensors: dict[str, Any], counter: list[int], np: Any) -> Any:
+    """Recursively convert Python/NumPy/SciPy-sparse state into JSON-safe structures."""
     if value is None or isinstance(value, (bool, int, float, str)):
-        return True
-    if isinstance(value, (list, tuple)):
-        return all(_is_json_primitive(v) for v in value)
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if _is_numeric_ndarray(value, np):
+            key = f"__nested_{counter[0]}__"
+            counter[0] += 1
+            tensors[key] = np.ascontiguousarray(value)
+            return {_TYPE_TAG: "tensor_ref", "key": key}
+        return {
+            _TYPE_TAG: "ndarray_json",
+            "dtype": str(value.dtype),
+            "shape": list(value.shape),
+            "data": _encode_portable_value(value.tolist(), tensors, counter, np),
+        }
+    # Handle SciPy sparse matrices/arrays (e.g. _prepared_interactions, SVD._interactions)
+    val_mod = getattr(type(value), "__module__", "")
+    if val_mod.startswith("scipy.sparse") and hasattr(value, "tocsr"):
+        csr = value.tocsr()
+        idx_base = f"__csr_{counter[0]}__"
+        counter[0] += 1
+        data_key = f"{idx_base}data"
+        indices_key = f"{idx_base}indices"
+        indptr_key = f"{idx_base}indptr"
+        tensors[data_key] = np.ascontiguousarray(csr.data)
+        tensors[indices_key] = np.ascontiguousarray(csr.indices)
+        tensors[indptr_key] = np.ascontiguousarray(csr.indptr)
+        return {
+            _TYPE_TAG: "csr_matrix",
+            "shape": [int(csr.shape[0]), int(csr.shape[1])],
+            "data_key": data_key,
+            "indices_key": indices_key,
+            "indptr_key": indptr_key,
+        }
+    if isinstance(value, tuple):
+        encoded_items = []
+        for v in value:
+            ev = _encode_portable_value(v, tensors, counter, np)
+            if ev is _UNENCODABLE:
+                return _UNENCODABLE
+            encoded_items.append(ev)
+        return {_TYPE_TAG: "tuple", "items": encoded_items}
+    if isinstance(value, list):
+        encoded_items = []
+        for v in value:
+            ev = _encode_portable_value(v, tensors, counter, np)
+            if ev is _UNENCODABLE:
+                return _UNENCODABLE
+            encoded_items.append(ev)
+        return encoded_items
     if isinstance(value, dict):
-        return all(isinstance(k, str) and _is_json_primitive(v) for k, v in value.items())
-    return False
+        all_str = all(isinstance(k, str) for k in value)
+        if all_str and _TYPE_TAG not in value:
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                ev = _encode_portable_value(v, tensors, counter, np)
+                if ev is _UNENCODABLE:
+                    return _UNENCODABLE
+                out_dict[k] = ev
+            return out_dict
+        pairs: list[list[Any]] = []
+        for k, v in value.items():
+            ek = _encode_portable_value(k, tensors, counter, np)
+            ev = _encode_portable_value(v, tensors, counter, np)
+            if ek is _UNENCODABLE or ev is _UNENCODABLE:
+                return _UNENCODABLE
+            pairs.append([ek, ev])
+        return {_TYPE_TAG: "dict", "items": pairs}
+    return _UNENCODABLE
+
+
+def _decode_portable_value(value: Any, loaded_tensors: dict[str, Any], np: Any) -> Any:
+    """Inverse of :func:`_encode_portable_value`."""
+    if isinstance(value, list):
+        return [_decode_portable_value(v, loaded_tensors, np) for v in value]
+    if isinstance(value, dict):
+        tag = value.get(_TYPE_TAG)
+        if tag == "tuple":
+            return tuple(_decode_portable_value(v, loaded_tensors, np) for v in value["items"])
+        if tag == "dict":
+            return {
+                _decode_portable_value(k, loaded_tensors, np): _decode_portable_value(v, loaded_tensors, np)
+                for k, v in value["items"]
+            }
+        if tag == "tensor_ref":
+            return loaded_tensors[value["key"]]
+        if tag == "ndarray_json":
+            raw = _decode_portable_value(value["data"], loaded_tensors, np)
+            dtype = object if value.get("dtype") == "object" else np.dtype(value["dtype"])
+            arr = np.array(raw, dtype=dtype)
+            return arr.reshape(tuple(value["shape"])) if "shape" in value else arr
+        if tag == "csr_matrix":
+            from scipy import sparse as sp
+
+            return sp.csr_matrix(
+                (
+                    loaded_tensors[value["data_key"]],
+                    loaded_tensors[value["indices_key"]],
+                    loaded_tensors[value["indptr_key"]],
+                ),
+                shape=tuple(value["shape"]),
+            )
+        return {k: _decode_portable_value(v, loaded_tensors, np) for k, v in value.items()}
+    return value
 
 
 def _save_portable(instance: Any, path: Path) -> None:
@@ -81,24 +223,36 @@ def _save_portable(instance: Any, path: Path) -> None:
     import numpy as np
 
     path.mkdir(parents=True, exist_ok=True)
+    # Remove stale artifacts when overwriting an existing .rusket directory.
+    for stale_name in ("manifest.json", "tensors.safetensors", "tensors.npz"):
+        stale = path / stale_name
+        if stale.is_file():
+            stale.unlink()
+    for stale_rust in path.glob("rust_model_*.json"):
+        stale_rust.unlink()
+
     tensors: dict[str, np.ndarray] = {}
     attrs: dict[str, Any] = {}
     rust_models: dict[str, dict[str, str]] = {}
     skipped: list[str] = []
+    counter = [0]
 
     for key, val in instance.__dict__.items():
         if isinstance(val, np.ndarray):
-            tensors[key] = np.ascontiguousarray(val)
-        elif isinstance(val, np.generic):
-            attrs[key] = val.item()
-        elif _is_json_primitive(val):
-            attrs[key] = val
+            if _is_numeric_ndarray(val, np):
+                tensors[key] = np.ascontiguousarray(val)
+            else:
+                attrs[key] = _encode_portable_value(val, tensors, counter, np)
         elif hasattr(val, "to_json_str") and callable(val.to_json_str):
             filename = f"rust_model_{key}.json"
             (path / filename).write_text(str(val.to_json_str()), encoding="utf-8")
             rust_models[key] = {"class": type(val).__name__, "file": filename}
         else:
-            skipped.append(key)
+            encoded = _encode_portable_value(val, tensors, counter, np)
+            if encoded is not _UNENCODABLE:
+                attrs[key] = encoded
+            else:
+                skipped.append(key)
 
     tensor_file = "tensors.safetensors"
     try:
@@ -135,21 +289,28 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     saved_cls_name = str(manifest.get("class", ""))
     module_name = str(manifest.get("module", ""))
-    state: dict[str, Any] = dict(manifest.get("attrs", {}))
+    raw_attrs: dict[str, Any] = dict(manifest.get("attrs", {}))
 
     tensor_file = manifest.get("tensor_file", "tensors.safetensors")
     tensor_format = manifest.get("tensor_format", "safetensors")
     tensor_path = path / tensor_file
 
+    loaded_tensors: dict[str, Any] = {}
     if tensor_path.is_file():
         if tensor_format == "safetensors":
             from safetensors.numpy import load_file as _st_load  # type: ignore[import-not-found]
 
-            state.update(_st_load(str(tensor_path)))
+            loaded_tensors.update(_st_load(str(tensor_path)))
         else:
             with np.load(tensor_path, allow_pickle=False) as npz:
                 for k in npz.files:
-                    state[k] = npz[k]
+                    loaded_tensors[k] = npz[k]
+
+    state: dict[str, Any] = {k: _decode_portable_value(v, loaded_tensors, np) for k, v in raw_attrs.items()}
+    # Top-level tensors (skip internal __nested_* / __csr_* keys referenced by attrs).
+    for k, arr in loaded_tensors.items():
+        if not (k.startswith("__nested_") or k.startswith("__csr_")):
+            state[k] = arr
 
     rust_models = manifest.get("rust_models", {})
     if rust_models:

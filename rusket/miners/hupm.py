@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 from .. import _rusket as _rust  # type: ignore
 from .._internal._compat import to_dataframe
 from ..model import Miner
+from ..model._base import _reject_unknown_kwargs
+from ..model._miner import _validate_max_len
 
 
 class HUPM(Miner):
@@ -70,9 +72,12 @@ class HUPM(Miner):
             Must contain `utility_col` (str) and `min_utility` (float).
             Can optionally contain `max_len` (int).
         """
-        utility_col = kwargs["utility_col"]
-        min_utility = kwargs["min_utility"]
-        max_len = kwargs.get("max_len", None)
+        if "utility_col" not in kwargs or "min_utility" not in kwargs:
+            raise ValueError("utility_col and min_utility must be provided for HUPM.from_transactions().")
+        utility_col = kwargs.pop("utility_col")
+        min_utility = kwargs.pop("min_utility")
+        max_len = _validate_max_len(kwargs.pop("max_len", None))
+        _reject_unknown_kwargs("HUPM.from_transactions", kwargs)
 
         if transaction_col is None or item_col is None:
             raise ValueError("transaction_col and item_col must be provided for HUPM.")
@@ -118,6 +123,10 @@ class HUPM(Miner):
         pd.DataFrame
             A DataFrame containing 'utility' and 'itemset' columns.
         """
+        min_utility = kwargs.pop("min_utility", self.min_utility)
+        max_len = _validate_max_len(kwargs.pop("max_len", self.max_len))
+        _reject_unknown_kwargs("HUPM.mine", kwargs)
+
         from typing import cast
 
         from rusket._internal._dependencies import import_optional_dependency
@@ -125,9 +134,9 @@ class HUPM(Miner):
         pd = import_optional_dependency("pandas")
 
         data_list = cast(list[list[int]], self.data)
-        total_utils, patterns = _rust.hupm_mine_py(data_list, self.utilities, self.min_utility, self.max_len)
+        total_utils, patterns = _rust.hupm_mine_py(data_list, self.utilities, min_utility, max_len)
 
-        return (
+        res = (
             pd.DataFrame(
                 {
                     "utility": total_utils,
@@ -137,6 +146,9 @@ class HUPM(Miner):
             .sort_values(by="utility", ascending=False)
             .reset_index(drop=True)
         )
+        self._result = res
+        self.fitted = True
+        return res
 
     @classmethod
     def mine_grouped(

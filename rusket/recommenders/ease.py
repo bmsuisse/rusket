@@ -61,7 +61,7 @@ class EASE(ImplicitRecommender):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.regularization = float(regularization)
         self.diag_max = float(diag_max) if diag_max is not None else None
         self.delta = float(delta)

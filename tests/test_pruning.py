@@ -30,11 +30,11 @@ def test_bpr_pruning_callback() -> None:
 
     with pytest.raises(optuna.TrialPruned):
         rusket.cross_validate(
-            rusket.ItemKNN,
+            rusket.NMF,
             df,
             user_col="user_id",
             item_col="item_id",
-            param_grid={"k": [2], "iterations": [5]},
+            param_grid={"factors": [2], "iterations": [5]},
             n_folds=2,
             metrics=["precision"],
             callbacks=[cb],
@@ -64,7 +64,7 @@ def test_optuna_optimize_enable_pruning_integration() -> None:
     import pandas as pd
     from optuna.pruners import MedianPruner
 
-    from rusket import ItemKNN, OptunaSearchSpace, optuna_optimize
+    from rusket import NMF, OptunaSearchSpace, optuna_optimize
 
     df = pd.DataFrame(
         {
@@ -74,11 +74,11 @@ def test_optuna_optimize_enable_pruning_integration() -> None:
     )
 
     result = optuna_optimize(
-        model_class=ItemKNN,
+        model_class=NMF,
         df=df,
         user_col="user_id",
         item_col="item_id",
-        search_space=[OptunaSearchSpace.int("k", 1, 5), OptunaSearchSpace.int("iterations", 1, 2)],
+        search_space=[OptunaSearchSpace.int("factors", 2, 4), OptunaSearchSpace.int("iterations", 1, 2)],
         n_trials=2,
         n_folds=2,
         enable_pruning=True,

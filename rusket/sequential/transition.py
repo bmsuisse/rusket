@@ -78,9 +78,11 @@ class NextItemTransition(SequentialRecommender):
         min_user_groups: int = 1,
         recency_half_life: float = 90.0,
         profile_top_k: int = 20,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.verbose = verbose
         self.window = window
         self.distance_decay = distance_decay
         self.first_item_weight = first_item_weight
@@ -141,8 +143,8 @@ class NextItemTransition(SequentialRecommender):
         Does **not** auto-fit — chain ``.fit()`` explicitly.
         """
         from .._internal._compat import to_dataframe
+        from .._internal._type_utils import to_python_scalar
 
-        _ = verbose
         df = to_dataframe(data)
         if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
             df = df.to_pandas()
@@ -155,7 +157,7 @@ class NextItemTransition(SequentialRecommender):
             sort_cols.append(timestamp_col)
         df = df.sort_values(sort_cols, kind="stable")
 
-        model = cls(**kwargs)
+        model = cls(verbose=verbose, **kwargs)
 
         # Normalize profile tier specs.
         norm_tiers: list[tuple[str, ...]] = []
@@ -192,18 +194,20 @@ class NextItemTransition(SequentialRecommender):
         boost_rows: list[list[str | None]] = [[] for _ in norm_boosts]
 
         for _, g in df.groupby(txn_col, sort=False):
-            seqs.append(g[it_col].tolist())
+            seqs.append([to_python_scalar(v) for v in g[it_col].tolist()])
             first_row = g.iloc[0]
             if users is not None and user_col is not None:
-                users.append(first_row[user_col])
+                users.append(to_python_scalar(first_row[user_col]))
             if contexts is not None and context_col is not None:
-                contexts.append(first_row[context_col])
+                contexts.append(to_python_scalar(first_row[context_col]))
             if groups is not None and group_col is not None:
-                groups.append(first_row[group_col])
+                groups.append(to_python_scalar(first_row[group_col]))
             if timestamps is not None and timestamp_col is not None:
                 val = first_row[timestamp_col]
                 if ts_is_datetime:
-                    timestamps.append(float(val.value) / 86_400_000_000_000.0)
+                    import pandas as pd
+
+                    timestamps.append(0.0 if pd.isna(val) else float(val.timestamp()) / 86_400.0)
                 else:
                     timestamps.append(float(val))
             for t_idx, cols_t in enumerate(norm_tiers):
@@ -503,16 +507,25 @@ class NextItemTransition(SequentialRecommender):
 
     def _restore_lookup_maps(self) -> None:
         """Rebuild typed lookup dicts from ordered label lists after portable ``.rusket`` load."""
-        if self._rev_item_map:
-            self._item_map = {it: idx for idx, it in enumerate(self._rev_item_map)}
-            self._item_labels = list(self._rev_item_map)
-            self.item_names = list(self._rev_item_map)
-        if self._user_labels:
-            self._user_map = {u: idx + 1 for idx, u in enumerate(self._user_labels)}
-        if self._context_labels:
-            self._context_map = {c: idx + 1 for idx, c in enumerate(self._context_labels)}
-        self._profile_cols = [tuple(cols) for cols in self._profile_cols]
-        self._boost_cols = [(tuple(cols), float(w), int(mc)) for cols, w, mc in self._boost_cols]
+        rev_item_map = getattr(self, "_rev_item_map", None)
+        if rev_item_map:
+            self._item_map = {it: idx for idx, it in enumerate(rev_item_map)}
+            self._item_labels = list(rev_item_map)
+            self.item_names = list(rev_item_map)
+        elif not hasattr(self, "_item_map"):
+            self._item_map = {}
+        user_labels = getattr(self, "_user_labels", None)
+        if user_labels:
+            self._user_map = {u: idx + 1 for idx, u in enumerate(user_labels)}
+        elif not hasattr(self, "_user_map"):
+            self._user_map = {}
+        context_labels = getattr(self, "_context_labels", None)
+        if context_labels:
+            self._context_map = {c: idx + 1 for idx, c in enumerate(context_labels)}
+        elif not hasattr(self, "_context_map"):
+            self._context_map = {}
+        self._profile_cols = [tuple(cols) for cols in getattr(self, "_profile_cols", [])]
+        self._boost_cols = [(tuple(cols), float(w), int(mc)) for cols, w, mc in getattr(self, "_boost_cols", [])]
 
     def _check_fitted(self) -> None:
         if not self.fitted or self._rust_model is None:

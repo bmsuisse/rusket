@@ -116,7 +116,7 @@ class ALS(ImplicitRecommender):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = factors
         self.regularization = float(regularization)
         self.alpha = float(alpha)

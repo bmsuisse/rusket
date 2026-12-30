@@ -139,3 +139,74 @@ def test_predict_scores_call_does_not_raise_attribute_error():
     predictions = wrapper.predict(None, pd.DataFrame({"user": [1]}))
 
     assert len(predictions.loc[predictions["user"] == 1, "items"].iloc[0]) > 0
+
+
+@pytest.mark.parametrize(
+    ("users", "items", "query_user", "expected_items", "unknown_user"),
+    [
+        (
+            ["cust_9", "cust_9", "cust_1", "cust_1", "cust_5"],
+            ["sku_z", "sku_y", "sku_x", "sku_z", "sku_x"],
+            "cust_9",
+            {"sku_x"},
+            "cust_unknown",
+        ),
+        (
+            [100, 100, 200, 200, 300],
+            [10, 20, 30, 10, 30],
+            100,
+            {30},
+            999,
+        ),
+    ],
+    ids=["string_ids", "non_zero_based_int_ids"],
+)
+def test_lightgcn_mlflow_wrapper_external_ids(users, items, query_user, expected_items, unknown_user):
+    """LightGCN wrapper must return exact external item IDs for both string and int IDs."""
+    from rusket import LightGCN
+    from rusket.export.mlflow import _get_rusket_wrapper_cls
+
+    df = pd.DataFrame({"user_id": users, "item_id": items})
+    model = LightGCN.from_transactions(
+        df, user_col="user_id", item_col="item_id", factors=4, iterations=3, seed=42
+    ).fit()
+
+    wrapper = _get_rusket_wrapper_cls()()
+    wrapper.model = model
+
+    preds = wrapper.predict(None, pd.DataFrame({"user": [query_user, unknown_user]}))
+    row = preds.loc[preds["user"] == query_user].iloc[0]
+    assert set(row["items"]) == expected_items
+    assert len(row["scores"]) == len(expected_items)
+
+    unseen_row = preds.loc[preds["user"] == unknown_user].iloc[0]
+    assert unseen_row["items"] == []
+    assert unseen_row["scores"] == []
+
+
+@pytest.mark.parametrize("model_cls", ["ALS", "EASE", "SVD"])
+def test_mlflow_wrapper_roundtrip_multiple_models(model_cls, tmp_path):
+    """MLflow wrapper should serve external item labels across ALS, EASE, and SVD."""
+    import mlflow.pyfunc
+
+    import rusket
+
+    cls = getattr(rusket, model_cls)
+    df = pd.DataFrame(
+        {
+            "user_id": ["u_a", "u_a", "u_b", "u_b", "u_c"],
+            "item_id": ["i_1", "i_2", "i_2", "i_3", "i_4"],
+        }
+    )
+    kw = {"factors": 4, "iterations": 2, "seed": 42} if model_cls in ("ALS", "SVD") else {"regularization": 10.0}
+    model = cls.from_transactions(df, user_col="user_id", item_col="item_id", **kw).fit()
+
+    path = tmp_path / f"mlflow_{model_cls.lower()}"
+    save_model(model, str(path))
+    loaded = mlflow.pyfunc.load_model(str(path))
+
+    preds = loaded.predict(pd.DataFrame({"user": ["u_a", "u_missing"]}))
+    row = preds.loc[preds["user"] == "u_a"].iloc[0]
+    assert len(row["items"]) > 0
+    assert set(row["items"]).issubset({"i_1", "i_2", "i_3", "i_4"})
+    assert preds.loc[preds["user"] == "u_missing"].iloc[0]["items"] == []

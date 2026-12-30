@@ -188,6 +188,8 @@ class SVD(ImplicitRecommender):
         self._n_items = n_items
         self._global_mean = gm
         self._interactions = csr
+        self._fit_indptr = indptr
+        self._fit_indices = indices
         self._fitted = True
         return self
 
@@ -216,7 +218,12 @@ class SVD(ImplicitRecommender):
         self._check_fitted()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
         import numpy as np
+
+        if n == 0:
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -231,16 +238,30 @@ class SVD(ImplicitRecommender):
                     lib,
                 )
                 scores = scores + self._global_mean + self._user_biases[user_id] + self._item_biases  # type: ignore
-                if exclude_seen and self._interactions is not None:
-                    indptr = self._interactions.indptr
-                    seen = self._interactions.indices[indptr[user_id] : indptr[user_id + 1]]
-                    scores[seen] = -np.inf
+                if exclude_seen:
+                    interactions = getattr(self, "_interactions", None)
+                    fit_indptr = getattr(self, "_fit_indptr", None)
+                    fit_indices = getattr(self, "_fit_indices", None)
+                    if interactions is not None:
+                        indptr = interactions.indptr
+                        seen = interactions.indices[indptr[user_id] : indptr[user_id + 1]]
+                        scores[seen] = -np.inf
+                    elif fit_indptr is not None and fit_indices is not None:
+                        seen = fit_indices[fit_indptr[user_id] : fit_indptr[user_id + 1]]
+                        scores[seen] = -np.inf
                 top_n = np.argsort(scores)[::-1][:n]
+                top_n = top_n[np.isfinite(scores[top_n])]
                 return top_n.astype(np.int32), scores[top_n].astype(np.float32)
 
-        if exclude_seen and self._interactions is not None:
-            indptr = np.asarray(self._interactions.indptr, dtype=np.int64)
-            indices = np.asarray(self._interactions.indices, dtype=np.int32)
+        interactions = getattr(self, "_interactions", None)
+        fit_indptr = getattr(self, "_fit_indptr", None)
+        fit_indices = getattr(self, "_fit_indices", None)
+        if exclude_seen and interactions is not None:
+            indptr = np.asarray(interactions.indptr, dtype=np.int64)
+            indices = np.asarray(interactions.indices, dtype=np.int32)
+        elif exclude_seen and fit_indptr is not None and fit_indices is not None:
+            indptr = np.asarray(fit_indptr, dtype=np.int64)
+            indices = np.asarray(fit_indices, dtype=np.int32)
         else:
             indptr = np.zeros(self._n_users + 1, dtype=np.int64)
             indices = np.array([], dtype=np.int32)
@@ -310,9 +331,15 @@ class SVD(ImplicitRecommender):
         self._check_fitted()
         import numpy as np
 
-        if exclude_seen and self._interactions is not None:
-            indptr = np.asarray(self._interactions.indptr, dtype=np.int64)
-            indices = np.asarray(self._interactions.indices, dtype=np.int32)
+        interactions = getattr(self, "_interactions", None)
+        fit_indptr = getattr(self, "_fit_indptr", None)
+        fit_indices = getattr(self, "_fit_indices", None)
+        if exclude_seen and interactions is not None:
+            indptr = np.asarray(interactions.indptr, dtype=np.int64)
+            indices = np.asarray(interactions.indices, dtype=np.int32)
+        elif exclude_seen and fit_indptr is not None and fit_indices is not None:
+            indptr = np.asarray(fit_indptr, dtype=np.int64)
+            indices = np.asarray(fit_indices, dtype=np.int32)
         else:
             n_users = self._user_factors.shape[0]  # type: ignore
             indptr = np.zeros(n_users + 1, dtype=np.int64)

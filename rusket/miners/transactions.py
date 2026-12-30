@@ -562,12 +562,13 @@ def _from_dataframe(
     n_txn = int(txn_codes.max()) + 1 if len(txn_codes) > 0 else 0
     n_items = len(item_uniques)
 
-    data = np.ones(len(txn_codes), dtype=np.int8)
+    data = np.ones(len(txn_codes), dtype=np.int32)
     csr = sp.csr_matrix(
         (data, (txn_codes.astype(np.int64), item_codes.astype(np.int64))),
         shape=(n_txn, n_items),
     )
-    csr.data = np.minimum(csr.data, 1)
+    csr.sum_duplicates()
+    csr.data = np.minimum(csr.data, 1).astype(np.int8)
 
     item_names = [str(c) for c in item_uniques]
     res = pd.DataFrame.sparse.from_spmatrix(
@@ -716,11 +717,11 @@ def from_transactions_csr(
     n_txn = len(txn_map)
 
     final_csr = sp.csr_matrix(
-        (np.ones(len(all_rows), dtype=np.int8), (all_rows, all_cols)),
+        (np.ones(len(all_rows), dtype=np.int32), (all_rows, all_cols)),
         shape=(n_txn, n_items),
     )
     final_csr.sum_duplicates()
-    final_csr.data = np.minimum(final_csr.data, 1)
+    final_csr.data = np.minimum(final_csr.data, 1).astype(np.int8)
     return final_csr, item_names
 
 

@@ -205,13 +205,13 @@ impl Pca {
         );
 
         let mut mu_proj = vec![0.0f64; k];
-        for c in 0..k {
+        for (c, mu_val) in mu_proj.iter_mut().enumerate().take(k) {
             let row = &result.components[c * n_features..(c + 1) * n_features];
             let mut acc = 0.0f64;
-            for f in 0..n_features {
-                acc += result.mean[f] as f64 * row[f] as f64;
+            for (f, &rv) in row.iter().enumerate().take(n_features) {
+                acc += result.mean[f] as f64 * rv as f64;
             }
-            mu_proj[c] = acc;
+            *mu_val = acc;
         }
 
         let subtract = |row: &mut [f32]| {

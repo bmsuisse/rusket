@@ -149,19 +149,22 @@ class TestModelCUDACodepaths:
         model = rusket.SVD(factors=4, iterations=3, seed=42, use_cuda=True)
         model.fit(mat)
         with self._patch_cuda_backend():
-            ids, scores = model.recommend_items(0, n=5)
+            ids, scores = model.recommend_items(0, n=5, exclude_seen=False)
             assert len(ids) == 5
             assert len(scores) == 5
+            assert np.all(np.isfinite(scores))
 
     def test_nmf_cuda_recommend(self) -> None:
         disable_cuda()
-        mat = csr_matrix(np.random.rand(10, 15).astype(np.float32))
+        rng = np.random.RandomState(42)
+        mat = csr_matrix(rng.rand(10, 15).astype(np.float32))
         model = rusket.NMF(factors=4, iterations=3, seed=42, use_cuda=True)
         model.fit(mat)
         with self._patch_cuda_backend():
-            ids, scores = model.recommend_items(0, n=5)
+            ids, scores = model.recommend_items(0, n=5, exclude_seen=False)
             assert len(ids) == 5
             assert len(scores) == 5
+            assert np.all(np.isfinite(scores))
 
 
 # ---------------------------------------------------------------------------

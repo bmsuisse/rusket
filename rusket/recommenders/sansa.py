@@ -40,7 +40,7 @@ class SANSA(ImplicitRecommender):
         verbose: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.l2 = float(l2)
         self.density = float(density)
         self.target_nnz_per_row = int(target_nnz_per_row)

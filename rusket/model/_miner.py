@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,37 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
 from .._internal._type_utils import detect_dataframe_type, to_list_if_collection, try_import_polars
-from ._base import BaseModel
+from ._base import BaseModel, _reject_unknown_kwargs
+
+_GROUPED_MINER_METHODS: dict[str, str] = {
+    "FPGrowth": "fpgrowth",
+    "Eclat": "eclat",
+    "FIN": "fin",
+    "NegFIN": "negfin",
+    "LCM": "lcm",
+}
+
+
+def _validate_min_support(min_support: Any) -> float:
+    """Validate that ``min_support`` is a finite number in ``(0, 1]``."""
+    if (
+        isinstance(min_support, bool)
+        or not isinstance(min_support, (int, float))
+        or not math.isfinite(min_support)
+        or min_support <= 0.0
+        or min_support > 1.0
+    ):
+        raise ValueError(f"`min_support` must be a positive number within the interval `(0, 1]`. Got {min_support}.")
+    return float(min_support)
+
+
+def _validate_max_len(max_len: Any) -> int | None:
+    """Validate that ``max_len`` is ``None`` or a positive integer."""
+    if max_len is None:
+        return None
+    if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 1:
+        raise ValueError(f"`max_len` must be a positive integer or None. Got {max_len!r}.")
+    return max_len
 
 
 class Miner(BaseModel):
@@ -34,6 +65,7 @@ class Miner(BaseModel):
         **kwargs
             Algorithm-specific mining parameters (min_support, max_len, etc.).
         """
+        _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self.data = data
         self.item_names = (
             item_names
@@ -44,7 +76,7 @@ class Miner(BaseModel):
                 else (list(data.columns) if hasattr(data, "columns") else None)
             )
         )
-        self.kwargs = kwargs
+        self.kwargs: dict[str, Any] = {}
 
         # Keep track of the number of transactions for metric calculations later
         if hasattr(self.data, "shape") and len(self.data.shape) > 0:
@@ -147,11 +179,12 @@ class Miner(BaseModel):
 
         _orig_type = detect_dataframe_type(data)
 
+        min_item_count = kwargs.pop("min_item_count", 1)
         data = to_dataframe(data)
 
         if isinstance(data, (list, tuple)):
-            sparse_df = _from_list(data, verbose=verbose)
-            miner = cls(sparse_df, **kwargs)
+            sparse_df = _from_list(data, min_item_count=min_item_count, verbose=verbose)
+            miner = cls(sparse_df, verbose=verbose, **kwargs)
             miner._orig_df_type = "pandas"
             return miner
 
@@ -167,8 +200,14 @@ class Miner(BaseModel):
         if is_polars_df:
             data = data.to_pandas()  # type: ignore[union-attr]
 
-        sparse_df = _from_dataframe(data, transaction_col, item_col, verbose=verbose)  # type: ignore[arg-type]
-        miner = cls(sparse_df, **kwargs)
+        sparse_df = _from_dataframe(
+            data,  # type: ignore[arg-type]
+            transaction_col,
+            item_col,
+            min_item_count=min_item_count,
+            verbose=verbose,
+        )
+        miner = cls(sparse_df, verbose=verbose, **kwargs)
         miner._orig_df_type = _orig_type
         return miner
 
@@ -201,7 +240,7 @@ class Miner(BaseModel):
         pd.DataFrame
             The frequent itemsets / patterns.
         """
-        if self._result is None:
+        if self._result is None or kwargs:
             self.fit(**kwargs)
         return self._result  # type: ignore[return-value]
 
@@ -228,16 +267,14 @@ class Miner(BaseModel):
 
         _pd = import_optional_dependency("pandas")
 
-        min_support = kwargs.get("min_support", getattr(self, "min_support", 0.5))
-        max_len = kwargs.get("max_len", getattr(self, "max_len", None))
-        use_colnames = kwargs.get("use_colnames", getattr(self, "use_colnames", True))
+        min_support = _validate_min_support(kwargs.pop("min_support", getattr(self, "min_support", 0.5)))
+        max_len = _validate_max_len(kwargs.pop("max_len", getattr(self, "max_len", None)))
+        use_colnames = kwargs.pop("use_colnames", getattr(self, "use_colnames", True))
+        null_values = kwargs.pop("null_values", getattr(self, "null_values", False))
+        verbose = kwargs.pop("verbose", getattr(self, "verbose", 0))
+        _reject_unknown_kwargs(f"{type(self).__name__}.mine_grouped", kwargs)
 
-        method = "fpgrowth"
-        cls_name = type(self).__name__
-        if cls_name == "FPGrowth":
-            method = "fpgrowth"
-        elif cls_name == "Eclat":
-            method = "eclat"
+        method = _GROUPED_MINER_METHODS.get(type(self).__name__, "fpgrowth")
 
         df = self.data
 
@@ -265,7 +302,13 @@ class Miner(BaseModel):
             for g in list(df[group_col].unique()):
                 sub_pd = df.filter(_pl.col(group_col) == g).drop(group_col).to_pandas().astype(bool)
                 res_pd = _mine(
-                    sub_pd, min_support=min_support, max_len=max_len, method=method, use_colnames=use_colnames
+                    sub_pd,
+                    min_support=min_support,
+                    null_values=null_values,
+                    max_len=max_len,
+                    method=method,
+                    use_colnames=use_colnames,
+                    verbose=verbose,
                 )
                 if len(res_pd) == 0:
                     continue
@@ -293,9 +336,11 @@ class Miner(BaseModel):
             res = _mine(
                 sub.drop(columns=[group_col]).astype(bool),
                 min_support=min_support,
+                null_values=null_values,
                 max_len=max_len,
                 method=method,
                 use_colnames=use_colnames,
+                verbose=verbose,
             )
             if len(res) == 0:
                 continue

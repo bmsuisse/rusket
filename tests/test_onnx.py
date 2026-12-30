@@ -28,7 +28,7 @@ def test_mf_family_onnx_parity(tmp_path: Path) -> None:
         ("bpr", rusket.BPR(factors=4, iterations=10, seed=42).fit(csr)),
         ("svd", rusket.SVD(factors=4, iterations=10, seed=42).fit(csr)),
         ("nmf", rusket.NMF(factors=3, iterations=10, seed=42).fit(csr)),
-        ("lightgcn", rusket.LightGCN(factors=4, n_layers=2, iterations=5, seed=42).fit(csr)),
+        ("lightgcn", rusket.LightGCN(factors=4, k_layers=2, iterations=5, seed=42).fit(csr)),
         ("lightfm", rusket.LightFM(factors=4, loss="warp", epochs=10, seed=42).fit(csr)),
     ]
 
@@ -117,7 +117,7 @@ def test_linear_and_graph_family_onnx_parity(tmp_path: Path) -> None:
     assert out.shape == (2, 6)
 
     # GFCF
-    gfcf = rusket.GFCF(alpha=0.5, n_factors=2, seed=42).fit(csr)
+    gfcf = rusket.GFCF(alpha=0.5, factors=2, seed=42).fit(csr)
     p = tmp_path / "gfcf.onnx"
     gfcf.export_onnx(p)
     sess = rusket.OnnxSession(p)

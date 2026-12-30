@@ -9,8 +9,8 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
 from .._internal._embedding_mixin import EmbeddingMixin
-from .._internal._type_utils import try_import_polars
-from ._base import BaseModel
+from .._internal._type_utils import to_python_scalar, try_import_polars
+from ._base import BaseModel, _reject_unknown_kwargs
 
 
 class ImplicitRecommender(BaseModel, EmbeddingMixin):
@@ -20,6 +20,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
     """
 
     def __init__(self, **kwargs: Any):
+        _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self._user_labels: list[Any] | None = None
         self._item_labels: list[Any] | None = None
         self.item_names: list[Any] | None = None
@@ -80,31 +81,32 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
     ) -> ImplicitRecommender:
         """Prepare interaction matrix from a long-format DataFrame without fitting."""
         import numpy as np
-
-        from .._internal._dependencies import import_optional_dependency
-
-        _pd = import_optional_dependency("pandas")
         from scipy import sparse as sp
 
         from .. import _rusket as _rust  # type: ignore[attr-defined]
         from .._internal._compat import to_dataframe
 
-        pl, is_polars_available = try_import_polars()
-        is_polars = is_polars_available and isinstance(data, pl.DataFrame)
+        data_mod = getattr(type(data), "__module__", "")
+        is_pandas_mod = data_mod.startswith("pandas")
+        is_polars_mod = data_mod.startswith("polars")
 
         # Direct zero-copy Arrow PyCapsule fast path (DuckDB relations, PyArrow Tables, rusket.Table, etc.)
-        if hasattr(data, "__arrow_c_stream__") and not isinstance(data, _pd.DataFrame) and not is_polars:
+        if hasattr(data, "__arrow_c_stream__") and not is_pandas_mod and not is_polars_mod:
             d_any: Any = data
-            if hasattr(d_any, "column_names"):
-                cols = list(d_any.column_names)
-            elif hasattr(d_any, "columns"):
-                cols = list(d_any.columns)
-            elif hasattr(d_any, "schema") and hasattr(d_any.schema, "names"):
-                cols = list(d_any.schema.names)
+            if user_col is not None and item_col is not None:
+                u_col = user_col
+                i_col = item_col
             else:
-                raise ValueError("Cannot infer column names from Arrow stream; pass user_col and item_col.")
-            u_col = user_col or str(cols[0])
-            i_col = item_col or str(cols[1])
+                if hasattr(d_any, "column_names"):
+                    cols = list(d_any.column_names)
+                elif hasattr(d_any, "columns"):
+                    cols = list(d_any.columns)
+                elif hasattr(d_any, "schema") and hasattr(d_any.schema, "names"):
+                    cols = list(d_any.schema.names)
+                else:
+                    raise ValueError("Cannot infer column names from Arrow stream; pass user_col and item_col.")
+                u_col = user_col or str(cols[0])
+                i_col = item_col or str(cols[1])
             indptr, indices, vals, row_labels, col_labels = _rust.arrow_to_csr(data, u_col, i_col, rating_col)
             n_users = max(0, len(indptr) - 1)
             n_items = len(col_labels)
@@ -116,13 +118,18 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
                 ),
                 shape=(n_users, n_items),
             )
-            self._user_labels = list(row_labels)
-            self._item_labels = list(col_labels)
+            self._user_labels = [to_python_scalar(lbl) for lbl in row_labels]
+            self._item_labels = [to_python_scalar(lbl) for lbl in col_labels]
             self.item_names = self._item_labels
             self._user_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._user_labels)}
             self._item_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._item_labels)}
             self._prepared_interactions = csr
             return self
+
+        from .._internal._dependencies import import_optional_dependency
+
+        _pd = import_optional_dependency("pandas")
+        pl, is_polars_available = try_import_polars()
 
         data = to_dataframe(data)
 
@@ -153,8 +160,8 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             (values, (user_codes.astype(np.int64), item_codes.astype(np.int64))),
             shape=(n_users, n_items),
         )
-        self._user_labels = list(user_uniques)
-        self._item_labels = list(item_uniques)
+        self._user_labels = [to_python_scalar(lbl) for lbl in user_uniques]
+        self._item_labels = [to_python_scalar(lbl) for lbl in item_uniques]
         self.item_names = self._item_labels
         self._prepared_interactions = csr
         return self
@@ -358,6 +365,8 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             Arrow PyCapsule table with columns ``user_id`` (utf8), ``item_id`` (utf8),
             and ``score`` (float32).
         """
+        import numpy as np
+
         from .. import _rusket as _rust  # type: ignore[attr-defined]
 
         if not self.fitted:
@@ -370,15 +379,54 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         if user_map is None and user_labels is not None:
             user_map = {lbl: idx for idx, lbl in enumerate(user_labels)}
 
+        external_id_rec = bool(getattr(self, "_external_id_recommend", False))
+
         if users is None:
-            target_indices = list(range(n_users))
+            if external_id_rec and user_map is not None:
+                target_keys: list[tuple[Any, str]] = [(ext_u, str(ext_u)) for ext_u in user_map]
+            else:
+                target_keys = [
+                    (
+                        u_idx,
+                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx),
+                    )
+                    for u_idx in range(n_users)
+                ]
         else:
-            target_indices = []
+            target_keys = []
             for u in users:
-                if user_map is not None and u in user_map:
-                    target_indices.append(int(user_map[u]))
-                elif isinstance(u, int) and 0 <= u < n_users:
-                    target_indices.append(u)
+                u_py = to_python_scalar(u)
+                if external_id_rec and user_map is not None:
+                    if u_py in user_map:
+                        target_keys.append((u_py, str(u_py)))
+                    elif str(u_py) in user_map:
+                        target_keys.append((str(u_py), str(u_py)))
+                    elif (
+                        isinstance(u_py, (int, np.integer)) and not isinstance(u_py, bool) and 0 <= int(u_py) < n_users
+                    ):
+                        u_idx = int(u_py)
+                        ext_u = user_labels[u_idx] if user_labels is not None and u_idx < len(user_labels) else u_idx
+                        target_keys.append((ext_u, str(ext_u)))
+                    else:
+                        raise ValueError(f"Unknown user {u!r} for model with {n_users} users.")
+                elif user_map is not None and u_py in user_map:
+                    u_idx = int(user_map[u_py])
+                    u_str = (
+                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
+                    )
+                    target_keys.append((u_idx, u_str))
+                elif user_map is not None and str(u_py) in user_map:
+                    u_idx = int(user_map[str(u_py)])
+                    u_str = (
+                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
+                    )
+                    target_keys.append((u_idx, u_str))
+                elif isinstance(u_py, (int, np.integer)) and not isinstance(u_py, bool) and 0 <= int(u_py) < n_users:
+                    u_idx = int(u_py)
+                    u_str = (
+                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
+                    )
+                    target_keys.append((u_idx, u_str))
                 else:
                     raise ValueError(f"Unknown user {u!r} for model with {n_users} users.")
 
@@ -386,12 +434,16 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         out_items: list[str] = []
         out_scores: list[float] = []
 
-        for u_idx in target_indices:
-            ids, scores = self.recommend_items(u_idx, n=n, exclude_seen=exclude_seen)
-            u_str = str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
+        for u_arg, u_str in target_keys:
+            ids, scores = self.recommend_items(u_arg, n=n, exclude_seen=exclude_seen)
             for i_raw, s_raw in zip(ids, scores, strict=False):
-                i_idx = int(i_raw)
-                i_str = str(item_labels[i_idx]) if item_labels is not None and i_idx < len(item_labels) else str(i_idx)
+                if external_id_rec:
+                    i_str = str(to_python_scalar(i_raw))
+                else:
+                    i_idx = int(i_raw)
+                    i_str = (
+                        str(item_labels[i_idx]) if item_labels is not None and i_idx < len(item_labels) else str(i_idx)
+                    )
                 out_users.append(u_str)
                 out_items.append(i_str)
                 out_scores.append(float(s_raw))
@@ -426,6 +478,7 @@ class SequentialRecommender(BaseModel, EmbeddingMixin):
     """
 
     def __init__(self, **kwargs: Any):
+        _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self._user_labels: list[Any] | None = None
         self._item_labels: list[Any] | None = None
         self.item_names: list[Any] | None = None

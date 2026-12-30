@@ -168,6 +168,10 @@ class NMF(ImplicitRecommender):
 
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        if n == 0:
+            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -187,6 +191,7 @@ class NMF(ImplicitRecommender):
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
                 top_n = np.argsort(scores)[::-1][:n]
+                top_n = top_n[np.isfinite(scores[top_n])]
                 return top_n.astype(np.intp), scores[top_n].astype(np.float32)
 
         scores = self._user_factors[user_id] @ self._item_factors.T
@@ -198,6 +203,7 @@ class NMF(ImplicitRecommender):
             scores[seen] = -np.inf
 
         top_n = np.argsort(scores)[::-1][:n]
+        top_n = top_n[np.isfinite(scores[top_n])]
         return top_n.astype(np.intp), scores[top_n].astype(np.float32)
 
     # ── helpers ────────────────────────────────────────────────────────

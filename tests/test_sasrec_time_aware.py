@@ -59,16 +59,16 @@ def test_sasrec_time_aware_from_transactions():
     assert time_model._time_emb is not None
     assert time_model._time_emb.shape == (10, 16)  # max_time_steps x factors
 
-    # Evaluate predictions
-    base_recs, base_scores = base_model.recommend_items(data["item_id"].tolist())
-    time_recs, time_scores = time_model.recommend_items(data["item_id"].tolist(), timestamps=data["timestamp"].tolist())
+    # Query a strict subset of the catalog so item 30 remains available under exclude_seen=True.
+    base_recs, base_scores = base_model.recommend_items([10, 20])
+    time_recs, time_scores = time_model.recommend_items([10, 20], timestamps=[1600000000, 1600000000 + 86400])
 
     assert len(base_recs) > 0
     assert len(time_recs) > 0
-
-    # We just ensure it runs cleanly; exact score comparison might be noisy depending on initialization.
-    assert base_scores[0] != np.inf
-    assert time_scores[0] != np.inf
+    assert 30 in base_recs
+    assert 30 in time_recs
+    assert np.all(np.isfinite(base_scores))
+    assert np.all(np.isfinite(time_scores))
 
 
 def test_sasrec_time_aware_pandas_datetime():

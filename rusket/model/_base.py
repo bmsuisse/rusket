@@ -12,7 +12,14 @@ if TYPE_CHECKING:
     import polars as pl
     from typing_extensions import Self
 
-__all__ = ["BaseModel", "class_only_method", "load_model"]
+__all__ = ["BaseModel", "_reject_unknown_kwargs", "class_only_method", "load_model"]
+
+
+def _reject_unknown_kwargs(target: str, kwargs: dict[str, Any]) -> None:
+    """Raise ``TypeError`` if any unrecognized keyword arguments remain."""
+    if kwargs:
+        names = ", ".join(repr(k) for k in sorted(kwargs))
+        raise TypeError(f"{target}() got unexpected keyword argument(s): {names}")
 
 
 class class_only_method:
@@ -119,10 +126,11 @@ class BaseModel(PersistenceMixin, ABC):
         df: Any,
         transaction_col: str | None = None,
         item_col: str | None = None,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> Self:
         """Shorthand for ``from_transactions(df, transaction_col, item_col)``."""
-        return cls.from_transactions(df, transaction_col=transaction_col, item_col=item_col, **kwargs)
+        return cls.from_transactions(df, transaction_col=transaction_col, item_col=item_col, verbose=verbose, **kwargs)
 
     @classmethod
     def from_arrow(
@@ -130,6 +138,7 @@ class BaseModel(PersistenceMixin, ABC):
         table: Any,
         transaction_col: str | None = None,
         item_col: str | None = None,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> Self:
         """Shorthand for ``from_transactions(table, transaction_col, item_col)``.
@@ -142,7 +151,11 @@ class BaseModel(PersistenceMixin, ABC):
             Name of the transaction ID column.
         item_col : str, optional
             Name of the item column.
+        verbose : int, default=0
+            Verbosity level.
         **kwargs
             Extra arguments forwarded to ``from_transactions``.
         """
-        return cls.from_transactions(table, transaction_col=transaction_col, item_col=item_col, **kwargs)
+        return cls.from_transactions(
+            table, transaction_col=transaction_col, item_col=item_col, verbose=verbose, **kwargs
+        )

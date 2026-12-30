@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import logging
 from dataclasses import dataclass, field
@@ -401,7 +402,7 @@ def _cross_validate_rust_generic(
 
     for params in param_combinations:
         factors_list.append(int(params.get("factors", d["factors"])))
-        regularization_list.append(float(params.get("regularization", d["regularization"])))
+        regularization_list.append(float(params.get("lambda_", params.get("regularization", d["regularization"]))))
         iterations_list.append(int(params.get("iterations", d["iterations"])))
         seed_list.append(int(params.get("seed", seed)))
         alpha_list.append(float(params.get("alpha", d["alpha"])))
@@ -645,12 +646,14 @@ def _cross_validate_rust(
     # Optionally refit on the full dataset
     best_model: Any = None
     if refit_best:
+        init_params = inspect.signature(model_class.__init__).parameters
         from_kw: dict[str, Any] = {
             "user_col": user_col,
             "item_col": item_col,
-            "seed": seed,
             **best_params,
         }
+        if "seed" in init_params and "seed" not in from_kw:
+            from_kw["seed"] = seed
         if rating_col is not None:
             from_kw["rating_col"] = rating_col
         best_model = model_class.from_transactions(df, **from_kw).fit()
@@ -713,14 +716,16 @@ def _cross_validate_python(
     def _eval_one_config(ci_params: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         ci, params = ci_params
         fold_scores: list[dict[str, float]] = []
+        init_params = inspect.signature(model_class.__init__).parameters
 
         for fi, (train_df, test_df) in enumerate(fold_data):
             from_kw: dict[str, Any] = {
                 "user_col": user_col,
                 "item_col": item_col,
-                "seed": seed,
                 **params,
             }
+            if "seed" in init_params and "seed" not in from_kw:
+                from_kw["seed"] = seed
             if rating_col is not None:
                 from_kw["rating_col"] = rating_col
 

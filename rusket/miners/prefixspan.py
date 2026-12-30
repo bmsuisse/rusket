@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -10,6 +11,8 @@ if TYPE_CHECKING:
 from .. import _rusket as _rust  # type: ignore
 from .._internal._compat import to_dataframe
 from ..model import Miner
+from ..model._base import _reject_unknown_kwargs
+from ..model._miner import _validate_max_len, _validate_min_support
 
 
 class PrefixSpan(Miner):
@@ -69,11 +72,18 @@ class PrefixSpan(Miner):
         max_len : int | None, default=None
             The maximum length of the sequential patterns to mine.
         """
-        user_col = kwargs.get("user_col", transaction_col)
+        user_col = kwargs.pop("user_col", transaction_col)
+        time_col = kwargs.pop("time_col", None)
+        timestamp_col = kwargs.pop("timestamp_col", None)
+        if time_col is None:
+            time_col = timestamp_col
+        min_support = kwargs.pop("min_support", 1)
+        max_len = kwargs.pop("max_len", None)
+        _reject_unknown_kwargs("PrefixSpan.from_transactions", kwargs)
+
         if user_col is None:
             raise ValueError("user_col (or transaction_col) is required for PrefixSpan")
 
-        time_col = kwargs.get("time_col")
         if time_col is None:
             raise ValueError("time_col is required for PrefixSpan")
 
@@ -81,9 +91,6 @@ class PrefixSpan(Miner):
             raise ValueError("item_col is required for PrefixSpan")
 
         sequences, mapping = sequences_from_event_log(data, user_col, time_col, item_col)
-
-        min_support = kwargs.get("min_support", 1)
-        max_len = kwargs.get("max_len", None)
 
         return cls(sequences, min_support, max_len, mapping)
 
@@ -96,24 +103,25 @@ class PrefixSpan(Miner):
             A DataFrame containing 'support' and 'sequence' columns.
             Sequences are mapped back to original item names if `from_transactions` was used.
         """
-        min_supp = kwargs.get("min_support", self.min_support)
-        max_len = kwargs.get("max_len", self.max_len)
+        min_supp = kwargs.pop("min_support", self.min_support)
+        max_len = _validate_max_len(kwargs.pop("max_len", self.max_len))
+        _reject_unknown_kwargs("PrefixSpan.mine", kwargs)
 
         from rusket._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
 
-        if isinstance(min_supp, float):
-            n_seqs = min(1, len(self.data)) if isinstance(self.data, list) else 1  # simplistic fallback
-            if isinstance(self.data, tuple) and len(self.data) == 2:
-                n_seqs = len(self.data[0]) - 1  # len of indptr - 1 is number of sequences
-            elif isinstance(self.data, list):
-                n_seqs = len(self.data)
+        is_csr_tuple = isinstance(self.data, tuple) and len(self.data) == 2 and hasattr(self.data[0], "dtype")
 
-            min_supp = max(1, int(min_supp * n_seqs))
+        if isinstance(min_supp, float):
+            _validate_min_support(min_supp)
+            n_seqs = len(self.data[0]) - 1 if is_csr_tuple else len(self.data)
+            min_supp = max(1, math.ceil(min_supp * n_seqs))
+        elif isinstance(min_supp, bool) or not isinstance(min_supp, int) or min_supp < 1:
+            raise ValueError(f"`min_support` must be a positive int or a float in (0, 1]. Got {min_supp!r}.")
 
         # If already CSR-format from our internal loader:
-        if isinstance(self.data, tuple) and len(self.data) == 2:
+        if is_csr_tuple:
             indptr, indices = self.data
         else:
             from typing import cast
@@ -139,7 +147,7 @@ class PrefixSpan(Miner):
                 mapped_patterns.append([self.item_mapping.get(idx, idx) for idx in seq])
             patterns = mapped_patterns
 
-        return (
+        res = (
             pd.DataFrame(
                 {
                     "support": supports,
@@ -149,6 +157,9 @@ class PrefixSpan(Miner):
             .sort_values(by="support", ascending=False)
             .reset_index(drop=True)
         )
+        self._result = res
+        self.fitted = True
+        return res
 
     @classmethod
     def mine_grouped(

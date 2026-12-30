@@ -47,6 +47,9 @@ class FM(BaseModel):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        from ..model._base import _reject_unknown_kwargs
+
+        _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         super().__init__()
         self.factors = factors
         self.learning_rate = float(learning_rate)

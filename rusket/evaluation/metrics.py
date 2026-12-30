@@ -109,6 +109,8 @@ def evaluate(
         if user_to_idx is not None:
             u_idx = user_to_idx.get(u)
             if u_idx is None:
+                u_idx = user_to_idx.get(str(u))
+            if u_idx is None:
                 skipped_users += 1
                 continue
         else:
@@ -164,9 +166,27 @@ def evaluate(
 
     if all_pred is None:
         all_pred = []
+        external_id_rec = bool(getattr(model, "_external_id_recommend", False))
+        user_map = getattr(model, "_user_map", None)
         for u in unique_users:
-            r_items, _r_scores = model.recommend_items(u, n=k, exclude_seen=True)
-            all_pred.append(r_items.tolist())
+            if external_id_rec and user_map is not None and user_labels is not None and u < len(user_labels):
+                u_lbl = user_labels[u]
+                u_arg = u_lbl if u_lbl in user_map else next((k for k in user_map if str(k) == str(u_lbl)), u_lbl)
+                r_items, _r_scores = model.recommend_items(u_arg, n=k, exclude_seen=True)
+                mapped: list[int] = []
+                if item_to_idx is not None:
+                    for it in r_items.tolist():
+                        i_idx = item_to_idx.get(it)
+                        if i_idx is None:
+                            i_idx = item_to_idx.get(str(it))
+                        if i_idx is not None:
+                            mapped.append(i_idx)
+                    all_pred.append(mapped)
+                else:
+                    all_pred.append([int(it) for it in r_items.tolist()])
+            else:
+                r_items, _r_scores = model.recommend_items(u, n=k, exclude_seen=True)
+                all_pred.append(r_items.tolist())
 
     all_actual: list[list[int]] = [user_test_items[u] for u in unique_users]
 

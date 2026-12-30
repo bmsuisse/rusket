@@ -48,7 +48,7 @@ class FPMC(SequentialRecommender):
         **kwargs: Any,
     ) -> None:
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = factors
         self.learning_rate = float(learning_rate)
         self.regularization = float(regularization)
@@ -76,6 +76,8 @@ class FPMC(SequentialRecommender):
         self._user_last_timestamps: dict[int, int] | None = {} if time_aware else None
 
         self.fitted: bool = False
+        self._item_map: dict[Any, int] = {}
+        self._rev_item_map: dict[int, Any] = {}
         self._pending_sequences: list[list[int]] | None = None
         self._pending_timestamps: list[list[int]] | None = None
 
@@ -127,6 +129,11 @@ class FPMC(SequentialRecommender):
         if max_item_in_data >= self._n_items:
             raise ValueError(f"Observed item ID {max_item_in_data} but n_items is {self._n_items}.")
 
+        # Always initialize per-user tracking dicts (handles unfitted models loaded from older .rusket saves).
+        user_last_items: dict[int, int] = {}
+        user_seen_items: dict[int, np.ndarray] = {}
+        user_last_timestamps: dict[int, int] | None = {} if self.time_aware else None
+
         # Flatten sequences into CSR-like structure for Rust
         indptr = np.zeros(self._n_users + 1, dtype=np.int64)
         indices = []
@@ -139,25 +146,24 @@ class FPMC(SequentialRecommender):
                         f"Sequence {u} has length {len(seq)} but timestamps sequence has length {len(ts_seq)}."
                     )
                 if seq:
-                    assert self._user_last_items is not None
-                    self._user_last_items[u] = seq[-1]
-                    if self._user_last_timestamps is not None:
-                        self._user_last_timestamps[u] = ts_seq[-1]
-                    self._user_seen_items[u] = np.unique(seq)
+                    user_last_items[u] = int(seq[-1])
+                    if user_last_timestamps is not None:
+                        user_last_timestamps[u] = int(ts_seq[-1])
+                    user_seen_items[u] = np.unique(seq)
                     indices.extend(seq)
                     flat_timestamps.extend(ts_seq)  # type: ignore
                 indptr[u + 1] = len(indices)
         else:
             for u, seq in enumerate(sequences):
                 if seq:
-                    assert self._user_last_items is not None
-                    self._user_last_items[u] = seq[-1]
-                    self._user_seen_items[u] = np.unique(seq)
+                    user_last_items[u] = int(seq[-1])
+                    user_seen_items[u] = np.unique(seq)
                     indices.extend(seq)
                 indptr[u + 1] = len(indices)
 
         indices_arr = np.array(indices, dtype=np.int32)
         timestamps_arr = np.array(flat_timestamps, dtype=np.int64) if flat_timestamps is not None else None
+        seed = self.seed if self.seed is not None else int(np.random.randint(1 << 31))
 
         self._vu, self._viu, self._vil, self._vli, self._vtime = _rust.fpmc_fit(  # type: ignore[attr-defined]
             indptr,
@@ -170,10 +176,15 @@ class FPMC(SequentialRecommender):
             self.learning_rate,
             self.regularization,
             self.iterations,
-            self.seed,
+            int(seed),
             bool(self.verbose),
         )
 
+        self._user_last_items = user_last_items
+        self._user_seen_items = user_seen_items
+        self._user_last_timestamps = user_last_timestamps
+        self._pending_sequences = None
+        self._pending_timestamps = None
         self.fitted = True
         return self
 
@@ -190,9 +201,22 @@ class FPMC(SequentialRecommender):
         self._check_fitted()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        if n == 0 or self._n_items == 0:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
 
-        prev_item = self._user_last_items.get(user_id, -1)
-        prev_ts = self._user_last_timestamps.get(user_id) if self._user_last_timestamps else None
+        user_last_items = getattr(self, "_user_last_items", None)
+        user_seen_items = getattr(self, "_user_seen_items", None)
+        if user_last_items is None or user_seen_items is None:
+            raise RuntimeError(
+                "This FPMC model was saved with an older .rusket format that omitted per-user sequence state; "
+                "please re-fit the model."
+            )
+
+        prev_item = user_last_items.get(user_id, -1)
+        user_last_ts = getattr(self, "_user_last_timestamps", None)
+        prev_ts = user_last_ts.get(user_id) if user_last_ts else None
 
         v_u = self._vu[user_id]
 
@@ -216,11 +240,13 @@ class FPMC(SequentialRecommender):
                     scores += gpu_score_user(v_l, self._vil, backend, lib)
                 # Top-N selection
                 if exclude_seen:
-                    seen_items = self._user_seen_items.get(user_id)
+                    seen_items = user_seen_items.get(user_id)
                     if seen_items is not None:
                         scores[seen_items] = -np.inf
-                idx = np.argpartition(scores, -min(n, len(scores)))[-min(n, len(scores)) :]
+                k = min(n, len(scores))
+                idx = np.argpartition(scores, -k)[-k:]
                 sorted_idx = idx[np.argsort(scores[idx])[::-1]]
+                sorted_idx = sorted_idx[np.isfinite(scores[sorted_idx])]
                 return sorted_idx, scores[sorted_idx]
 
         # CPU fallback
@@ -244,14 +270,39 @@ class FPMC(SequentialRecommender):
 
         # Top-N selection
         if exclude_seen:
-            seen_items = self._user_seen_items.get(user_id)
+            seen_items = user_seen_items.get(user_id)
             if seen_items is not None:
                 scores[seen_items] = -np.inf
 
-        idx = np.argpartition(scores, -min(n, len(scores)))[-min(n, len(scores)) :]
+        k = min(n, len(scores))
+        idx = np.argpartition(scores, -k)[-k:]
         sorted_idx = idx[np.argsort(scores[idx])[::-1]]
+        sorted_idx = sorted_idx[np.isfinite(scores[sorted_idx])]
 
         return sorted_idx, scores[sorted_idx]
+
+    def _restore_lookup_maps(self) -> None:
+        import numpy as np
+
+        if not getattr(self, "fitted", False):
+            if not hasattr(self, "_user_last_items") or self._user_last_items is None:
+                self._user_last_items = {}
+            if not hasattr(self, "_user_seen_items") or self._user_seen_items is None:
+                self._user_seen_items = {}
+            if not hasattr(self, "_user_last_timestamps"):
+                self._user_last_timestamps = {} if getattr(self, "time_aware", False) else None
+            return
+
+        # Best-effort recovery for fitted 0.3.2 .rusket models that retained _pending_sequences.
+        pending_seqs = getattr(self, "_pending_sequences", None)
+        if getattr(self, "_user_last_items", None) is None and pending_seqs is not None:
+            pending_ts = getattr(self, "_pending_timestamps", None)
+            self._user_last_items = {u: int(seq[-1]) for u, seq in enumerate(pending_seqs) if seq}
+            self._user_seen_items = {u: np.unique(seq) for u, seq in enumerate(pending_seqs) if seq}
+            if getattr(self, "time_aware", False) and pending_ts is not None:
+                self._user_last_timestamps = {u: int(ts[-1]) for u, ts in enumerate(pending_ts) if ts}
+            else:
+                self._user_last_timestamps = {} if getattr(self, "time_aware", False) else None
 
     def _check_fitted(self) -> None:
         if not self.fitted:
@@ -268,7 +319,7 @@ class FPMC(SequentialRecommender):
         cls,
         data: Any,
         user_col: str | None = None,
-        item_col: str = "item_id",
+        item_col: str | None = None,
         timestamp_col: str | None = None,
         transaction_col: str | None = None,
         verbose: int = 0,
@@ -277,11 +328,15 @@ class FPMC(SequentialRecommender):
         """Instantiate from transaction DataFrame."""
         import numpy as np
 
-        if user_col is None:
-            user_col = transaction_col or "user_id"
+        from .._internal._compat import to_dataframe
+        from .._internal._type_utils import series_to_epoch_seconds, to_python_scalar
 
-        users = data[user_col].values
-        items = data[item_col].values
+        df = to_dataframe(data)
+        if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
+            df = df.to_pandas()
+
+        u_col = user_col or transaction_col or str(df.columns[0])
+        i_col = item_col or str(df.columns[1])
 
         model = cls(verbose=verbose, **kwargs)
 
@@ -289,47 +344,44 @@ class FPMC(SequentialRecommender):
         if model.time_aware:
             if not timestamp_col:
                 raise ValueError("timestamp_col is required when time_aware=True")
-            ts_series = data[timestamp_col]
-            if not np.issubdtype(ts_series.dtype, np.number):
-                import pandas as pd
+            timestamps = series_to_epoch_seconds(df[timestamp_col])
+        elif timestamp_col is not None:
+            timestamps = series_to_epoch_seconds(df[timestamp_col])
 
-                ts_series = pd.to_datetime(ts_series).astype("int64") // 10**9
-            timestamps = ts_series.values
-
-        # Only map items (users are implicit 0...N based on unique order or sequence grouping)
-        # Note: In standard usage FPMC sequences are grouped beforehand. Usually this class
-        # requires passing sequential data. To properly group for FPMC, we need to sort and group.
-
-        # Sort values
+        # Stable sort preserves original event order within each user (and by timestamp when provided).
         if timestamps is not None:
-            sort_idx = np.lexsort((timestamps, users))
-        else:
-            sort_idx = np.argsort(users)
+            sort_idx = np.lexsort((timestamps, np.arange(len(df))))
+            df = df.iloc[sort_idx]
+            timestamps = timestamps[sort_idx]
 
-        sorted_users = users[sort_idx]
-        sorted_items = items[sort_idx]
-        sorted_ts = timestamps[sort_idx] if timestamps is not None else None
+        users = [to_python_scalar(u) for u in df[u_col].tolist()]
+        items = [to_python_scalar(it) for it in df[i_col].tolist()]
 
-        unique_items = np.unique(sorted_items)
+        unique_items = [to_python_scalar(it) for it in np.unique(df[i_col].to_numpy())]
         item_map = {it: i for i, it in enumerate(unique_items)}
+        rev_item_map = {i: it for it, i in item_map.items()}
 
-        # We need sequential maps for unique users
-        unique_users = np.unique(sorted_users)
+        unique_users = list(dict.fromkeys(users))
         user_map = {u: i for i, u in enumerate(unique_users)}
 
-        sequences: dict[int, list[int]] = {i: [] for i in range(len(unique_users))}
-        ts_dict: dict[int, list[int]] = {i: [] for i in range(len(unique_users))}
+        sequences: list[list[int]] = [[] for _ in range(len(unique_users))]
+        ts_lists: list[list[int]] = [[] for _ in range(len(unique_users))]
 
-        if timestamps is not None and sorted_ts is not None:
-            for u, it, ts in zip(sorted_users, sorted_items, sorted_ts, strict=True):
+        if model.time_aware and timestamps is not None:
+            for u, it, ts in zip(users, items, timestamps, strict=True):
                 u_idx = user_map[u]
                 sequences[u_idx].append(item_map[it])
-                ts_dict[u_idx].append(int(ts))
-            model._pending_timestamps = list(ts_dict.values())
+                ts_lists[u_idx].append(int(ts))
+            model._pending_timestamps = ts_lists
         else:
-            for u, it in zip(sorted_users, sorted_items, strict=True):
+            for u, it in zip(users, items, strict=True):
                 sequences[user_map[u]].append(item_map[it])
             model._pending_timestamps = None
 
-        model._pending_sequences = list(sequences.values())
+        model._user_labels = unique_users
+        model._item_labels = unique_items
+        model.item_names = unique_items
+        model._item_map = item_map
+        model._rev_item_map = rev_item_map
+        model._pending_sequences = sequences
         return model

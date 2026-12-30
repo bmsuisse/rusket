@@ -9,7 +9,24 @@ if TYPE_CHECKING:
 
 from .. import _rusket as _rust  # type: ignore
 from ..model import ImplicitRecommender
-from .item_knn import _bm25_weight, _cosine_weight, _tfidf_weight
+from .item_knn import _bm25_weight, _tfidf_weight
+
+
+def _row_cosine_weight(X: Any) -> Any:
+    """L2-normalize rows (users) for user-user cosine similarity X @ X^T."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    if X.shape[0] == 0 or X.shape[1] == 0 or X.nnz == 0:
+        return X.copy()
+
+    row_norms = np.asarray(X.multiply(X).sum(axis=1)).ravel()
+    row_norms = np.sqrt(row_norms)
+    row_norms[row_norms == 0] = 1.0
+
+    X_coo = X.tocoo()
+    data = X_coo.data / row_norms[X_coo.row]
+    return sp.csr_matrix((data, (X_coo.row, X_coo.col)), shape=X.shape)
 
 
 class UserKNN(ImplicitRecommender):
@@ -45,7 +62,7 @@ class UserKNN(ImplicitRecommender):
         **kwargs: Any,
     ):
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__()
+        super().__init__(**kwargs)
         self.method = method
         self.k = k
         self.bm25_k1 = bm25_k1
@@ -85,7 +102,7 @@ class UserKNN(ImplicitRecommender):
         import scipy.sparse as sp
 
         if not sp.isspmatrix_csr(interactions):
-            interactions = interactions.tocsr()
+            interactions = sp.csr_matrix(interactions) if not hasattr(interactions, "tocsr") else interactions.tocsr()
 
         interactions.eliminate_zeros()
 
@@ -95,7 +112,7 @@ class UserKNN(ImplicitRecommender):
         elif self.method == "tfidf":
             X_weighted = _tfidf_weight(interactions)
         elif self.method == "cosine":
-            X_weighted = _cosine_weight(interactions)
+            X_weighted = _row_cosine_weight(interactions)
         elif self.method == "count":
             X_weighted = interactions
         else:

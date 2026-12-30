@@ -30,6 +30,9 @@ class ContentBased(BaseModel):
         ngram_range: tuple[int, int] = (1, 2),
         **kwargs: Any,
     ) -> None:
+        from ..model._base import _reject_unknown_kwargs
+
+        _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self.max_features = max_features
         self.ngram_range = ngram_range
 

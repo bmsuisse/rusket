@@ -22,7 +22,9 @@ def test_recbole_itemknn(recbole_inter: pd.DataFrame) -> None:
 
 
 def test_recbole_ease(recbole_inter: pd.DataFrame) -> None:
-    model = rusket.EASE.from_transactions(recbole_inter, user_col="user_id", item_col="item_id", l2_reg=100.0).fit()
+    model = rusket.EASE.from_transactions(
+        recbole_inter, user_col="user_id", item_col="item_id", regularization=100.0
+    ).fit()
     ids, scores = model.recommend_items(user_id=1, n=10)
     assert len(ids) > 0
 
@@ -64,5 +66,7 @@ def test_recbole_fpmc(recbole_inter: pd.DataFrame) -> None:
     model = rusket.FPMC(factors=16, iterations=5)
     model.fit(sequences)
 
-    ids, scores = model.recommend_items(user_id=0, n=10)
+    # User 0 in test.inter has interacted with all 200 items, so user 1 tests unseen recommendations.
+    ids, scores = model.recommend_items(user_id=1, n=10)
     assert len(ids) > 0
+    assert (scores > float("-inf")).all()

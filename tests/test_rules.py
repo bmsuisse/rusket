@@ -73,7 +73,7 @@ def test_rule_based_hybrid_integration(sample_data):
     ).fit()
 
     als_model = ALS.from_transactions(
-        sample_data, factors=2, iterations=1, random_state=42, user_col="user", item_col="item"
+        sample_data, factors=2, iterations=1, seed=42, user_col="user", item_col="item"
     ).fit()
 
     hybrid = HybridRecommender(

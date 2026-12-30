@@ -45,7 +45,7 @@ class GFCF(ImplicitRecommender):
         verbose: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = int(factors)
         self.alpha = float(alpha)
         self.n_iter = int(n_iter)

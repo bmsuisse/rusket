@@ -89,7 +89,7 @@ class ItemKNN(ImplicitRecommender):
         **kwargs: Any,
     ):
         _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
-        super().__init__()
+        super().__init__(**kwargs)
         self.method = method
         self.k = k
         self.bm25_k1 = bm25_k1
@@ -129,7 +129,7 @@ class ItemKNN(ImplicitRecommender):
         import scipy.sparse as sp
 
         if not sp.isspmatrix_csr(interactions):
-            interactions = interactions.tocsr()
+            interactions = sp.csr_matrix(interactions) if not hasattr(interactions, "tocsr") else interactions.tocsr()
 
         interactions.eliminate_zeros()
 

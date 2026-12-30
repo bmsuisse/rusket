@@ -16,13 +16,9 @@ def transactions():
 
 
 def test_pipeline_with_rules(transactions):
-    als = (
-        ALS(factors=2, iterations=1, random_state=42)
-        .from_transactions(transactions, user_col="user", item_col="item")
-        .fit()
-    )
+    als = ALS.from_transactions(transactions, user_col="user", item_col="item", factors=2, iterations=1, seed=42).fit()
 
-    knn = ItemKNN(k=5).from_transactions(transactions, user_col="user", item_col="item").fit()
+    knn = ItemKNN.from_transactions(transactions, user_col="user", item_col="item", k=5).fit()
 
     # Rules say A strongly implies D. User 1 has interacted with A, B, C.
     rules = pd.DataFrame(
@@ -62,13 +58,9 @@ def test_pipeline_with_rules(transactions):
 
 
 def test_pipeline_batch_with_rules(transactions):
-    als = (
-        ALS(factors=2, iterations=1, random_state=42)
-        .from_transactions(transactions, user_col="user", item_col="item")
-        .fit()
-    )
+    als = ALS.from_transactions(transactions, user_col="user", item_col="item", factors=2, iterations=1, seed=42).fit()
 
-    knn = ItemKNN(k=5).from_transactions(transactions, user_col="user", item_col="item").fit()
+    knn = ItemKNN.from_transactions(transactions, user_col="user", item_col="item", k=5).fit()
 
     rules = pd.DataFrame(
         {

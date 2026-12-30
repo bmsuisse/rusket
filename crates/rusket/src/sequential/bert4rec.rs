@@ -42,10 +42,12 @@ pub struct Bert4Rec {
     pub mask_prob: f32,
     /// Initial AdamW learning rate.
     pub learning_rate: f32,
-    /// Legacy L2 regularization coefficient (used as fallback when `weight_decay == 0.0`).
+    /// Legacy L2 regularization coefficient (used when `weight_decay` is not explicitly set).
     pub lambda: f32,
     /// Decoupled AdamW weight decay coefficient.
     pub weight_decay: f32,
+    lambda_explicit: bool,
+    weight_decay_explicit: bool,
     /// Number of negative samples per masked position for gBCE loss.
     pub n_negatives: usize,
     /// gBCE calibration parameter `t` in `[0.0, 1.0]`.
@@ -68,6 +70,8 @@ impl Default for Bert4Rec {
             learning_rate: 0.005,
             lambda: 0.001,
             weight_decay: 0.0001,
+            lambda_explicit: false,
+            weight_decay_explicit: false,
             n_negatives: 16,
             gbce_t: 0.75,
             iterations: 20,
@@ -124,12 +128,14 @@ impl Bert4Rec {
     /// Set the L2 regularization coefficient.
     pub fn with_lambda(mut self, lambda: f32) -> Self {
         self.lambda = lambda;
+        self.lambda_explicit = true;
         self
     }
 
     /// Set the decoupled AdamW weight decay coefficient.
     pub fn with_weight_decay(mut self, weight_decay: f32) -> Self {
         self.weight_decay = weight_decay;
+        self.weight_decay_explicit = true;
         self
     }
 
@@ -206,10 +212,12 @@ impl Bert4Rec {
         let d = self.factors;
         let max_seq = self.max_seq.max(1);
         let mask_token = n_items; // Items are 0..n_items; [MASK] is n_items.
-        let eff_wd = if self.weight_decay > 0.0 {
+        let eff_wd = if self.weight_decay_explicit {
             self.weight_decay
-        } else {
+        } else if self.lambda_explicit {
             self.lambda
+        } else {
+            self.weight_decay
         };
 
         for &item in sequences.items() {
@@ -765,5 +773,56 @@ mod tests {
             losses.first().unwrap(),
             losses.last().unwrap()
         );
+    }
+
+    #[test]
+    fn weight_decay_and_lambda_take_effect_and_reject_invalid() {
+        let seqs = sample_sequences();
+        let m_zero = Bert4Rec::new(8)
+            .with_max_seq(4)
+            .with_learning_rate(0.05)
+            .with_weight_decay(0.0)
+            .with_iterations(5)
+            .with_seed(13)
+            .fit(&seqs)
+            .expect("fit wd=0");
+        let m_high = Bert4Rec::new(8)
+            .with_max_seq(4)
+            .with_learning_rate(0.05)
+            .with_weight_decay(0.5)
+            .with_iterations(5)
+            .with_seed(13)
+            .fit(&seqs)
+            .expect("fit wd=0.5");
+        let norm_zero: f32 = m_zero.item_embeddings().iter().map(|v| v * v).sum();
+        let norm_high: f32 = m_high.item_embeddings().iter().map(|v| v * v).sum();
+        assert!(
+            norm_zero > norm_high,
+            "expected weight_decay=0.0 ({norm_zero}) > weight_decay=0.5 ({norm_high})"
+        );
+
+        let m_lam_zero = Bert4Rec::new(8)
+            .with_max_seq(4)
+            .with_learning_rate(0.05)
+            .with_lambda(0.0)
+            .with_iterations(5)
+            .with_seed(13)
+            .fit(&seqs)
+            .expect("fit lambda=0");
+        let m_lam_high = Bert4Rec::new(8)
+            .with_max_seq(4)
+            .with_learning_rate(0.05)
+            .with_lambda(0.5)
+            .with_iterations(5)
+            .with_seed(13)
+            .fit(&seqs)
+            .expect("fit lambda=0.5");
+        assert_eq!(m_zero.item_embeddings(), m_lam_zero.item_embeddings());
+        assert_eq!(m_high.item_embeddings(), m_lam_high.item_embeddings());
+
+        for bad in [-0.1_f32, f32::NAN, f32::INFINITY] {
+            assert!(Bert4Rec::new(4).with_weight_decay(bad).fit(&seqs).is_err());
+            assert!(Bert4Rec::new(4).with_lambda(bad).fit(&seqs).is_err());
+        }
     }
 }

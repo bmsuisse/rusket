@@ -53,9 +53,11 @@ class CoVisitation(SequentialRecommender):
         max_session_len: int = 50,
         symmetric: bool = False,
         event_weights: dict[tuple[Any, Any], float] | None = None,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.verbose = verbose
         self.max_time_gap = float(max_time_gap)
         self.time_decay = time_decay
         self.time_decay_tau = float(time_decay_tau)
@@ -92,10 +94,16 @@ class CoVisitation(SequentialRecommender):
         item_col: str | None = None,
         timestamp_col: str | None = None,
         event_col: str | None = None,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> CoVisitation:
         """Prepare :class:`CoVisitation` from Pandas, Polars, PyArrow, Spark, or DuckDB."""
         from .._internal._compat import to_dataframe
+        from .._internal._type_utils import series_to_epoch_seconds, to_python_scalar
+
+        user_col = kwargs.pop("user_col", None)
+        if transaction_col is None:
+            transaction_col = user_col
 
         df = to_dataframe(data)
         if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
@@ -110,26 +118,32 @@ class CoVisitation(SequentialRecommender):
         df = df.sort_values(sort_cols, kind="stable")
 
         ts_is_dt = False
+        epoch_ts: Any = None
         if timestamp_col is not None:
             import pandas as pd
 
             ts_is_dt = bool(pd.api.types.is_datetime64_any_dtype(df[timestamp_col].dtype))
+            if ts_is_dt:
+                epoch_ts = series_to_epoch_seconds(df[timestamp_col])
 
         sessions: list[list[Any]] = []
         times: list[list[float]] | None = [] if timestamp_col is not None else None
         events: list[list[Any]] | None = [] if event_col is not None else None
 
+        offset = 0
         for _, g in df.groupby(txn_col, sort=False):
-            sessions.append(g[it_col].tolist())
+            g_len = len(g)
+            sessions.append([to_python_scalar(v) for v in g[it_col].tolist()])
             if times is not None and timestamp_col is not None:
-                if ts_is_dt:
-                    times.append((g[timestamp_col].astype("int64") / 1e9).tolist())
+                if ts_is_dt and epoch_ts is not None:
+                    times.append([float(v) for v in epoch_ts[offset : offset + g_len]])
                 else:
                     times.append(g[timestamp_col].astype("float64").tolist())
             if events is not None and event_col is not None:
-                events.append(g[event_col].tolist())
+                events.append([to_python_scalar(v) for v in g[event_col].tolist()])
+            offset += g_len
 
-        model = cls(**kwargs)
+        model = cls(verbose=verbose, **kwargs)
         model._pending_sessions = sessions
         model._pending_times = times
         model._pending_events = events

@@ -38,11 +38,38 @@ def _build_user_to_idx(model: Any) -> dict[Any, int] | None:
     mapping: dict[Any, int] = {}
     for idx, lbl in enumerate(user_labels):
         mapping[lbl] = idx
+    for idx, lbl in enumerate(user_labels):
+        str_lbl = str(lbl)
+        if str_lbl not in mapping:
+            mapping[str_lbl] = idx
         try:
-            mapping[int(lbl)] = idx
+            int_lbl = int(lbl)
+            if int_lbl not in mapping and str(int_lbl) == str_lbl:
+                mapping[int_lbl] = idx
         except (ValueError, TypeError):
             pass
     return mapping
+
+
+def _build_external_user_lookup(model: Any) -> dict[Any, Any] | None:
+    """Build a lookup from input user keys to the exact key stored in ``model._user_map``."""
+    user_map = getattr(model, "_user_map", None)
+    if not isinstance(user_map, dict):
+        return None
+    lookup: dict[Any, Any] = {}
+    for key in user_map:
+        lookup[key] = key
+    for key in user_map:
+        str_key = str(key)
+        if str_key not in lookup:
+            lookup[str_key] = key
+        try:
+            int_key = int(key)
+            if int_key not in lookup and str(int_key) == str_key:
+                lookup[int_key] = key
+        except (ValueError, TypeError):
+            pass
+    return lookup
 
 
 def _get_rusket_wrapper_cls() -> type:
@@ -85,30 +112,50 @@ def _get_rusket_wrapper_cls() -> type:
             else:
                 users = list(model_input)
 
+            from .._internal._type_utils import to_python_scalar
+
             item_labels = getattr(self.model, "_item_labels", None)
+            external_id_rec = bool(getattr(self.model, "_external_id_recommend", False))
+            ext_user_lookup = _build_external_user_lookup(self.model) if external_id_rec else None
             user_to_idx = getattr(self, "_user_to_idx", None)
             if user_to_idx is None and not hasattr(self, "_user_to_idx"):
                 user_to_idx = _build_user_to_idx(self.model)
 
             results = []
             for u in users:
-                if user_to_idx is not None:
-                    user_idx = user_to_idx.get(u)
+                u_key = to_python_scalar(u)
+                if external_id_rec and ext_user_lookup is not None:
+                    ext_u = ext_user_lookup.get(u_key)
+                    if ext_u is None:
+                        ext_u = ext_user_lookup.get(str(u_key))
+                    if ext_u is None:
+                        results.append({"user": u, "items": [], "scores": []})
+                        continue
+                    rec_arg = ext_u
+                elif user_to_idx is not None:
+                    user_idx = user_to_idx.get(u_key)
+                    if user_idx is None:
+                        user_idx = user_to_idx.get(str(u_key))
                     if user_idx is None:
                         results.append({"user": u, "items": [], "scores": []})
                         continue
+                    rec_arg = user_idx
                 else:
-                    user_idx = u
+                    rec_arg = u_key
 
                 try:
-                    items, scores = self.model.recommend_items(user_idx, n=10, exclude_seen=True)  # type: ignore
-                except ValueError:
+                    items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)  # type: ignore
+                except (ValueError, TypeError):
                     results.append({"user": u, "items": [], "scores": []})
                     continue
 
-                item_list: list[Any] = items.tolist()
-                if item_labels is not None and len(item_labels) == self.model._n_items:  # type: ignore
-                    item_list = [item_labels[i] for i in item_list]
+                item_list: list[Any] = [to_python_scalar(x) for x in items.tolist()]
+                if (
+                    not external_id_rec
+                    and item_labels is not None
+                    and len(item_labels) == getattr(self.model, "_n_items", -1)
+                ):
+                    item_list = [to_python_scalar(item_labels[int(i)]) for i in item_list]
 
                 results.append({"user": u, "items": item_list, "scores": scores.tolist()})
 
@@ -179,15 +226,22 @@ def _get_hyperparameters(model: Any) -> dict[str, Any]:
 
 def _patch_fit(cls: type) -> None:
     """Monkey-patch the ``fit`` method of a class to add MLflow tracking."""
-    if cls in _ORIG_FIT_METHODS or "fit" not in cls.__dict__:
+    import threading
+
+    if cls in _ORIG_FIT_METHODS:
         return
 
-    orig_fit = cls.__dict__["fit"]
+    orig_fit = getattr(cls, "fit", None)
+    if orig_fit is None:
+        return
+    # Record whether `fit` was defined directly on cls or inherited so _unpatch_fit restores cleanly.
     _ORIG_FIT_METHODS[cls] = orig_fit
+    _had_own_fit = "fit" in cls.__dict__
+    _local = threading.local()
 
     @functools.wraps(orig_fit)
     def patched_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if not _AUTOLOG_ENABLED:
+        if not _AUTOLOG_ENABLED or getattr(_local, "active", False):
             return orig_fit(self, *args, **kwargs)
 
         mlflow = import_optional_dependency("mlflow")
@@ -195,30 +249,37 @@ def _patch_fit(cls: type) -> None:
 
         active_run = mlflow.active_run()
         end_run = False
-        if not active_run:
-            mlflow.start_run()
-            end_run = True
-
-        mlflow.log_params(params)
-
+        _local.active = True
         start_time = time.time()
         try:
+            if not active_run:
+                mlflow.start_run()
+                end_run = True
+            mlflow.log_params(params)
             result = orig_fit(self, *args, **kwargs)
         finally:
-            duration = time.time() - start_time
-            mlflow.log_metric("training_duration_seconds", duration)
-            if end_run:
+            _local.active = False
+            if mlflow.active_run() is not None:
+                duration = time.time() - start_time
+                mlflow.log_metric("training_duration_seconds", duration)
+            if end_run and mlflow.active_run() is not None:
                 mlflow.end_run()
 
         return result
 
+    patched_fit._rusket_had_own_fit = _had_own_fit  # type: ignore[attr-defined]
     cls.fit = patched_fit
 
 
 def _unpatch_fit(cls: type) -> None:
     """Restore the original ``fit`` method of a class."""
     if cls in _ORIG_FIT_METHODS:
-        cls.fit = _ORIG_FIT_METHODS.pop(cls)
+        orig_fit = _ORIG_FIT_METHODS.pop(cls)
+        cur_fit = cls.__dict__.get("fit")
+        if getattr(cur_fit, "_rusket_had_own_fit", True):
+            cls.fit = orig_fit
+        else:
+            delattr(cls, "fit")
 
 
 def autolog(disable: bool = False) -> None:

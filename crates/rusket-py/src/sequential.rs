@@ -443,6 +443,20 @@ impl PySasRecModel {
         Ok(())
     }
 
+    /// Serialize model state to a UTF-8 JSON string for portable `.rusket` persistence.
+    pub fn to_json_str(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner)
+            .map_err(|e| PyValueError::new_err(format!("failed to serialize SasRecModel: {e}")))
+    }
+
+    /// Restore a model from a JSON string produced by `to_json_str()`.
+    #[staticmethod]
+    pub fn from_json_str(s: &str) -> PyResult<Self> {
+        let inner: SasRecModel = serde_json::from_str(s)
+            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
+        Ok(Self { inner })
+    }
+
     /// Serialize model state to JSON bytes for Python pickle compatibility.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = serde_json::to_vec(&self.inner)
@@ -571,6 +585,20 @@ impl PyBert4RecModel {
         }
         std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         Ok(())
+    }
+
+    /// Serialize model state to a UTF-8 JSON string for portable `.rusket` persistence.
+    pub fn to_json_str(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner)
+            .map_err(|e| PyValueError::new_err(format!("failed to serialize Bert4RecModel: {e}")))
+    }
+
+    /// Restore a model from a JSON string produced by `to_json_str()`.
+    #[staticmethod]
+    pub fn from_json_str(s: &str) -> PyResult<Self> {
+        let inner: Bert4RecModel = serde_json::from_str(s)
+            .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
+        Ok(Self { inner })
     }
 
     /// Serialize model state to JSON bytes for Python pickle compatibility.

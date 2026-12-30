@@ -51,9 +51,10 @@ class LightFM(ImplicitRecommender):
         max_sampled: int = 10,
         epochs: int = 20,
         seed: int = 42,
+        verbose: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = int(factors)
         self.loss = loss
         self.learning_rate = float(learning_rate)
@@ -62,6 +63,7 @@ class LightFM(ImplicitRecommender):
         self.max_sampled = int(max_sampled)
         self.epochs = int(epochs)
         self.seed = int(seed)
+        self.verbose = verbose
 
         self._user_factors: np.ndarray | None = None
         self._item_factors: np.ndarray | None = None

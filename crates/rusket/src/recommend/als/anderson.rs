@@ -74,8 +74,7 @@ impl AndersonAccel {
         }
 
         let mut out = vec![0.0f64; dim];
-        for i in 0..h {
-            let theta = rhs[i];
+        for (i, &theta) in rhs.iter().enumerate().take(h) {
             let xi = &self.x_hist[i];
             let fi = &self.f_hist[i];
             for d in 0..dim {

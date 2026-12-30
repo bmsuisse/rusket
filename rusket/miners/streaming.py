@@ -160,6 +160,11 @@ class FPMiner:
         pd.DataFrame
             Columns ``support`` and ``itemsets``.
         """
+        from ..model._miner import _validate_max_len, _validate_min_support
+
+        min_support = _validate_min_support(min_support)
+        max_len = _validate_max_len(max_len)
+
         valid_methods = ("fpgrowth", "eclat", "fin", "negfin", "lcm")
         if method not in valid_methods:
             raise ValueError(f"Unknown method {method!r}. Expected one of {valid_methods}.")
@@ -212,6 +217,8 @@ class FPMiner:
         """Free all accumulated data."""
         self._inner.reset()
         self._n_rows = 0
+        self._result = None
+        self.fitted = False
 
     def fit(self, **kwargs: Any) -> FPMiner:
         """Sklearn-compatible alias for ``mine()``. Runs the mining algorithm.
@@ -221,6 +228,7 @@ class FPMiner:
         self
         """
         self._result = self.mine(**kwargs)
+        self.fitted = True
         return self
 
     def predict(self, **kwargs: Any) -> pd.DataFrame:
@@ -231,7 +239,7 @@ class FPMiner:
         pd.DataFrame
             The frequent itemsets.
         """
-        if not hasattr(self, "_result") or self._result is None:
+        if not hasattr(self, "_result") or self._result is None or kwargs:
             self.fit(**kwargs)
         return self._result  # type: ignore[return-value]
 

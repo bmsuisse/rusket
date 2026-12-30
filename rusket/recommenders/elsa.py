@@ -45,7 +45,7 @@ class ELSA(ImplicitRecommender):
         verbose: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.factors = int(factors)
         self.iterations = int(iterations)
         self.learning_rate = float(learning_rate)

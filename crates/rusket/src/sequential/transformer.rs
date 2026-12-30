@@ -137,7 +137,7 @@ impl AdamW {
         let one_minus_b1 = 1.0 - self.beta1;
         let one_minus_b2 = 1.0 - self.beta2;
         let decay = if apply_decay && self.weight_decay > 0.0 {
-            1.0 - lr * self.weight_decay
+            (1.0 - lr * self.weight_decay).max(0.0)
         } else {
             1.0
         };
@@ -268,8 +268,8 @@ impl LayerNorm {
         let mean = row.iter().sum::<f32>() * inv_d;
         let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_d;
         let r = 1.0 / (var + LN_EPS).sqrt();
-        for j in 0..d {
-            row[j] = self.gamma[j] * ((row[j] - mean) * r) + self.beta[j];
+        for (j, val) in row.iter_mut().enumerate().take(d) {
+            *val = self.gamma[j] * ((*val - mean) * r) + self.beta[j];
         }
     }
 

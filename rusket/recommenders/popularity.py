@@ -118,6 +118,10 @@ class PopularityRecommender(ImplicitRecommender):
 
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        if n == 0:
+            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
         scores = self._item_scores.copy()
 
@@ -128,6 +132,7 @@ class PopularityRecommender(ImplicitRecommender):
             scores[seen] = -np.inf
 
         top_n = np.argsort(scores)[::-1][:n]
+        top_n = top_n[np.isfinite(scores[top_n])]
         return top_n.astype(np.intp), scores[top_n].astype(np.float32)
 
     # ── helpers ────────────────────────────────────────────────────────

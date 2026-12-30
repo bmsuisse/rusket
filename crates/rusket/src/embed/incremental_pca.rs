@@ -187,13 +187,13 @@ impl IncrementalPca {
         for r in 0..n_samples {
             let row = &data[r * n_features..(r + 1) * n_features];
             let out_row = &mut out[r * k..(r + 1) * k];
-            for c in 0..k {
+            for (c, out_val) in out_row.iter_mut().enumerate().take(k) {
                 let comp = &self.components[c * n_features..(c + 1) * n_features];
                 let mut acc = 0.0f64;
                 for f in 0..n_features {
                     acc += (row[f] as f64 - self.mean[f] as f64) * comp[f] as f64;
                 }
-                out_row[c] = acc as f32;
+                *out_val = acc as f32;
             }
         }
         Ok(out)

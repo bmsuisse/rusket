@@ -322,12 +322,16 @@ def optuna_optimize(
     # Optionally refit on the full dataset
     best_model: Any = None
     if refit_best:
+        import inspect
+
+        init_params = inspect.signature(model_class.__init__).parameters
         from_kw: dict[str, Any] = {
             "user_col": user_col,
             "item_col": item_col,
-            "seed": seed,
             **best_params,
         }
+        if "seed" in init_params and "seed" not in from_kw:
+            from_kw["seed"] = seed
         if rating_col is not None:
             from_kw["rating_col"] = rating_col
         best_model = model_class.from_transactions(df, **from_kw).fit()

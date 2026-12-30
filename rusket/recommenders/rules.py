@@ -31,7 +31,7 @@ class RuleBasedRecommender(ImplicitRecommender):
         verbose: int = 0,
         **kwargs: Any,
     ):
-        super().__init__()
+        super().__init__(**kwargs)
         self.rules_input = rules
         self.antecedent_col = antecedent_col
         self.consequent_col = consequent_col
@@ -45,7 +45,9 @@ class RuleBasedRecommender(ImplicitRecommender):
         self.fitted: bool = False
 
     def __repr__(self) -> str:
-        return f"RuleBasedRecommender(rules_count={len(self.rules_input)})"
+        rules_input = getattr(self, "rules_input", None)
+        count = len(rules_input) if rules_input is not None else 0
+        return f"RuleBasedRecommender(rules_count={count})"
 
     def fit(self, interactions: Any = None) -> RuleBasedRecommender:
         """
@@ -70,7 +72,7 @@ class RuleBasedRecommender(ImplicitRecommender):
         import scipy.sparse as sp
 
         if not sp.isspmatrix_csr(interactions):
-            interactions = interactions.tocsr()
+            interactions = sp.csr_matrix(interactions) if not hasattr(interactions, "tocsr") else interactions.tocsr()
 
         n_users, n_items = interactions.shape
         self._n_users = n_users

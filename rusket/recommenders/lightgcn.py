@@ -8,6 +8,7 @@ import numpy as np
 
 from rusket._rusket import lightgcn_fit  # type: ignore[attr-defined]
 
+from .._internal._type_utils import to_python_scalar
 from ..model import ImplicitRecommender
 
 if TYPE_CHECKING:
@@ -43,6 +44,8 @@ class LightGCN(ImplicitRecommender):
         If True, use GPU acceleration (CuPy or PyTorch) for recommendation.
         Falls back to CPU if no GPU backend found. Default False.
     """
+
+    _external_id_recommend: bool = True
 
     def __init__(
         self,
@@ -131,10 +134,9 @@ class LightGCN(ImplicitRecommender):
             The configured (unfitted) model.
         """
         user_col = kwargs.pop("user_col", transaction_col)
+        kwargs.pop("rating_col", None)
         model = cls(verbose=verbose, **kwargs)
-        model._pending_df = data
-        model._pending_user_col = user_col
-        model._pending_item_col = item_col
+        model._prepare_transactions(data, user_col, item_col)
         return model
 
     def fit(self, interactions: Any = None) -> LightGCN:
@@ -151,7 +153,10 @@ class LightGCN(ImplicitRecommender):
         LightGCN
             The fitted model.
         """
-        # If from_transactions() was used, fit from the stored DataFrame
+        if self.fitted:
+            raise RuntimeError("Model is already fitted. Create a new instance to refit.")
+
+        # If from_transactions() was used, fit from the stored DataFrame (legacy 0.3.2 pickle compat)
         pending_df = getattr(self, "_pending_df", None)
         if interactions is None and pending_df is not None:
             self._fit_from_df(pending_df, self._pending_user_col, self._pending_item_col)
@@ -162,9 +167,6 @@ class LightGCN(ImplicitRecommender):
             interactions = getattr(self, "_prepared_interactions", None)
             if interactions is None:
                 raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
-
-        if self.fitted:
-            raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
         import scipy.sparse as sp
 
@@ -178,6 +180,7 @@ class LightGCN(ImplicitRecommender):
         if not isinstance(csr, sp.csr_matrix):
             csr = csr.tocsr()
 
+        csr.sum_duplicates()
         csr.eliminate_zeros()
         assert csr.shape is not None
         shape = csr.shape
@@ -224,10 +227,18 @@ class LightGCN(ImplicitRecommender):
         self._fit_indptr = u_indptr
         self._fit_indices = u_indices
         if not self._user_map:
-            self._user_map = {i: i for i in range(n_users)}
+            if self._user_labels is not None and len(self._user_labels) == n_users:
+                self._user_map = {to_python_scalar(u): i for i, u in enumerate(self._user_labels)}
+            else:
+                self._user_map = {i: i for i in range(n_users)}
         if not self._rev_item_map:
-            self._item_map = {i: i for i in range(n_items)}
-            self._rev_item_map = {i: i for i in range(n_items)}
+            if self._item_labels is not None and len(self._item_labels) == n_items:
+                self._item_map = {to_python_scalar(it): i for i, it in enumerate(self._item_labels)}
+                self._rev_item_map = {i: to_python_scalar(it) for i, it in enumerate(self._item_labels)}
+            else:
+                self._item_map = {i: i for i in range(n_items)}
+                self._rev_item_map = {i: i for i in range(n_items)}
+        self._prepared_interactions = None
         self.fitted = True
 
         return self
@@ -294,7 +305,12 @@ class LightGCN(ImplicitRecommender):
         assert self._user_factors is not None
         assert self._item_factors is not None
 
-        uid = self._user_map.get(user_id)
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        if n == 0:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+
+        uid = self._user_map.get(to_python_scalar(user_id))
         if uid is None:
             return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
 
@@ -345,6 +361,22 @@ class LightGCN(ImplicitRecommender):
         """Item factor matrix (n_items, factors)."""
         self._check_fitted()
         return self._item_factors
+
+    def _restore_lookup_maps(self) -> None:
+        if not hasattr(self, "_user_map") or self._user_map is None:
+            labels = getattr(self, "_user_labels", None)
+            if labels is not None:
+                self._user_map = {to_python_scalar(u): i for i, u in enumerate(labels)}
+            else:
+                self._user_map = {i: i for i in range(int(getattr(self, "_n_users", 0)))}
+        if not hasattr(self, "_item_map") or self._item_map is None:
+            labels = getattr(self, "_item_labels", None)
+            if labels is not None:
+                self._item_map = {to_python_scalar(it): i for i, it in enumerate(labels)}
+            else:
+                self._item_map = {i: i for i in range(int(getattr(self, "_n_items", 0)))}
+        if not hasattr(self, "_rev_item_map") or self._rev_item_map is None:
+            self._rev_item_map = {i: it for it, i in self._item_map.items()}
 
     def _check_fitted(self) -> None:
         if not self.fitted:

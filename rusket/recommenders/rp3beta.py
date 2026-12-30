@@ -43,7 +43,7 @@ class RP3Beta(ImplicitRecommender):
         verbose: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(data=None, **kwargs)
+        super().__init__(**kwargs)
         self.alpha = float(alpha)
         self.beta = float(beta)
         self.top_k = int(top_k)
