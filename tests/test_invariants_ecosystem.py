@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,7 +23,7 @@ def test_duplicate_interactions_and_noncanonical_csr() -> None:
     canonical.sum_duplicates()
     canonical.sort_indices()
 
-    for cls, kwargs in [
+    specs: list[tuple[type[Any], dict[str, Any]]] = [
         (rusket.ALS, {"factors": 4, "iterations": 5, "seed": 42}),
         (rusket.eALS, {"factors": 4, "iterations": 5, "seed": 42}),
         (rusket.BPR, {"factors": 4, "iterations": 5, "seed": 42}),
@@ -34,7 +35,8 @@ def test_duplicate_interactions_and_noncanonical_csr() -> None:
         (rusket.SANSA, {"l2": 1.0, "density": 1.0, "target_nnz_per_row": 6}),
         (rusket.GFCF, {"factors": 2, "alpha": 0.5, "seed": 42}),
         (rusket.LightFM, {"factors": 4, "epochs": 10, "seed": 42}),
-    ]:
+    ]
+    for cls, kwargs in specs:
         m1 = cls(**kwargs).fit(canonical)
         raw_csr = sp.coo_matrix((vals, (rows, cols)), shape=(4, 6)).tocsr()
         raw_csr._has_canonical_format = False

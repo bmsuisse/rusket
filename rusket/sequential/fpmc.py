@@ -315,7 +315,7 @@ class FPMC(SequentialRecommender):
         return self._viu
 
     @classmethod
-    def from_transactions(
+    def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
         data: Any,
         user_col: str | None = None,

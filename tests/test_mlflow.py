@@ -63,6 +63,7 @@ def test_save_load_model(tmp_path):
     )
 
     predictions = loaded_model.predict(input_df)
+    assert isinstance(predictions, pd.DataFrame)
 
     assert len(predictions) == 3
     assert "scores" in predictions.columns
@@ -206,6 +207,7 @@ def test_mlflow_wrapper_roundtrip_multiple_models(model_cls, tmp_path):
     loaded = mlflow.pyfunc.load_model(str(path))
 
     preds = loaded.predict(pd.DataFrame({"user": ["u_a", "u_missing"]}))
+    assert isinstance(preds, pd.DataFrame)
     row = preds.loc[preds["user"] == "u_a"].iloc[0]
     assert len(row["items"]) > 0
     assert set(row["items"]).issubset({"i_1", "i_2", "i_3", "i_4"})

@@ -429,6 +429,10 @@ class SVD(ImplicitRecommender):
         """Whether the model has been fitted."""
         return self._fitted
 
+    @fitted.setter
+    def fitted(self, value: bool) -> None:
+        self._fitted = bool(value)
+
     def _check_fitted(self) -> None:
         if not self._fitted:
             raise RuntimeError("Model is not fitted. Call .fit() first.")

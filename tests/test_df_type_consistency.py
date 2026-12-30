@@ -13,6 +13,8 @@ Covers FPGrowth, Eclat, FIN, LCM for:
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 import polars as pl
 import pytest
@@ -76,7 +78,7 @@ _MIN_THRESHOLD = 0.5
 # ---------------------------------------------------------------------------
 
 
-def _build_from_transactions(MinerCls: type, data: object) -> object:
+def _build_from_transactions(MinerCls: type[Any], data: Any) -> Any:
     """Build a miner from long-format transactional data."""
     return MinerCls.from_transactions(
         data,
@@ -86,9 +88,9 @@ def _build_from_transactions(MinerCls: type, data: object) -> object:
     )
 
 
-def _build_from_onehot(MinerCls: type, data: object) -> object:
+def _build_from_onehot(MinerCls: type[Any], data: Any) -> Any:
     """Build a miner directly from a one-hot grouped DataFrame."""
-    return MinerCls(data, min_support=_MIN_SUPPORT)  # type: ignore[call-arg]
+    return MinerCls(data, min_support=_MIN_SUPPORT)
 
 
 # ===========================================================================
@@ -252,7 +254,7 @@ def spark():
 
 # mine() — Spark → Spark
 @pytest.mark.parametrize("MinerCls", _MINERS, ids=_MINER_IDS)
-def test_mine_spark_returns_spark(spark: object, MinerCls: type) -> None:
+def test_mine_spark_returns_spark(spark: Any, MinerCls: type[Any]) -> None:
     import pyspark.sql
 
     spark_df = spark.createDataFrame(_PANDAS_DF)  # type: ignore[union-attr]
@@ -268,7 +270,7 @@ def test_mine_spark_returns_spark(spark: object, MinerCls: type) -> None:
 
 # association_rules() — Spark → Spark
 @pytest.mark.parametrize("MinerCls", _MINERS, ids=_MINER_IDS)
-def test_association_rules_spark_returns_spark(spark: object, MinerCls: type) -> None:
+def test_association_rules_spark_returns_spark(spark: Any, MinerCls: type[Any]) -> None:
     import pyspark.sql
 
     spark_df = spark.createDataFrame(_PANDAS_DF)  # type: ignore[union-attr]
@@ -283,7 +285,7 @@ def test_association_rules_spark_returns_spark(spark: object, MinerCls: type) ->
 
 
 # mine_grouped() — Spark → Spark
-def test_mine_grouped_spark_returns_spark(spark: object) -> None:
+def test_mine_grouped_spark_returns_spark(spark: Any) -> None:
     """mine_grouped() on a Spark one-hot DataFrame must return Spark."""
     import pyspark.sql
 
@@ -300,7 +302,7 @@ def test_mine_grouped_spark_returns_spark(spark: object) -> None:
 
 
 # fit_grouped() — Spark → Spark, caches result and returns self
-def test_fit_grouped_spark_caches_spark(spark: object) -> None:
+def test_fit_grouped_spark_caches_spark(spark: Any) -> None:
     import pyspark.sql
 
     spark_onehot = spark.createDataFrame(_ONEHOT_PD)  # type: ignore[union-attr]

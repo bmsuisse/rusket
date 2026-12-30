@@ -12,7 +12,7 @@
 - **All Python commands MUST use `uv run`** — never use `.venv/bin/python` or bare `python`.
 - Tests: `uv run pytest tests/ -x -q`
 - Linting: `uv run ruff check rusket/ tests/ examples/`
-- Type checking: `uv run basedpyright`
+- Type checking: `uv run ty check`
 - Smoke test: `uv run python -c "import rusket; print('rusket imported successfully')"`
 
 ### Build Workflow
@@ -25,7 +25,7 @@
 2. `uv run maturin develop --release` — build extension (when Rust bindings or core changed).
 3. `uv run pytest tests/ -x -q` — Python test suite passes.
 4. `uv run ruff check rusket/ tests/ examples/` — lint passes.
-5. `uv run basedpyright` — type checking passes.
+5. `uv run ty check` — type checking passes.
 
 ### General Development Guidelines
 - **File Size Limit**: Keep files focused and under 1000 lines where practical.
@@ -81,7 +81,7 @@ BaseModel (ABC)
 | `verbose: int` | `0` = silent, `1+` = progress. Never use `bool`. |
 | `seed: int` | Random seed parameter. Never use `random_state`. |
 | `fitted: bool` | Set to `True` after `.fit()` or `.mine()`. |
-| `export_item_factors()` / `export_user_factors()` | Standard factor export methods on `ImplicitRecommender` subclasses. |
+| `export_factors()` / `export_user_factors()` | Standard factor export methods on `ImplicitRecommender` subclasses. |
 | `timestamp_col` | Timestamp column parameter on `SequentialRecommender` (`FPMC`, `SASRec`, `BERT4Rec`). |
 | Docstrings | NumPy-style (`Parameters`, `Returns`, `Raises`). |
 

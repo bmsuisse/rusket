@@ -228,9 +228,10 @@ class Miner(BaseModel):
         """
         self._result = self.mine(**kwargs)
         self.fitted = True
-        if hasattr(self, "_invalidate_rules_cache"):
-            self._invalidate_rules_cache()  # type: ignore[attr-defined]
-        return self  # type: ignore[return-value]
+        invalidate = getattr(self, "_invalidate_rules_cache", None)
+        if callable(invalidate):
+            invalidate()
+        return self
 
     def predict(self, **kwargs: Any) -> pd.DataFrame:
         """Return the last mined result, or run ``fit()`` first.

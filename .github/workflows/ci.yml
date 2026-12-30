@@ -91,7 +91,7 @@ jobs:
         run: uv sync --dev --extra polars --extra pandas --extra duckdb --extra docs --extra network --extra tuning --extra mlflow
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run basedpyright
+      - run: uv run ty check
       - run: uv run maturin develop --release
       - run: |
           PYSPARK_PYTHON="$PWD/.venv/bin/python" \

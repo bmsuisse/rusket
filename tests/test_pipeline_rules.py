@@ -87,11 +87,10 @@ def test_pipeline_batch_with_rules(transactions):
     df_res = pd.DataFrame(batch)
 
     assert rule_model.item_names is not None
+    item_names = rule_model.item_names
 
     # Map back the first suggestion for each user
-    df_res["top_rec"] = df_res["item_ids"].apply(
-        lambda x: rule_model.item_names[x[0]] if len(x) > 0 else None  # type: ignore[index]
-    )
+    df_res["top_rec"] = df_res["item_ids"].apply(lambda x: item_names[x[0]] if len(x) > 0 else None)
 
     assert rule_model._user_labels is not None
 

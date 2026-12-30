@@ -6685,7 +6685,7 @@ uv run maturin develop --release
 # Python tests, lint, and type checking
 uv run pytest tests/ -x -q
 uv run ruff check rusket/ tests/ examples/
-uv run basedpyright
+uv run ty check
 ```
 
 

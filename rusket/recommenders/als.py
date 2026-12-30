@@ -233,7 +233,7 @@ class ALS(ImplicitRecommender):
                 item_pop_weights = np.sqrt(col_sums).astype(np.float32)
             elif self.popularity_weighting == "log":
                 item_pop_weights = np.log1p(col_sums * n_items).astype(np.float32)
-                item_pop_weights /= max(item_pop_weights.max(), 1e-9)
+                item_pop_weights /= max(float(np.max(item_pop_weights)), 1e-9)
             elif self.popularity_weighting == "linear":
                 item_pop_weights = col_sums.astype(np.float32)
             else:

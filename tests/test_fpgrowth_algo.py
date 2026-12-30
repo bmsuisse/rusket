@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import time
 import unittest
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -23,37 +24,37 @@ eclat_algo = functools.partial(fpgrowth, method="eclat")
 
 
 class TestEdgeCases_FPGrowth(unittest.TestCase, FPTestEdgeCases):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEdgeCases.setUp(self, fpgrowth_algo)
 
 
 class TestEdgeCases_Eclat(unittest.TestCase, FPTestEdgeCases):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEdgeCases.setUp(self, eclat_algo)
 
 
 class TestErrors_FPGrowth(unittest.TestCase, FPTestErrors):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestErrors.setUp(self, fpgrowth_algo)
 
 
 class TestErrors_Eclat(unittest.TestCase, FPTestErrors):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestErrors.setUp(self, eclat_algo)
 
 
 class TestEx1_FPGrowth(unittest.TestCase, FPTestEx1All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx1All.setUp(self, fpgrowth_algo)
 
 
 class TestEx1_Eclat(unittest.TestCase, FPTestEx1All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx1All.setUp(self, eclat_algo)
 
 
 class Ex1BoolInputBase(unittest.TestCase, FPTestEx1All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         one_ary = np.array(
             [
                 [False, False, False, True, False, True, True, True, True, False, True],
@@ -103,22 +104,22 @@ class Ex1BoolInputBase(unittest.TestCase, FPTestEx1All):
 
 
 class TestEx2_FPGrowth(unittest.TestCase, FPTestEx2All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx2All.setUp(self, fpgrowth_algo)
 
 
 class TestEx2_Eclat(unittest.TestCase, FPTestEx2All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx2All.setUp(self, eclat_algo)
 
 
 class TestEx3_FPGrowth(unittest.TestCase, FPTestEx3All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx3All.setUp(self, fpgrowth_algo)
 
 
 class TestEx3_Eclat(unittest.TestCase, FPTestEx3All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx3All.setUp(self, eclat_algo)
 
 
@@ -156,7 +157,7 @@ def test_fpgrowth_completes_within_5_seconds() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _to_dataframe(transactions: list[list[str | int]]) -> pd.DataFrame:
+def _to_dataframe(transactions: Sequence[Sequence[str | int]]) -> pd.DataFrame:
     # Convert a list of transactions to a boolean one-hot encoded DataFrame
     items = sorted({item for t in transactions for item in t})
     data = [{item: (item in t) for item in items} for t in transactions]
