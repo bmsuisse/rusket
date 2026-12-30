@@ -85,6 +85,8 @@ class BPR(ImplicitRecommender):
             If the model is already fitted.
         TypeError
             If the input matrix is not a recognizable sparse matrix or numpy array.
+        ArithmeticError
+            If ``interactions`` contains non-finite (``NaN`` or ``Inf``) values.
         """
         if interactions is None:
             interactions = getattr(self, "_prepared_interactions", None)
@@ -93,26 +95,23 @@ class BPR(ImplicitRecommender):
         import numpy as np
         from scipy import sparse as sp
 
+        from .._internal._validation import canonicalize_csr
+
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
 
         if sp.issparse(interactions):
-            csr = sp.csr_matrix(interactions, dtype=np.float32)
+            csr = canonicalize_csr(interactions, dtype=np.float32)
         elif isinstance(interactions, np.ndarray):
             csr = sp.csr_matrix(interactions.astype(np.float32))
+            csr.eliminate_zeros()
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        if not isinstance(csr, sp.csr_matrix):
-            csr = csr.tocsr()
-
-        csr.sum_duplicates()
-        csr.eliminate_zeros()
-        csr.sort_indices()
 
         n_users, n_items = typing.cast(tuple[int, int], csr.shape)
         indptr = np.asarray(csr.indptr, dtype=np.int64)
         indices = np.asarray(csr.indices, dtype=np.int32)
+        data = np.asarray(csr.data, dtype=np.float32)
 
         self._user_factors, self._item_factors = _rust.bpr_fit_implicit(
             indptr,
@@ -125,6 +124,7 @@ class BPR(ImplicitRecommender):
             self.iterations,
             self.seed,
             bool(self.verbose),
+            data=data,
         )
         self._n_users = n_users
         self._n_items = n_items
@@ -163,8 +163,9 @@ class BPR(ImplicitRecommender):
                     end = self._fit_indptr[user_id + 1]
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                return top_n.astype(np.int32), scores[top_n].astype(np.float32)
+                from .._internal._validation import top_n_finite
+
+                return top_n_finite(scores, n, index_dtype=np.int32)
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
             exc_indptr = self._fit_indptr

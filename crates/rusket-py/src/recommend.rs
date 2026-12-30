@@ -284,7 +284,8 @@ pub fn als_recommend_all<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (indptr, indices, n_users, n_items, factors, learning_rate, regularization, iterations, seed, verbose))]
+#[pyo3(signature = (indptr, indices, n_users, n_items, factors, learning_rate, regularization, iterations, seed, verbose, data=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn bpr_fit_implicit<'py>(
     py: Python<'py>,
     indptr: PyReadonlyArray1<'py, i64>,
@@ -297,12 +298,20 @@ pub fn bpr_fit_implicit<'py>(
     iterations: usize,
     seed: u64,
     verbose: bool,
+    data: Option<PyReadonlyArray1<'py, f32>>,
 ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f32>>)> {
     let _ = verbose;
     let ip = slice1(&indptr, "indptr")?;
     let ix = slice1(&indices, "indices")?;
-    let ones = vec![1.0f32; ix.len()];
-    let view = CsrView::new(ip, ix, &ones, n_users, n_items).into_py_result()?;
+    let ones;
+    let vals: &[f32] = match data.as_ref() {
+        Some(d) => slice1(d, "data")?,
+        None => {
+            ones = vec![1.0f32; ix.len()];
+            &ones
+        }
+    };
+    let view = CsrView::new(ip, ix, vals, n_users, n_items).into_py_result()?;
     let model = py
         .detach(|| {
             Bpr::new()

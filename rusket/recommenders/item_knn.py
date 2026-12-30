@@ -102,6 +102,8 @@ class ItemKNN(ImplicitRecommender):
         self.w_indptr: np.ndarray | None = None
         self.w_indices: np.ndarray | None = None
         self.w_data: np.ndarray | None = None
+        self._n_users: int = 0
+        self._n_items: int = 0
         self.fitted: bool = False
 
     def __repr__(self) -> str:
@@ -128,10 +130,9 @@ class ItemKNN(ImplicitRecommender):
         import numpy as np
         import scipy.sparse as sp
 
-        if not sp.isspmatrix_csr(interactions):
-            interactions = interactions.tocsr()
+        from .._internal._validation import canonicalize_csr
 
-        interactions.eliminate_zeros()
+        interactions = canonicalize_csr(interactions)
 
         # Apply weighting
         if self.method == "bm25":
@@ -192,6 +193,46 @@ class ItemKNN(ImplicitRecommender):
     def _check_fitted(self) -> None:
         if not self.fitted:
             raise RuntimeError("Model has not been fitted. Call .fit() first.")
+
+    def similar_items(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
+        """Return the top-N most similar items to ``item_id`` from the similarity graph.
+
+        Parameters
+        ----------
+        item_id : int
+            Zero-based item index.
+        n : int, default=10
+            Number of similar items to return.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(item_ids, scores)`` excluding ``item_id``, sorted by descending
+            similarity score with ascending item-ID tie breaking.
+        """
+        import numpy as np
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+
+        if item_id < 0 or item_id >= self._n_items:
+            raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
+        if n <= 0:
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+
+        start = int(self.w_indptr[item_id])
+        end = int(self.w_indptr[item_id + 1])
+        nbr_ids = np.asarray(self.w_indices[start:end], dtype=np.int32)
+        nbr_scores = np.asarray(self.w_data[start:end], dtype=np.float32)
+
+        mask = (nbr_ids != item_id) & np.isfinite(nbr_scores)
+        nbr_ids = nbr_ids[mask]
+        nbr_scores = nbr_scores[mask]
+        if nbr_ids.size == 0:
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+
+        order = np.lexsort((nbr_ids, -nbr_scores))[:n]
+        return nbr_ids[order], nbr_scores[order]
 
     def recommend_items(
         self,

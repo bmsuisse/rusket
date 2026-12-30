@@ -113,12 +113,18 @@ impl Bpr {
         let mut user_factors = random_factors(n_users, k, self.seed);
         let mut item_factors = random_factors(n_items, k, self.seed.wrapping_add(1));
 
-        // Ensure canonical sorted rows so binary_search is always exact.
-        let owned_canon: Option<CsrMatrix> = if interactions.is_canonical() {
+        // Ensure canonical sorted rows so binary_search is always exact, and drop
+        // non-positive weights so negative entries are never treated as positive
+        // implicit interactions (matching RP3Beta and LightFM).
+        let has_non_positive = interactions.data().iter().any(|&v| v <= 0.0);
+        let owned_canon: Option<CsrMatrix> = if !has_non_positive && interactions.is_canonical() {
             None
         } else {
             let mut m = interactions.to_owned();
             m.sort_and_sum_duplicates();
+            if m.data().iter().any(|&v| v <= 0.0) {
+                m = filter_positive_csr(&m)?;
+            }
             Some(m)
         };
         let csr = match &owned_canon {
@@ -387,6 +393,31 @@ impl Bpr {
 }
 
 #[inline]
+fn filter_positive_csr(mat: &CsrMatrix) -> Result<CsrMatrix> {
+    let n_rows = mat.n_rows();
+    let n_cols = mat.n_cols();
+    let ip = mat.indptr();
+    let ix = mat.indices();
+    let dt = mat.data();
+    let mut out_ip = Vec::with_capacity(n_rows + 1);
+    let mut out_ix = Vec::with_capacity(ix.len());
+    let mut out_dt = Vec::with_capacity(dt.len());
+    out_ip.push(0i64);
+    for r in 0..n_rows {
+        let s = ip[r] as usize;
+        let e = ip[r + 1] as usize;
+        for pos in s..e {
+            if dt[pos] > 0.0 {
+                out_ix.push(ix[pos]);
+                out_dt.push(dt[pos]);
+            }
+        }
+        out_ip.push(out_ix.len() as i64);
+    }
+    CsrMatrix::new(out_ip, out_ix, out_dt, n_rows, n_cols)
+}
+
+#[inline]
 fn sample_cdf(cdf: &[f64], u: f64) -> usize {
     let idx = cdf.partition_point(|&v| v < u);
     idx.min(cdf.len() - 1)
@@ -477,5 +508,46 @@ impl BprModel {
             n,
             BUDGET_BYTES,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpr_ignores_non_positive_weights_and_sums_duplicates() {
+        let pos = CsrMatrix::from_coo(&[0, 1, 1, 2, 2], &[0, 0, 1, 1, 2], &[1.0; 5], 3, 3).unwrap();
+        let neg = CsrMatrix::from_coo(
+            &[0, 0, 1, 1, 2, 2],
+            &[0, 1, 0, 1, 1, 2],
+            &[1.0, -2.0, 1.0, 1.0, 1.0, 1.0],
+            3,
+            3,
+        )
+        .unwrap();
+        let m_pos = Bpr::new()
+            .factors(4)
+            .iterations(10)
+            .seed(42)
+            .fit(&pos.as_view())
+            .unwrap();
+        let m_neg = Bpr::new()
+            .factors(4)
+            .iterations(10)
+            .seed(42)
+            .fit(&neg.as_view())
+            .unwrap();
+        assert_eq!(m_pos.user_factors, m_neg.user_factors);
+        assert_eq!(m_pos.item_factors, m_neg.item_factors);
+
+        // Unsorted duplicate entries: (+2, -1) -> +1 (kept), (+1, -2) -> -1 (dropped).
+        let raw_ip = [0i64, 4, 6, 8];
+        let raw_ix = [1i32, 0, 0, 1, 0, 1, 1, 2];
+        let raw_dt = [1.0f32, 2.0, -1.0, -2.0, 1.0, 1.0, 1.0, 1.0];
+        let raw = CsrView::new(&raw_ip, &raw_ix, &raw_dt, 3, 3).unwrap();
+        let m_raw = Bpr::new().factors(4).iterations(10).seed(42).fit(&raw).unwrap();
+        assert_eq!(m_pos.user_factors, m_raw.user_factors);
+        assert_eq!(m_pos.item_factors, m_raw.item_factors);
     }
 }

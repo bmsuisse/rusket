@@ -24,13 +24,27 @@ def test_duplicate_interactions_and_noncanonical_csr() -> None:
 
     for cls, kwargs in [
         (rusket.ALS, {"factors": 4, "iterations": 5, "seed": 42}),
+        (rusket.eALS, {"factors": 4, "iterations": 5, "seed": 42}),
+        (rusket.BPR, {"factors": 4, "iterations": 5, "seed": 42}),
         (rusket.EASE, {"regularization": 1.0}),
         (rusket.RP3Beta, {"alpha": 0.8, "beta": 0.4}),
-        (rusket.ItemKNN, {"k": 3}),
+        (rusket.ItemKNN, {"method": "bm25", "k": 3}),
+        (rusket.UserKNN, {"method": "bm25", "k": 3}),
+        (rusket.ELSA, {"factors": 2, "iterations": 5, "seed": 42}),
+        (rusket.SANSA, {"l2": 1.0, "density": 1.0, "target_nnz_per_row": 6}),
+        (rusket.GFCF, {"factors": 2, "alpha": 0.5, "seed": 42}),
         (rusket.LightFM, {"factors": 4, "epochs": 10, "seed": 42}),
     ]:
         m1 = cls(**kwargs).fit(canonical)
-        m2 = cls(**kwargs).fit(sp.coo_matrix((vals, (rows, cols)), shape=(4, 6)).tocsr())
+        raw_csr = sp.coo_matrix((vals, (rows, cols)), shape=(4, 6)).tocsr()
+        raw_csr._has_canonical_format = False
+        orig_data = raw_csr.data.copy()
+        orig_indices = raw_csr.indices.copy()
+        orig_indptr = raw_csr.indptr.copy()
+        m2 = cls(**kwargs).fit(raw_csr)
+        np.testing.assert_array_equal(raw_csr.data, orig_data)
+        np.testing.assert_array_equal(raw_csr.indices, orig_indices)
+        np.testing.assert_array_equal(raw_csr.indptr, orig_indptr)
         ids1, s1 = m1.recommend_items(0, n=3, exclude_seen=True)
         ids2, s2 = m2.recommend_items(0, n=3, exclude_seen=True)
         assert list(ids1) == list(ids2)

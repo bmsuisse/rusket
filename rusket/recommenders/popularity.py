@@ -119,6 +119,8 @@ class PopularityRecommender(ImplicitRecommender):
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
 
+        from .._internal._validation import top_n_finite
+
         scores = self._item_scores.copy()
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
@@ -127,8 +129,7 @@ class PopularityRecommender(ImplicitRecommender):
             seen = self._fit_indices[start:end]
             scores[seen] = -np.inf
 
-        top_n = np.argsort(scores)[::-1][:n]
-        return top_n.astype(np.intp), scores[top_n].astype(np.float32)
+        return top_n_finite(scores, n, index_dtype=np.intp)
 
     # ── helpers ────────────────────────────────────────────────────────
 

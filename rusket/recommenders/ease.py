@@ -121,15 +121,15 @@ class EASE(ImplicitRecommender):
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
+        from .._internal._validation import canonicalize_csr
+
         if sp.issparse(interactions):
-            csr = sp.csr_matrix(interactions, dtype=np.float32)
+            csr = canonicalize_csr(interactions, dtype=np.float32)
         elif isinstance(interactions, np.ndarray):
             csr = sp.csr_matrix(interactions.astype(np.float32))
+            csr.eliminate_zeros()
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        if not isinstance(csr, sp.csr_matrix):
-            csr = csr.tocsr()
 
         n_users, n_items = typing.cast(tuple[int, int], csr.shape)
 
@@ -218,8 +218,9 @@ class EASE(ImplicitRecommender):
                 ).ravel()
                 if exclude_seen:
                     scores[user_indices] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                return top_n.astype(np.int32), scores[top_n].astype(np.float32)
+                from .._internal._validation import top_n_finite
+
+                return top_n_finite(scores, n, index_dtype=np.int32)
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
             exc_indptr = self._fit_indptr

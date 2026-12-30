@@ -235,8 +235,9 @@ class SVD(ImplicitRecommender):
                     indptr = self._interactions.indptr
                     seen = self._interactions.indices[indptr[user_id] : indptr[user_id + 1]]
                     scores[seen] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                return top_n.astype(np.int32), scores[top_n].astype(np.float32)
+                from .._internal._validation import top_n_finite
+
+                return top_n_finite(scores, n, index_dtype=np.int32)
 
         if exclude_seen and self._interactions is not None:
             indptr = np.asarray(self._interactions.indptr, dtype=np.int64)
