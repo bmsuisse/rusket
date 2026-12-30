@@ -249,9 +249,9 @@ class SVD(ImplicitRecommender):
                     elif fit_indptr is not None and fit_indices is not None:
                         seen = fit_indices[fit_indptr[user_id] : fit_indptr[user_id + 1]]
                         scores[seen] = -np.inf
-                top_n = np.argsort(scores)[::-1][:n]
-                top_n = top_n[np.isfinite(scores[top_n])]
-                return top_n.astype(np.int32), scores[top_n].astype(np.float32)
+                from .._internal._validation import top_n_finite
+
+                return top_n_finite(scores, n, index_dtype=np.int32)
 
         interactions = getattr(self, "_interactions", None)
         fit_indptr = getattr(self, "_fit_indptr", None)

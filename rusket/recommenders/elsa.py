@@ -92,16 +92,15 @@ class ELSA(ImplicitRecommender):
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
+        from .._internal._validation import canonicalize_csr
+
         if sp.issparse(interactions):
-            csr = sp.csr_matrix(interactions, dtype=np.float32)
+            csr = canonicalize_csr(interactions, dtype=np.float32)
         elif isinstance(interactions, np.ndarray):
             csr = sp.csr_matrix(interactions.astype(np.float32))
+            csr.eliminate_zeros()
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        if not isinstance(csr, sp.csr_matrix):
-            csr = csr.tocsr()
-        csr.eliminate_zeros()
 
         n_users, n_items = typing.cast(tuple[int, int], csr.shape)
         indptr = np.asarray(csr.indptr, dtype=np.int64)

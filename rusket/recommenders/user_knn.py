@@ -101,10 +101,9 @@ class UserKNN(ImplicitRecommender):
         import numpy as np
         import scipy.sparse as sp
 
-        if not sp.isspmatrix_csr(interactions):
-            interactions = sp.csr_matrix(interactions) if not hasattr(interactions, "tocsr") else interactions.tocsr()
+        from .._internal._validation import canonicalize_csr
 
-        interactions.eliminate_zeros()
+        interactions = canonicalize_csr(interactions)
 
         # Apply weighting
         if self.method == "bm25":

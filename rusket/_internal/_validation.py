@@ -1,10 +1,72 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import pandas as pd
+
+
+def canonicalize_csr(
+    interactions: Any,
+    *,
+    dtype: Any = None,
+    nnz_limit: int = 1_000_000_000,
+) -> Any:
+    """Return a canonical CSR matrix without mutating the caller's matrix.
+
+    For matrices with ``nnz < nnz_limit``, sums duplicate ``(row, col)``
+    entries (which also sorts column indices) and eliminates explicit zeros.
+    Copies before mutating if ``interactions`` is already a CSR matrix.
+    """
+    import numpy as np
+
+    if getattr(interactions, "format", None) == "csr":
+        csr = interactions
+    elif hasattr(interactions, "tocsr"):
+        csr = interactions.tocsr()
+    else:
+        import scipy.sparse as sp
+
+        csr = sp.csr_matrix(interactions)
+    copied = csr is not interactions
+
+    if dtype is not None and csr.dtype != dtype:
+        csr = csr.astype(dtype, copy=True)
+        copied = True
+
+    if csr.nnz < nnz_limit:
+        needs_sum = not csr.has_canonical_format
+        needs_zero = bool(csr.data.size > 0 and np.any(csr.data == 0))
+        if needs_sum or needs_zero:
+            if not copied:
+                csr = csr.copy()
+            if needs_sum:
+                csr.sum_duplicates()
+            if needs_zero or (needs_sum and csr.data.size > 0 and np.any(csr.data == 0)):
+                csr.eliminate_zeros()
+
+    return csr
+
+
+def top_n_finite(scores: Any, n: int, *, index_dtype: Any) -> tuple[Any, Any]:
+    """Return top-``n`` finite entries from 1-D ``scores`` sorted descending.
+
+    Breaks ties by ascending index and returns empty arrays when ``n <= 0`` or
+    no finite entries remain (for example when all items were masked to ``-inf``).
+    """
+    import numpy as np
+
+    if n <= 0 or scores.size == 0:
+        return np.array([], dtype=index_dtype), np.array([], dtype=np.float32)
+
+    valid = np.flatnonzero(np.isfinite(scores))
+    if valid.size == 0:
+        return np.array([], dtype=index_dtype), np.array([], dtype=np.float32)
+
+    order = np.argsort(-scores[valid], kind="stable")[:n]
+    top_n = valid[order]
+    return top_n.astype(index_dtype), scores[top_n].astype(np.float32)
 
 
 def valid_input_check(df: pd.DataFrame, null_values: bool = False) -> None:
