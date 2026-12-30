@@ -94,7 +94,7 @@ class GRU4Rec(SequentialRecommender):
         self._item_map: dict[Any, int] = {}
         self._rev_item_map: list[Any] = []
         self._user_map: dict[Any, int] = {}  # 1-based; 0 = unknown
-        self._user_labels: list[Any] = []
+        self._user_labels: list[Any] | None = []
         self._context_map: dict[Any, int] = {}  # 1-based; 0 = unknown/missing
         self._context_labels: list[Any] = []
         self._pending_sequences: list[list[Any]] | None = None
@@ -111,7 +111,7 @@ class GRU4Rec(SequentialRecommender):
         )
 
     @classmethod
-    def from_transactions(  # type: ignore[override]
+    def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
         data: Any,
         transaction_col: str | None = None,

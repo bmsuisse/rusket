@@ -256,13 +256,15 @@ def _save_portable(instance: Any, path: Path) -> None:
 
     tensor_file = "tensors.safetensors"
     try:
-        from safetensors.numpy import save_file as _st_save  # type: ignore[import-not-found]
+        import importlib
 
-        _st_save(tensors, str(path / tensor_file))
+        st_np = importlib.import_module("safetensors.numpy")
+        st_np.save_file(tensors, str(path / tensor_file))
         tensor_format = "safetensors"
     except ImportError:
         tensor_file = "tensors.npz"
-        np.savez(path / tensor_file, **tensors)  # type: ignore[arg-type]
+        savez_kwargs: dict[str, Any] = dict(tensors)
+        np.savez(path / tensor_file, **savez_kwargs)
         tensor_format = "npz"
 
     manifest = {
@@ -298,9 +300,10 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
     loaded_tensors: dict[str, Any] = {}
     if tensor_path.is_file():
         if tensor_format == "safetensors":
-            from safetensors.numpy import load_file as _st_load  # type: ignore[import-not-found]
+            import importlib
 
-            loaded_tensors.update(_st_load(str(tensor_path)))
+            st_np = importlib.import_module("safetensors.numpy")
+            loaded_tensors.update(st_np.load_file(str(tensor_path)))
         else:
             with np.load(tensor_path, allow_pickle=False) as npz:
                 for k in npz.files:

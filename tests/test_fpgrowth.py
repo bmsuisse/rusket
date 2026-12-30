@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import unittest
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -19,22 +20,22 @@ from rusket import fpgrowth
 
 
 class TestEdgeCases(unittest.TestCase, FPTestEdgeCases):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEdgeCases.setUp(self, fpgrowth)
 
 
 class TestErrors(unittest.TestCase, FPTestErrors):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestErrors.setUp(self, fpgrowth)
 
 
 class TestEx1(unittest.TestCase, FPTestEx1All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx1All.setUp(self, fpgrowth)
 
 
 class TestEx1BoolInput(unittest.TestCase, FPTestEx1All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         one_ary = np.array(
             [
                 [False, False, False, True, False, True, True, True, True, False, True],
@@ -84,12 +85,12 @@ class TestEx1BoolInput(unittest.TestCase, FPTestEx1All):
 
 
 class TestEx2(unittest.TestCase, FPTestEx2All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx2All.setUp(self, fpgrowth)
 
 
 class TestEx3(unittest.TestCase, FPTestEx3All):
-    def setUp(self) -> None:  # type: ignore[override]
+    def setUp(self) -> None:  # ty: ignore[incompatible-method-override]
         FPTestEx3All.setUp(self, fpgrowth)
 
 
@@ -127,7 +128,7 @@ def test_fpgrowth_completes_within_5_seconds() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _to_dataframe(transactions: list[list[str | int]]) -> pd.DataFrame:
+def _to_dataframe(transactions: Sequence[Sequence[str | int]]) -> pd.DataFrame:
     # Convert a list of transactions to a boolean one-hot encoded DataFrame
     items = sorted({item for t in transactions for item in t})
     data = [{item: (item in t) for item in items} for t in transactions]
@@ -179,7 +180,7 @@ def test_spark_mllib_fpgrowth_int() -> None:
         [1, 3],
         [1, 7],
     ]
-    df = _to_dataframe(transactions)  # type: ignore
+    df = _to_dataframe(transactions)
 
     # min_support = 0.9 -> 0 itemsets
     res6 = fpgrowth(df, min_support=0.9, use_colnames=True)
@@ -227,7 +228,7 @@ def test_rust_fpgrowth_compat() -> None:
         ["a", "c", "e", "g"],
         ["i"],
     ]
-    df = _to_dataframe(transactions)  # type: ignore
+    df = _to_dataframe(transactions)
 
     # test cases: (minimum_support, frequent_patterns_num)
     test_cases = [

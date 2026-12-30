@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 
@@ -100,7 +100,7 @@ class SVD(ImplicitRecommender):
         try:
             import scipy.sparse as sp
         except ImportError:
-            sp = None  # type: ignore
+            sp = None
 
         csr = None
 
@@ -117,13 +117,13 @@ class SVD(ImplicitRecommender):
 
                 pd = import_optional_dependency("pandas")
             except ImportError:
-                pd = None  # type: ignore
+                pd = None
             try:
                 from rusket._internal._dependencies import import_optional_dependency
 
                 pl = import_optional_dependency("polars")
             except ImportError:
-                pl = None  # type: ignore
+                pl = None
 
             if pd is not None and isinstance(interactions, pd.DataFrame):
                 if sp is None:
@@ -162,7 +162,7 @@ class SVD(ImplicitRecommender):
         indices = np.asarray(csr.indices, dtype=np.int32)
         data = np.asarray(csr.data, dtype=np.float32)
 
-        uf, itf, ub, ib, gm = _rust.svd_fit(  # type: ignore
+        uf, itf, ub, ib, gm = _rust.svd_fit(
             indptr,
             indices,
             data,
@@ -266,7 +266,7 @@ class SVD(ImplicitRecommender):
             indptr = np.zeros(self._n_users + 1, dtype=np.int64)
             indices = np.array([], dtype=np.int32)
 
-        return _rust.svd_recommend_items(  # type: ignore
+        return _rust.svd_recommend_items(
             self._user_factors_flat,  # type: ignore
             self._item_factors_flat,  # type: ignore
             self._user_biases_f32,  # type: ignore
@@ -345,7 +345,7 @@ class SVD(ImplicitRecommender):
             indptr = np.zeros(n_users + 1, dtype=np.int64)
             indices = np.array([], dtype=np.int32)
 
-        u_ids, i_ids, scores = _rust.svd_recommend_all(  # type: ignore
+        u_ids, i_ids, scores = _rust.svd_recommend_all(
             self._user_factors_flat,  # type: ignore
             self._item_factors_flat,  # type: ignore
             self._user_biases_f32,  # type: ignore
@@ -397,7 +397,7 @@ class SVD(ImplicitRecommender):
         if item_id < 0 or item_id >= self._n_items:
             raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
 
-        return _rust.svd_recommend_users(  # type: ignore
+        return _rust.svd_recommend_users(
             self._user_factors_flat,  # type: ignore
             self._item_factors_flat,  # type: ignore
             self._user_biases_f32,  # type: ignore
@@ -441,6 +441,10 @@ class SVD(ImplicitRecommender):
     def fitted(self) -> bool:
         """Whether the model has been fitted."""
         return self._fitted
+
+    @fitted.setter
+    def fitted(self, value: bool) -> None:
+        self._fitted = bool(value)
 
     def _check_fitted(self) -> None:
         if not self._fitted:

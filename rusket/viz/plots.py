@@ -16,7 +16,7 @@ def to_networkx(
     source_col: str = "antecedents",
     target_col: str = "consequents",
     edge_attr: str = "lift",
-) -> networkx.DiGraph:  # type: ignore
+) -> networkx.DiGraph:
     """Convert a Rusket association rules DataFrame into a NetworkX Directed Graph.
 
     Nodes represent individual items. Directed edges represent rules
@@ -143,8 +143,10 @@ def to_networkxr(
     >>> import rusket
     >>> G = rusket.viz.to_networkxr(rules, edge_attr="lift")
     """
+    import importlib
+
     try:
-        import networkxr as nxr  # type: ignore[import-not-found]
+        nxr = importlib.import_module("networkxr")
     except ImportError as err:
         raise ImportError(
             "The 'networkxr' library is required to use `to_networkxr()`. "
@@ -211,7 +213,7 @@ def compute_pca_3d(data: np.ndarray) -> np.ndarray:
     """
     from .pca import pca3
 
-    return pca3(data)  # type: ignore[return-value]
+    return pca3(data).data
 
 
 def visualize_latent_space(
@@ -351,7 +353,7 @@ def plot_pca(
     >>> fig = rusket.viz.plot_pca(coords, title="My embedding")
     """
     try:
-        import plotly.express as px  # type: ignore
+        import plotly.express as px
     except ImportError as err:
         raise ImportError(
             "The 'plotly' library is required to use `plot_pca()`. "

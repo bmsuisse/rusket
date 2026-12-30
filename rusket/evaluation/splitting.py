@@ -69,7 +69,7 @@ def train_test_split(
         effective_seed = int(seed)
 
     dummy_ids = np.zeros(len(df), dtype=np.int32)
-    train_idx, test_idx = _rusket.train_test_split(list(dummy_ids), test_size, effective_seed)  # type: ignore
+    train_idx, test_idx = _rusket.train_test_split(list(dummy_ids), test_size, effective_seed)
 
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 
@@ -128,7 +128,7 @@ def leave_one_out_split(
         except ValueError as e:
             raise ValueError(f"Column {timestamp_col} must be numeric float to use leave_one_out_split.") from e
 
-    train_idx, test_idx = _rusket.leave_one_out(list(user_ids), list(item_ids), timestamps, int(seed))  # type: ignore
+    train_idx, test_idx = _rusket.leave_one_out(list(user_ids), list(item_ids), timestamps, int(seed))
 
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 

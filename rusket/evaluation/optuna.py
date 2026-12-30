@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -46,16 +47,30 @@ class OptunaSearchSpace:
     high: Any = None
     choices: list[Any] | None = None
     log: bool = False
-    step: int | float | None = None
+    step: builtins.int | builtins.float | None = None
 
     @classmethod
-    def int(cls, name: str, low: int, high: int, *, log: bool = False, step: int | None = None) -> OptunaSearchSpace:
+    def int(
+        cls,
+        name: str,
+        low: builtins.int,
+        high: builtins.int,
+        *,
+        log: bool = False,
+        step: builtins.int | None = None,
+    ) -> OptunaSearchSpace:
         """Integer parameter."""
         return cls(name=name, kind="int", low=low, high=high, log=log, step=step)
 
     @classmethod
     def float(
-        cls, name: str, low: float, high: float, *, log: bool = False, step: float | None = None
+        cls,
+        name: str,
+        low: builtins.float,
+        high: builtins.float,
+        *,
+        log: bool = False,
+        step: builtins.float | None = None,
     ) -> OptunaSearchSpace:
         """Float parameter."""
         return cls(name=name, kind="float", low=low, high=high, log=log, step=step)
@@ -67,7 +82,7 @@ class OptunaSearchSpace:
 
 
 def optuna_optimize(
-    model_class: type,
+    model_class: type[Any],
     df: pd.DataFrame,
     user_col: str,
     item_col: str,

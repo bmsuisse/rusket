@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import pandas as pd
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from .._internal._compat import to_dataframe
 from ..model import Miner
 from ..model._base import _reject_unknown_kwargs
@@ -139,7 +139,7 @@ class PrefixSpan(Miner):
             indptr = np.array(indptr_list, dtype=np.uintp)
             indices = np.array(indices_list, dtype=np.uint32)
 
-        supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_supp), max_len)  # type: ignore
+        supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_supp), max_len)
 
         if self.item_mapping is not None:
             mapped_patterns = []
@@ -162,7 +162,7 @@ class PrefixSpan(Miner):
         return res
 
     @classmethod
-    def mine_grouped(
+    def mine_grouped(  # ty: ignore[incompatible-method-override]
         cls,
         df: Any,
         group_col: str,
@@ -261,7 +261,7 @@ def prefixspan(
     if isinstance(min_support, float):
         min_support = max(1, int(min_support * len(sequences)))
 
-    supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_support), max_len)  # type: ignore
+    supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_support), max_len)
 
     return (
         pd.DataFrame(

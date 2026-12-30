@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -160,7 +160,7 @@ _SEQ_CLASSES = [FPMC, SASRec, BERT4Rec, GRU4Rec, NextItemTransition, CoVisitatio
 
 
 @pytest.mark.parametrize("miner_cls", _FREQ_MINERS, ids=lambda c: c.__name__)
-def test_freq_miner_rejects_unknown_kwargs(miner_cls: type) -> None:
+def test_freq_miner_rejects_unknown_kwargs(miner_cls: type[Any]) -> None:
     with pytest.raises(TypeError, match="min_suport"):
         miner_cls(_ONEHOT_PD, min_suport=0.5)
     with pytest.raises(TypeError, match="min_suport"):
@@ -205,7 +205,7 @@ def test_prefixspan_and_hupm_reject_unknown_kwargs() -> None:
     _IMPLICIT_SPECS,
     ids=lambda x: x.__name__ if isinstance(x, type) else "",
 )
-def test_implicit_recommender_rejects_unknown_kwargs(cls: type, base_kw: dict[str, Any]) -> None:
+def test_implicit_recommender_rejects_unknown_kwargs(cls: type[Any], base_kw: dict[str, Any]) -> None:
     with pytest.raises(TypeError, match="bogus_param"):
         cls(**base_kw, bogus_param=123)
     with pytest.raises(TypeError, match="bogus_param"):
@@ -213,7 +213,7 @@ def test_implicit_recommender_rejects_unknown_kwargs(cls: type, base_kw: dict[st
 
 
 @pytest.mark.parametrize("cls", _SEQ_CLASSES + [FM, ContentBased], ids=lambda c: c.__name__)
-def test_sequential_and_standalone_reject_unknown_kwargs(cls: type) -> None:
+def test_sequential_and_standalone_reject_unknown_kwargs(cls: type[Any]) -> None:
     with pytest.raises(TypeError, match="bogus_param"):
         cls(bogus_param=123)
     if cls in _SEQ_CLASSES:
@@ -237,7 +237,7 @@ def test_freq_miner_validates_min_support_and_max_len(miner_cls: type, bad_suppo
 
 @pytest.mark.parametrize("miner_cls", _FREQ_MINERS, ids=lambda c: c.__name__)
 @pytest.mark.parametrize("input_kind", ["pandas", "polars", "pyarrow", "numpy", "csr", "txn_pd", "txn_pl", "txn_list"])
-def test_freq_miner_input_type_matrix(miner_cls: type, input_kind: str) -> None:
+def test_freq_miner_input_type_matrix(miner_cls: type[Any], input_kind: str) -> None:
     if input_kind == "pandas":
         m = miner_cls(_ONEHOT_PD, min_support=0.5)
     elif input_kind == "polars":
@@ -289,7 +289,7 @@ def test_transactions_handles_over_128_duplicates_without_int8_overflow() -> Non
 
 def test_prefixspan_and_fpminer_validation_edge_cases() -> None:
     # 2-tuple of Python lists must not be misread as CSR arrays
-    ps = PrefixSpan(([1, 2], [2, 3]), min_support=1)  # type: ignore[arg-type]
+    ps = PrefixSpan(cast(Any, ([1, 2], [2, 3])), min_support=1)
     assert len(ps.mine()) > 0
     # Float min_support uses ceil (0.5 of 3 = 2, not 1)
     ps3 = PrefixSpan([[1, 2], [2, 3], [1]], min_support=0.5)
@@ -319,7 +319,7 @@ def test_prefixspan_and_fpminer_validation_edge_cases() -> None:
 @pytest.mark.parametrize(
     "input_kind", ["csr", "numpy", "pandas_str", "pandas_int", "polars_str", "polars_int", "arrow", "duckdb"]
 )
-def test_implicit_recommender_input_type_matrix(cls: type, base_kw: dict[str, Any], input_kind: str) -> None:
+def test_implicit_recommender_input_type_matrix(cls: type[Any], base_kw: dict[str, Any], input_kind: str) -> None:
     if input_kind == "csr":
         model = cls(**base_kw).fit(_CSR)
     elif input_kind == "numpy":
@@ -392,7 +392,7 @@ def test_user_knn_cosine_normalizes_rows_not_columns() -> None:
 
 @pytest.mark.parametrize("cls", _SEQ_CLASSES, ids=lambda c: c.__name__)
 @pytest.mark.parametrize("input_kind", ["pandas_str", "pandas_int", "polars_str", "arrow", "duckdb"])
-def test_sequential_input_type_matrix(cls: type, input_kind: str) -> None:
+def test_sequential_input_type_matrix(cls: type[Any], input_kind: str) -> None:
     extra: dict[str, Any] = {}
     if cls in (SASRec, BERT4Rec):
         extra = {"factors": 8, "iterations": 1, "seed": 42}

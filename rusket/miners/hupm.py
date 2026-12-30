@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import pandas as pd
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from .._internal._compat import to_dataframe
 from ..model import Miner
 from ..model._base import _reject_unknown_kwargs
@@ -172,7 +172,7 @@ class HUPM(Miner):
         return res
 
     @classmethod
-    def mine_grouped(
+    def mine_grouped(  # ty: ignore[incompatible-method-override]
         cls,
         df: Any,
         group_col: str,

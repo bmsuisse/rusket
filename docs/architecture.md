@@ -138,7 +138,7 @@ BaseModel (ABC)
 | `verbose: int` | `0` = silent, `1+` = progress logs |
 | `seed: int` | Deterministic RNG seed (never `random_state`) |
 | `fitted: bool` | Set to `True` after `.fit()` or `.mine()` |
-| `export_item_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
+| `export_factors()` / `export_user_factors()` | Standardized factor export (Pandas, Polars, Spark) |
 | `timestamp_col` | Ordered timestamp column for `SequentialRecommender` (`FPMC`, `SASRec`, `BERT4Rec`) |
 
 ---
@@ -160,5 +160,5 @@ uv run maturin develop --release
 # Python tests, lint, and type checking
 uv run pytest tests/ -x -q
 uv run ruff check rusket/ tests/ examples/
-uv run basedpyright
+uv run ty check
 ```

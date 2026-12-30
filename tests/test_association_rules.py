@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -240,7 +242,7 @@ def test_with_empty_dataframe() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _to_dataframe(transactions: list[list[str]]) -> pd.DataFrame:
+def _to_dataframe(transactions: Sequence[Sequence[str]]) -> pd.DataFrame:
     items = sorted({item for t in transactions for item in t})
     data = [{item: (item in t) for item in items} for t in transactions]
     return pd.DataFrame(data)

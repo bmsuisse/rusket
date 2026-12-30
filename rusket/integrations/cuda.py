@@ -29,8 +29,10 @@ def _get_cuda_backend() -> tuple[str, Any]:
     (name, module) : tuple[str, module]
         ``("cupy", cupy)`` or ``("torch", torch)`` or raises ImportError.
     """
+    import importlib
+
     try:
-        import cupy  # type: ignore[import-untyped]
+        cupy = importlib.import_module("cupy")
 
         if cupy.cuda.runtime.getDeviceCount() > 0:
             return ("cupy", cupy)
@@ -38,7 +40,7 @@ def _get_cuda_backend() -> tuple[str, Any]:
         pass
 
     try:
-        import torch  # type: ignore[import-untyped]
+        torch = importlib.import_module("torch")
 
         if torch.cuda.is_available():
             return ("torch", torch)
@@ -418,7 +420,9 @@ def gpu_sparse_dense_matmul(
         Result of sparse @ dense.
     """
     if backend == "cupy":
-        import cupyx.scipy.sparse as cusp  # type: ignore[import-untyped]
+        import importlib
+
+        cusp = importlib.import_module("cupyx.scipy.sparse")
 
         sp_gpu = cusp.csr_matrix(
             (

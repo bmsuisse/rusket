@@ -27,7 +27,7 @@ def _to_sorted_tuples(df: pd.DataFrame) -> set[tuple[float, tuple]]:
             items = tuple(sorted(str(x) for x in items))
         else:
             items = tuple({str(items)})
-        result.add((round(float(row["support"]), 6), items))  # type: ignore
+        result.add((round(float(row["support"]), 6), items))
     return result
 
 
@@ -289,7 +289,7 @@ class TestFPMinerResultValidation:
         support_map: dict[frozenset, float] = {}
         for _, row in result.iterrows():
             items = frozenset(int(x) for x in row["itemsets"])
-            support_map[items] = float(row["support"])  # type: ignore
+            support_map[items] = float(row["support"])
 
         # Check: for every 2+ itemset, all subsets must have >= support
         for items, sup in support_map.items():

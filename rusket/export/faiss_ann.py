@@ -13,10 +13,10 @@ import numpy as np
 
 
 def _import_faiss() -> Any:
-    try:
-        import faiss  # type: ignore[import-untyped]
+    import importlib
 
-        return faiss
+    try:
+        return importlib.import_module("faiss")
     except ImportError as e:
         raise ImportError(
             "FAISS is required for this feature. Install it via:\n"

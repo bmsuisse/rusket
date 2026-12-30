@@ -24,6 +24,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         self._user_labels: list[Any] | None = None
         self._item_labels: list[Any] | None = None
         self.item_names: list[Any] | None = None
+        self._n_items: int = 0
 
     @classmethod
     def from_transactions(
@@ -56,7 +57,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         user_col = kwargs.pop("user_col", transaction_col)
         rating_col = kwargs.pop("rating_col", None)
         model = cls(verbose=verbose, **kwargs)
-        return model._prepare_transactions(data, user_col, item_col, rating_col)  # type: ignore[return-value]
+        return model._prepare_transactions(data, user_col, item_col, rating_col)
 
     def fit_transactions(
         self,
@@ -78,7 +79,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         user_col: str | None = None,
         item_col: str | None = None,
         rating_col: str | None = None,
-    ) -> ImplicitRecommender:
+    ) -> Self:
         """Prepare interaction matrix from a long-format DataFrame without fitting."""
         import numpy as np
         from scipy import sparse as sp
@@ -381,9 +382,10 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         external_id_rec = bool(getattr(self, "_external_id_recommend", False))
 
+        target_keys: list[tuple[Any, str]] = []
         if users is None:
             if external_id_rec and user_map is not None:
-                target_keys: list[tuple[Any, str]] = [(ext_u, str(ext_u)) for ext_u in user_map]
+                target_keys = [(ext_u, str(ext_u)) for ext_u in user_map]
             else:
                 target_keys = [
                     (
@@ -393,7 +395,6 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
                     for u_idx in range(n_users)
                 ]
         else:
-            target_keys = []
             for u in users:
                 u_py = to_python_scalar(u)
                 if external_id_rec and user_map is not None:
@@ -482,6 +483,7 @@ class SequentialRecommender(BaseModel, EmbeddingMixin):
         self._user_labels: list[Any] | None = None
         self._item_labels: list[Any] | None = None
         self.item_names: list[Any] | None = None
+        self._n_items: int = 0
 
     @classmethod
     def from_transactions(
@@ -489,10 +491,9 @@ class SequentialRecommender(BaseModel, EmbeddingMixin):
         data: Any,
         transaction_col: str | None = None,
         item_col: str | None = None,
-        timestamp_col: str | None = None,
         verbose: int = 0,
         **kwargs: Any,
-    ) -> SequentialRecommender:
+    ) -> Self:
         raise NotImplementedError("from_transactions not yet implemented for SequentialRecommender")
 
     @property

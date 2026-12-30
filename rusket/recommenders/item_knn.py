@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     import numpy as np
     import scipy.sparse as sp
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 
@@ -257,6 +257,7 @@ class ItemKNN(ImplicitRecommender):
             ``(item_ids, scores)`` sorted by descending score.
         """
         self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
 
         import numpy as np
 
@@ -290,10 +291,10 @@ class ItemKNN(ImplicitRecommender):
 
         # All arrays below were already cast to their exact Rust dtypes once in
         # fit() (or constructed with those dtypes above), so this is zero-copy.
-        ids, scores = _rust.itemknn_recommend_items(  # type: ignore[attr-defined]
-            self.w_indptr,  # type: ignore[union-attr]
-            self.w_indices,  # type: ignore[union-attr]
-            self.w_data,  # type: ignore[union-attr]
+        ids, scores = _rust.itemknn_recommend_items(
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
             fit_indptr,
             fit_indices,
             user_data,

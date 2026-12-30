@@ -137,7 +137,7 @@ def from_transactions(
         try:
             _pl = import_optional_dependency("polars")
             pl_df = _pl.from_arrow(typing.cast("Any", data))
-            pandas_df = typing.cast("Any", pl_df.to_pandas())
+            pandas_df = pl_df.to_pandas()
         except ImportError:
             pandas_df = typing.cast("Any", data).to_pandas()
         result_pd = _from_dataframe(
@@ -162,14 +162,15 @@ def from_transactions(
             valid_items = item_counts.filter(F.col("count") >= min_item_count).select(_itm_c)
             data = spark_df.join(valid_items, on=_itm_c, how="inner").select(*spark_df.columns)
 
-        if hasattr(data, "toArrow"):
+        spark_data: Any = data
+        if hasattr(spark_data, "toArrow"):
             from rusket._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
 
-            pandas_df = data.toArrow().to_pandas(types_mapper=pd.ArrowDtype)  # type: ignore[union-attr]
+            pandas_df = spark_data.toArrow().to_pandas(types_mapper=pd.ArrowDtype)
         else:
-            pandas_df = data.toPandas()  # type: ignore[union-attr]
+            pandas_df = spark_data.toPandas()
 
         result_pd = _from_dataframe(pandas_df, transaction_col, item_col, min_item_count=1, verbose=verbose)
         # Convert back via Arrow for efficiency
@@ -177,7 +178,7 @@ def from_transactions(
 
         _pa = import_optional_dependency("pyarrow")
 
-        spark = data.sparkSession  # type: ignore[union-attr]
+        spark = spark_data.sparkSession
         arrow_table = _pa.Table.from_pandas(result_pd.astype(bool))
         return spark.createDataFrame(arrow_table)
 
@@ -327,7 +328,7 @@ def from_ratings(
 
     if min_item_count > 1:
         raw_counts = pandas_df[i_col].value_counts()
-        valid_items_idx = typing.cast("Any", raw_counts[raw_counts >= min_item_count].index)
+        valid_items_idx = raw_counts[raw_counts >= min_item_count].index
         pandas_df = pandas_df.loc[pandas_df[i_col].isin(valid_items_idx)]
 
     if pandas_df.empty:
@@ -360,7 +361,8 @@ def from_ratings(
         return _pl.from_pandas(result_pd)
     if df_type == "spark":
         _pa = import_optional_dependency("pyarrow")
-        return data.sparkSession.createDataFrame(_pa.Table.from_pandas(result_pd))  # type: ignore[union-attr]
+        spark_data: Any = data
+        return spark_data.sparkSession.createDataFrame(_pa.Table.from_pandas(result_pd))
     return result_pd
 
 
@@ -557,7 +559,7 @@ def _from_dataframe(
             print(f"[{time.strftime('%X')}] Pandas: Filtering items with < {min_item_count} occurrences...")
         raw_counts = df[itm_col].value_counts()
         counts: Any = raw_counts
-        valid_items_idx = typing.cast("Any", counts[counts >= min_item_count].index)
+        valid_items_idx = counts[counts >= min_item_count].index
         df = df.loc[df[itm_col].isin(list(valid_items_idx))]
 
     valid_mask = df[txn_col].notna() & df[itm_col].notna()
@@ -689,7 +691,7 @@ def from_transactions_csr(
     if detect_dataframe_type(data) == "polars":
         data = data.to_pandas()  # type: ignore[union-attr]
 
-    df = typing.cast("pd.DataFrame", data)
+    df = data
     cols = list(df.columns)
     txn_col = transaction_col or str(cols[0])
     itm_col = item_col or str(cols[1])

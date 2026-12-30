@@ -137,24 +137,39 @@ orders = pd.DataFrame({
 model = FPGrowth.from_transactions(orders, transaction_col="order_id", item_col="sku", min_support=0.3)
 freq = model.mine(use_colnames=True)
 rules = model.association_rules(metric="confidence", min_threshold=0.6)
-suggestions = model.recommend_items(["HDPHONES"], n=3)
+suggestions = model.recommend_for_cart(["HDPHONES"], n=3)
 ```
 
 ### Collaborative Filtering (ALS / EASE / LightFM)
 
 ```python
+import numpy as np
+import pandas as pd
+from scipy import sparse as sp
 from rusket import ALS, EASE, LightFM
 
-als = ALS(factors=64, iterations=15, alpha=40.0).from_transactions(
-    plays, user_col="user_id", item_col="track_id", rating_col="plays"
+plays = pd.DataFrame({
+    "user_id": [101, 101, 102, 102, 103, 103],
+    "track_id": ["t1", "t2", "t2", "t3", "t1", "t3"],
+    "plays": [5.0, 2.0, 4.0, 1.0, 3.0, 6.0],
+})
+als = ALS.from_transactions(
+    plays, user_col="user_id", item_col="track_id", rating_col="plays",
+    factors=16, iterations=15, alpha=40.0, seed=42,
 ).fit()
-tracks, scores = als.recommend_items(user_id=101, n=10, exclude_seen=True)
+tracks, scores = als.recommend_items(user_id=0, n=2, exclude_seen=True)
+
+user_item_csr = sp.csr_matrix(
+    np.array([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 1]], dtype=np.float32)
+)
+user_feats = sp.eye(3, format="csr", dtype=np.float32)
+item_feats = sp.eye(4, format="csr", dtype=np.float32)
 
 # EASE with relaxed diagonal (RDLAE) or content prior (FEASE)
 ease = EASE(regularization=500.0).fit(user_item_csr)
 
 # Hybrid side-feature LightFM with WARP loss (supports unseen users)
-lfm = LightFM(no_components=32, loss="warp", epochs=20).fit(
+lfm = LightFM(factors=16, loss="warp", epochs=20, seed=42).fit(
     user_item_csr, user_features=user_feats, item_features=item_feats
 )
 ```
@@ -165,7 +180,18 @@ lfm = LightFM(no_components=32, loss="warp", epochs=20).fit(
 import duckdb
 import rusket
 
-con = duckdb.connect("retail.duckdb")
+con = duckdb.connect()
+con.execute("""
+    CREATE TABLE orders (user_id VARCHAR, item_id VARCHAR, weight DOUBLE);
+    INSERT INTO orders VALUES
+        ('u1', 'milk', 1.0), ('u1', 'bread', 1.0),
+        ('u2', 'bread', 1.0), ('u2', 'butter', 1.0),
+        ('u3', 'milk', 1.0), ('u3', 'eggs', 1.0);
+    CREATE TABLE products (item_id VARCHAR, category VARCHAR);
+    INSERT INTO products VALUES
+        ('milk', 'dairy'), ('bread', 'bakery'),
+        ('butter', 'dairy'), ('eggs', 'dairy');
+""")
 
 # 1. Stream SQL results straight into Rust (zero-copy Arrow PyCapsule)
 model = rusket.RP3Beta.from_transactions(
@@ -176,7 +202,7 @@ model = rusket.RP3Beta.from_transactions(
 ).fit()
 
 # 2. Expose recommendations back as a zero-copy Arrow-compatible rusket.Table
-recs = model.recommend_table(n=5, exclude_seen=True)
+recs = model.recommend_table(n=2, exclude_seen=True)
 
 # 3. Query & JOIN directly in DuckDB SQL
 con.sql("""
@@ -192,24 +218,33 @@ con.sql("""
 
 ```python
 import numpy as np
+import pandas as pd
 from rusket import FPMiner
+
+dataset = [
+    pd.DataFrame({"txn_id": [0, 0, 1, 1], "item_id": [0, 1, 0, 2]}),
+    pd.DataFrame({"txn_id": [2, 2, 3, 3], "item_id": [0, 1, 1, 2]}),
+]
 
 miner = FPMiner(n_items=5_000)
 for chunk in dataset:
     miner.add_chunk(chunk["txn_id"].to_numpy(np.int64), chunk["item_id"].to_numpy(np.int32))
-freq = miner.mine(min_support=0.001, max_len=3)
+freq = miner.mine(min_support=0.5, max_len=3)
 ```
 
 ### Zero-Dependency ONNX Export & Serving
 
 ```python
+import numpy as np
+from scipy import sparse as sp
 import rusket
 
-als = rusket.ALS(factors=64, iterations=15, use_biases=True).fit(csr)
+csr = sp.csr_matrix(np.array([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 1]], dtype=np.float32))
+als = rusket.ALS(factors=8, iterations=15, use_biases=True, seed=42).fit(csr)
 als.export_onnx("als.onnx")  # Pure-Rust opset-17 protobuf encoder; zero external deps
 
 # Optional lazy runtime serving (`pip install "rusket[onnx]"`)
-sess = rusket.OnnxSession("als.onnx")
+# sess = rusket.OnnxSession("als.onnx")
 ```
 
 ### Distributed Spark / Databricks
@@ -299,7 +334,7 @@ uv run maturin develop --release
 
 # Test, type-check & lint Python layer
 uv run pytest tests/ -x -q
-uv run basedpyright
+uv run ty check
 uv run ruff check rusket/ tests/ examples/
 
 # Pure-Rust core check & tests

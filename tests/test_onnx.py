@@ -63,7 +63,7 @@ def test_mf_family_onnx_parity(tmp_path: Path) -> None:
                 expected = expected + np.asarray(ib)[None, :]
             if gb is not None:
                 expected = expected + float(gb)
-            elif name == "svd":
+            elif isinstance(model, rusket.SVD):
                 expected = expected + float(model._global_mean)
 
             np.testing.assert_allclose(onnx_scores, expected, rtol=1e-4, atol=1e-5, err_msg=f"mismatch in {name}")

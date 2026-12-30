@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     import numpy as np
     import pandas as pd
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import ImplicitRecommender
 
 
@@ -128,7 +128,7 @@ class RuleBasedRecommender(ImplicitRecommender):
 
         elif isinstance(self.rules_input, _pd.DataFrame):
             # Format: DataFrame with antecedent, consequent, and optional score
-            for row in self.rules_input.itertuples(index=False):  # type: ignore
+            for row in self.rules_input.itertuples(index=False):
                 row_dict = row._asdict()  # type: ignore[attr-defined]
                 src = row_dict[self.antecedent_col]
                 tgt = row_dict[self.consequent_col]

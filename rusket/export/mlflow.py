@@ -85,7 +85,7 @@ def _get_rusket_wrapper_cls() -> type:
     mlflow = import_optional_dependency("mlflow")
     import_optional_dependency("mlflow.pyfunc", "mlflow")
 
-    class _RusketWrapper(mlflow.pyfunc.PythonModel):  # type: ignore
+    class _RusketWrapper(mlflow.pyfunc.PythonModel):
         """PyFunc wrapper for rusket models."""
 
         def load_context(self, context: Any) -> None:
@@ -144,7 +144,7 @@ def _get_rusket_wrapper_cls() -> type:
                     rec_arg = u_key
 
                 try:
-                    items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)  # type: ignore
+                    items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)
                 except (ValueError, TypeError):
                     results.append({"user": u, "items": [], "scores": []})
                     continue
@@ -267,17 +267,20 @@ def _patch_fit(cls: type) -> None:
 
         return result
 
-    patched_fit._rusket_had_own_fit = _had_own_fit  # type: ignore[attr-defined]
-    cls.fit = patched_fit
+    patched_any: Any = patched_fit
+    patched_any._rusket_had_own_fit = _had_own_fit
+    cls_any: Any = cls
+    cls_any.fit = patched_fit
 
 
-def _unpatch_fit(cls: type) -> None:
+def _unpatch_fit(cls: type[Any]) -> None:
     """Restore the original ``fit`` method of a class."""
     if cls in _ORIG_FIT_METHODS:
         orig_fit = _ORIG_FIT_METHODS.pop(cls)
         cur_fit = cls.__dict__.get("fit")
         if getattr(cur_fit, "_rusket_had_own_fit", True):
-            cls.fit = orig_fit
+            cls_any: Any = cls
+            cls_any.fit = orig_fit
         else:
             delattr(cls, "fit")
 

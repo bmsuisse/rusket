@@ -87,8 +87,8 @@ def test_spark_als(spark_session) -> None:
     )
     model.fit()
 
-    assert model.fitted  # type: ignore
-    assert model.user_factors.shape[0] == 3  # type: ignore
+    assert model.fitted
+    assert model.user_factors.shape[0] == 3
     assert model.item_factors.shape[0] == 3
 
     recs, scores = model.recommend_items(user_id=0, n=2)
@@ -109,8 +109,8 @@ def test_spark_bpr(spark_session) -> None:
     model = BPR.from_transactions(spark_df, user_col="user_id", item_col="item_id", factors=4, iterations=3, seed=42)
     model.fit()
 
-    assert model.fitted  # type: ignore
-    assert model.user_factors.shape[0] == 3  # type: ignore
+    assert model.fitted
+    assert model.user_factors.shape[0] == 3
     assert model.item_factors.shape[0] == 3
 
     recs, scores = model.recommend_items(user_id=1, n=2)
@@ -175,7 +175,7 @@ def test_prefixspan_grouped(spark_session) -> None:
 
     import pyspark.sql
 
-    assert isinstance(result, pyspark.sql.DataFrame)  # type: ignore
+    assert isinstance(result, pyspark.sql.DataFrame)
 
     pd_result = result.toPandas()
 
@@ -217,7 +217,7 @@ def test_hupm_grouped(spark_session) -> None:
 
     import pyspark.sql
 
-    assert isinstance(result, pyspark.sql.DataFrame)  # type: ignore
+    assert isinstance(result, pyspark.sql.DataFrame)
 
     pd_result = result.toPandas()
 
@@ -262,7 +262,7 @@ def test_rules_grouped(spark_session) -> None:
 
     import pyspark.sql
 
-    assert isinstance(rules_df, pyspark.sql.DataFrame)  # type: ignore
+    assert isinstance(rules_df, pyspark.sql.DataFrame)
 
     pd_rules = rules_df.toPandas()
 
@@ -323,7 +323,7 @@ def test_recommend_batches(spark_session) -> None:
 
     import pyspark.sql
 
-    assert isinstance(result, pyspark.sql.DataFrame)  # type: ignore
+    assert isinstance(result, pyspark.sql.DataFrame)
 
     pd_result = result.toPandas()
 
@@ -371,7 +371,7 @@ def test_als_grouped(spark_session) -> None:
 
     import pyspark.sql
 
-    assert isinstance(result, pyspark.sql.DataFrame)  # type: ignore
+    assert isinstance(result, pyspark.sql.DataFrame)
 
     pd_result = result.toPandas()
 
@@ -385,7 +385,7 @@ def test_als_grouped(spark_session) -> None:
     # Check store A users
     store_a_res = pd_result[pd_result["store_id"] == "A"]
     assert len(store_a_res) == 2
-    user_1_recs = store_a_res[store_a_res["user_id"] == "1"].iloc[0]["recommended_items"]  # type: ignore
+    user_1_recs = store_a_res[store_a_res["user_id"] == "1"].iloc[0]["recommended_items"]
     assert len(user_1_recs) > 0
 
 

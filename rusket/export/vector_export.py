@@ -309,11 +309,12 @@ def _export_qdrant_multi(
     **_kw: Any,
 ) -> int:
     """Export named vectors to Qdrant (one vector space per embedding type)."""
-    from qdrant_client.models import (  # type: ignore[import-untyped]
-        Distance,
-        PointStruct,
-        VectorParams,
-    )
+    import importlib
+
+    qdrant_models = importlib.import_module("qdrant_client.models")
+    Distance = qdrant_models.Distance
+    PointStruct = qdrant_models.PointStruct
+    VectorParams = qdrant_models.VectorParams
 
     n = next(iter(named_vectors.values())).shape[0]
     dist_map = {"Dot": Distance.DOT, "Cosine": Distance.COSINE, "Euclid": Distance.EUCLID}
@@ -453,11 +454,12 @@ def _export_qdrant(
     distance: str = "Dot",
     **_kw: Any,
 ) -> int:
-    from qdrant_client.models import (  # type: ignore[import-untyped]
-        Distance,
-        PointStruct,
-        VectorParams,
-    )
+    import importlib
+
+    qdrant_models = importlib.import_module("qdrant_client.models")
+    Distance = qdrant_models.Distance
+    PointStruct = qdrant_models.PointStruct
+    VectorParams = qdrant_models.VectorParams
 
     n, d = factors.shape
     dist_map = {"Dot": Distance.DOT, "Cosine": Distance.COSINE, "Euclid": Distance.EUCLID}

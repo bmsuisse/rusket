@@ -78,7 +78,7 @@ def _make_transaction_df(
 
     # Generate boolean matrix vectorised — no Python loops
     matrix = rng.random((n_rows, n_cols)) < support
-    return pd.DataFrame(matrix.astype(bool), columns=products)  # type: ignore
+    return pd.DataFrame(matrix.astype(bool), columns=pd.Index(products))
 
 
 def _timed(fn, *args, **kwargs):
@@ -164,8 +164,14 @@ for label, n_rows, n_cols, min_sup in SIZES:
 
         # ── Output correctness check ─────────────────────────────────────
         our_result = fpgrowth(df, min_support=min_sup, use_colnames=True)
-        our_sets = {(round(irow.support, 6), tuple(irow.itemsets)) for irow in our_result.itertuples()}  # type: ignore[union-attr]
-        mlx_sets = {(round(irow.support, 6), tuple(irow.itemsets)) for irow in mlx_result.itertuples()}  # type: ignore[union-attr]
+        our_sets = {
+            (round(float(sup), 6), tuple(itms))
+            for sup, itms in zip(our_result["support"], our_result["itemsets"], strict=True)
+        }
+        mlx_sets = {
+            (round(float(sup), 6), tuple(itms))
+            for sup, itms in zip(mlx_result["support"], mlx_result["itemsets"], strict=True)
+        }
         match = our_sets == mlx_sets
         sym_diff = our_sets.symmetric_difference(mlx_sets)
         if match:
@@ -334,7 +340,7 @@ huge_rows = df_res[df_res["label"] == "HUGE"]
 if not huge_rows.empty:
     h = huge_rows.iloc[0]
     fig.add_annotation(
-        x=x_labels[int(huge_rows.index[0])],  # type: ignore
+        x=x_labels[int(huge_rows.index[0])],
         y=h["fpgrowth_time_s"],
         text=f"🚀 HUGE: {h['n_rows']:,} rows<br>{h['raw_mb']:.0f} MB input",
         showarrow=True,

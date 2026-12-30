@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .. import _rusket as _rust  # type: ignore
+from .. import _rusket as _rust
 from ..model import SequentialRecommender
 
 
@@ -315,7 +315,7 @@ class FPMC(SequentialRecommender):
         return self._viu
 
     @classmethod
-    def from_transactions(
+    def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
         data: Any,
         user_col: str | None = None,

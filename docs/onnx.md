@@ -42,6 +42,7 @@ model.export_onnx("als_copy.onnx")
 For large dense-graph models (`EASE`, `SANSA`, `RP3Beta`, `ItemKNN`, `CoVisitation`, `GFCF`), `export_onnx` checks the element count against `max_dense_elements` (default `250_000_000`) to prevent accidental out-of-memory spikes:
 
 ```python
+ease_model = rusket.EASE(regularization=10.0).fit(mat)
 rusket.export_onnx(ease_model, "ease.onnx", max_dense_elements=100_000_000)
 ```
 
