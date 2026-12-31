@@ -1739,11 +1739,13 @@
 <tr>
 <td style="text-align: left;"><strong>Neural Sequential</strong></td>
 <td style="text-align: left;"><code>GRU4Rec</code>, <code>SASRec</code>, <code>BERT4Rec</code></td>
-<td style="text-align: left;">Rust-resident neural sequence encoder → next-item logits</td>
+<td style="text-align: left;">Rust-resident neural sequence encoder → next-item logits (<code>GRU4Rec</code> adds 2D <code>context_ids [B, K]</code> for multi-slot contexts, optional <code>end_prob [B]</code> EOS output, and <code>quantize="int8"</code>)</td>
 </tr>
 </tbody>
 </table>
 <blockquote>
+<p>[!NOTE]
+<code>GRU4Rec</code> supports optional symmetric per-row INT8 weight export via <code>model.export_onnx("gru4rec_int8.onnx", quantize="int8")</code>, or automatically when exported from a quantized model returned by <code>model.quantize_int8()</code>. When <code>n_context_slots == 1</code>, <code>context_ids</code> stays 1D <code>[batch]</code> for backward compatibility; when <code>n_context_slots &gt; 1</code>, <code>context_ids</code> is 2D <code>[batch, n_context_slots]</code>.</p>
 <p>[!NOTE]
 <code>RP3Beta</code>, <code>SANSA</code>, <code>ItemKNN</code>, and <code>CoVisitation</code> store sparse CSR weights internally and are materialized to dense <code>float32</code> matrices during ONNX export. For very large catalogs, prefer low-rank models (<code>ALS</code>, <code>ELSA</code>, <code>LightFM</code>, <code>GRU4Rec</code>, <code>SASRec</code>).</p>
 </blockquote>
