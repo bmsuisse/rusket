@@ -385,7 +385,7 @@ def test_knn_covisit_lightgcn_hybrid_and_external_recommend() -> None:
 def test_mining_float_support_hupm_rules_transactions_and_negfin() -> None:
     # Exact float min_support=0.07 on n=100 (7/100 == 0.07, IEEE754 0.07*100 = 7.000000000000001).
     rows = [[1 if i < 7 else 0] for i in range(100)]
-    df100 = pd.DataFrame(rows, columns=["x"]).astype(bool)
+    df100 = pd.DataFrame(rows, columns=pd.Index(["x"])).astype(bool)
     res = rusket.fpgrowth(df100, min_support=0.07, use_colnames=True)
     assert len(res) == 1
     assert res.iloc[0]["support"] == pytest.approx(0.07)
@@ -434,7 +434,7 @@ def test_mining_float_support_hupm_rules_transactions_and_negfin() -> None:
     assert out_tx.iloc[0]["support"] == pytest.approx(2.0 / 3.0)
 
     # NegFIN max_len=2 emits len 1 and 2 only.
-    basket = pd.DataFrame([[True, True, True], [True, True, True]], columns=["a", "b", "c"])
+    basket = pd.DataFrame([[True, True, True], [True, True, True]], columns=pd.Index(["a", "b", "c"]))
     nf = rusket.mine(basket, min_support=0.5, max_len=2, method="negfin", use_colnames=True)
     assert max(len(s) for s in nf["itemsets"]) == 2
     assert min(len(s) for s in nf["itemsets"]) == 1
