@@ -118,7 +118,8 @@ class TestExportMultiVectors:
         client.index.assert_called_once_with("items")
         # Verify documents contain multi-embedder _vectors
         mock_index = client.index.return_value
-        docs = mock_index.add_documents.call_args[0][0]
+        docs = mock_index.update_documents.call_args[0][0]
+        mock_index.add_documents.assert_not_called()
         assert "_vectors" in docs[0]
         assert "cf" in docs[0]["_vectors"]
         assert "semantic" in docs[0]["_vectors"]

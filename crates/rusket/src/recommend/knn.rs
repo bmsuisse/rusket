@@ -2,12 +2,13 @@
 
 use std::cell::RefCell;
 
+use ahash::{AHashMap, AHashSet};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
-use crate::math::scoring::cmp_score_desc;
+use crate::math::scoring::{checked_csr_row, cmp_score_desc};
 
 type GramScratch = (Vec<f32>, Vec<bool>, Vec<u32>, Vec<u32>);
 
@@ -394,5 +395,312 @@ impl KnnModel {
         let ids = candidates.iter().map(|&(id, _)| id).collect();
         let vals = candidates.iter().map(|&(_, s)| s).collect();
         Ok((ids, vals))
+    }
+}
+
+fn validate_knn_csr_params(w_indptr: &[i64], n_items: usize, active_mask: Option<&[bool]>) -> Result<()> {
+    let expected = n_items
+        .checked_add(1)
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflows usize".into()))?;
+    if w_indptr.len() != expected {
+        return Err(Error::InvalidShape(format!(
+            "w_indptr length ({}) must equal n_items + 1 ({expected})",
+            w_indptr.len()
+        )));
+    }
+    if let Some(mask) = active_mask
+        && mask.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "active_mask length ({}) != n_items ({n_items})",
+            mask.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Recommend top-`n` items from a borrowed Item-KNN similarity CSR matrix.
+///
+/// Only rows referenced by `user_indices` are inspected via [`checked_csr_row`].
+/// Preserves Item-KNN's positive-only (`score > 0.0`) ranking contract.
+#[allow(clippy::too_many_arguments)]
+pub fn itemknn_recommend_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    n: usize,
+    exclude_sorted: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length ({}) != user_data length ({})",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+
+    let mut scores: AHashMap<i32, f64> = AHashMap::new();
+    for (&j_raw, &u_val) in user_indices.iter().zip(user_data.iter()) {
+        if j_raw < 0 || (j_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "user item index {j_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        if !u_val.is_finite() {
+            return Err(Error::NumericalFailure(format!(
+                "non-finite user value {u_val} for item {j_raw}"
+            )));
+        }
+        let (nbrs, sims) = checked_csr_row(w_indptr, w_indices, w_data, j_raw as usize, n_items)?;
+        if u_val == 0.0 || n == 0 {
+            continue;
+        }
+        for (&i_raw, &sim) in nbrs.iter().zip(sims.iter()) {
+            *scores.entry(i_raw).or_insert(0.0) += (sim as f64) * (u_val as f64);
+        }
+    }
+
+    if n == 0 || scores.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let excl_set: Option<AHashSet<i32>> = exclude_sorted.and_then(|ex| {
+        if ex.windows(2).all(|w| w[0] <= w[1]) {
+            None
+        } else {
+            Some(ex.iter().copied().collect())
+        }
+    });
+
+    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(scores.len());
+    for (id, s) in scores {
+        let sf = s as f32;
+        if sf <= 0.0 || !sf.is_finite() {
+            continue;
+        }
+        if active_mask.is_some_and(|m| !m[id as usize]) {
+            continue;
+        }
+        if let Some(ref set) = excl_set {
+            if set.contains(&id) {
+                continue;
+            }
+        } else if let Some(excl) = exclude_sorted
+            && excl.binary_search(&id).is_ok()
+        {
+            continue;
+        }
+        candidates.push((id, sf));
+    }
+
+    if candidates.len() > n {
+        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
+        candidates.truncate(n);
+    }
+    candidates.sort_unstable_by(cmp_score_desc);
+    Ok(candidates.into_iter().unzip())
+}
+
+/// Return the top-`n` most similar active items to `item_id` from a borrowed Item-KNN CSR matrix.
+///
+/// Excludes `item_id` itself and retains only strictly positive finite similarities.
+pub fn itemknn_similar_items_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    item_id: usize,
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
+    if item_id >= n_items {
+        return Err(Error::InvalidIndex(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    if w_indices.len() != w_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "indices len ({}) != data len ({})",
+            w_indices.len(),
+            w_data.len()
+        )));
+    }
+    let start =
+        usize::try_from(w_indptr[item_id]).map_err(|_| Error::InvalidIndex(format!("negative indptr[{item_id}]")))?;
+    let end = usize::try_from(w_indptr[item_id + 1])
+        .map_err(|_| Error::InvalidIndex(format!("negative indptr[{}]", item_id + 1)))?;
+    if start > end || end > w_indices.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "invalid CSR row slice [{start}..{end}] for indices len {}",
+            w_indices.len()
+        )));
+    }
+    let nbrs = &w_indices[start..end];
+    let sims = &w_data[start..end];
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let self_id = item_id as i32;
+    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(nbrs.len());
+    for (&col, &val) in nbrs.iter().zip(sims.iter()) {
+        if col < 0 || (col as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "column index {col} out of bounds for n_items={n_items}"
+            )));
+        }
+        if col == self_id || val <= 0.0 || !val.is_finite() {
+            continue;
+        }
+        if active_mask.is_some_and(|m| !m[col as usize]) {
+            continue;
+        }
+        candidates.push((col, val));
+    }
+    if candidates.len() > n {
+        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
+        candidates.truncate(n);
+    }
+    candidates.sort_unstable_by(cmp_score_desc);
+    Ok(candidates.into_iter().unzip())
+}
+
+/// Return top-`n` most similar active items for a batch of query items from a borrowed Item-KNN CSR matrix.
+pub fn itemknn_similar_items_batch_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    item_ids: &[usize],
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = item_ids
+        .par_iter()
+        .map(|&id| itemknn_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, id, n, active_mask))
+        .collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = item_ids
+        .iter()
+        .map(|&id| itemknn_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, id, n, active_mask))
+        .collect();
+    out
+}
+
+/// Score an explicit list of candidate items from a borrowed Item-KNN CSR matrix.
+///
+/// Preserves candidate order and duplicates; rejects negative or out-of-bounds candidate IDs.
+pub fn itemknn_score_candidates_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    validate_knn_csr_params(w_indptr, n_items, None)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length ({}) != user_data length ({})",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    let mut cand_scores: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+        cand_scores.entry(cid).or_insert(0.0);
+    }
+
+    for (&j_raw, &u_val) in user_indices.iter().zip(user_data.iter()) {
+        if j_raw < 0 || (j_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "user item index {j_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        if !u_val.is_finite() {
+            return Err(Error::NumericalFailure(format!(
+                "non-finite user value {u_val} for item {j_raw}"
+            )));
+        }
+        let (nbrs, sims) = checked_csr_row(w_indptr, w_indices, w_data, j_raw as usize, n_items)?;
+        if u_val == 0.0 || candidate_ids.is_empty() {
+            continue;
+        }
+        for (&i_raw, &sim) in nbrs.iter().zip(sims.iter()) {
+            if let Some(acc) = cand_scores.get_mut(&i_raw) {
+                *acc += (sim as f64) * (u_val as f64);
+            }
+        }
+    }
+
+    Ok(candidate_ids.iter().map(|cid| cand_scores[cid] as f32).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn itemknn_csr_helpers_match_contract_and_mask() {
+        // 5 items:
+        // row 0 -> 1 (0.8), 2 (0.5), 3 (-0.2)
+        // row 1 -> 0 (0.8), 2 (0.4), 4 (0.9)
+        let indptr = [0_i64, 3, 6, 6, 6, 6];
+        let indices = [1_i32, 2, 3, 0, 2, 4];
+        let data = [0.8_f32, 0.5, -0.2, 0.8, 0.4, 0.9];
+
+        let mask = [true, true, false, true, true];
+        let (ids, scores) = itemknn_recommend_from_csr(
+            &indptr,
+            &indices,
+            &data,
+            5,
+            &[0, 1],
+            &[1.0, 1.0],
+            5,
+            Some(&[0, 1]),
+            Some(&mask),
+        )
+        .unwrap();
+        // Item 2 masked out, item 3 has negative score -0.2 (dropped by positive-only contract).
+        assert_eq!(ids, vec![4]);
+        assert!((scores[0] - 0.9).abs() < 1e-6);
+
+        let (sim_ids, sim_scores) =
+            itemknn_similar_items_from_csr(&indptr, &indices, &data, 5, 0, 3, Some(&mask)).unwrap();
+        assert_eq!(sim_ids, vec![1]);
+        assert!((sim_scores[0] - 0.8).abs() < 1e-6);
+
+        let batch = itemknn_similar_items_batch_from_csr(&indptr, &indices, &data, 5, &[0, 1], 2, Some(&mask)).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0, vec![1]);
+        assert_eq!(batch[1].0, vec![4, 0]);
+
+        let cands = itemknn_score_candidates_from_csr(&indptr, &indices, &data, 5, &[0, 1], &[1.0, 1.0], &[3, 2, 4, 2])
+            .unwrap();
+        assert!((cands[0] - (-0.2)).abs() < 1e-6);
+        assert!((cands[1] - 0.9).abs() < 1e-6);
+        assert!((cands[2] - 0.9).abs() < 1e-6);
+        assert_eq!(cands[1], cands[3]);
+
+        // Validation errors.
+        assert!(itemknn_recommend_from_csr(&indptr, &indices, &data, 5, &[0], &[1.0, 2.0], 2, None, None).is_err());
+        assert!(itemknn_similar_items_from_csr(&indptr, &indices, &data, 5, 9, 2, None).is_err());
+        assert!(itemknn_similar_items_batch_from_csr(&indptr, &indices, &data, 5, &[0], 2, Some(&[true])).is_err());
+        assert!(itemknn_score_candidates_from_csr(&indptr, &indices, &data, 5, &[0], &[1.0], &[5]).is_err());
     }
 }

@@ -586,6 +586,7 @@ impl PyTransitionModel {
     profile_tiers = None,
     boost_profiles = None,
     active_items = None,
+    user_purchase_weight = 0.0,
 ))]
 pub fn transition_fit_model(
     py: Python<'_>,
@@ -610,7 +611,11 @@ pub fn transition_fit_model(
     profile_tiers: Option<Vec<(usize, Vec<Option<String>>)>>,
     boost_profiles: Option<Vec<(f32, usize, Vec<Option<String>>)>>,
     active_items: Option<Vec<usize>>,
+    user_purchase_weight: f32,
 ) -> PyResult<PyTransitionModel> {
+    if !user_purchase_weight.is_finite() || user_purchase_weight < 0.0 {
+        return Err(PyValueError::new_err("user_purchase_weight must be finite and >= 0"));
+    }
     let active_set: Option<AHashSet<usize>> = active_items.map(|v| v.into_iter().collect());
     let inner = py
         .detach(|| {
@@ -620,6 +625,7 @@ pub fn transition_fit_model(
                 .with_first_item_weight(first_item_weight)
                 .with_anchor_positions(anchor_positions)
                 .with_user_weight(user_weight)
+                .with_user_purchase_weight(user_purchase_weight)
                 .with_context_weight(context_weight)
                 .with_start_weight(start_weight)
                 .with_popularity_weight(popularity_weight)

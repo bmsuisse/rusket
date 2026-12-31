@@ -411,8 +411,35 @@ def build_api_reference() -> str:
         ("HybridRecommender", rusket.HybridRecommender),
         ("RuleBasedRecommender", rusket.RuleBasedRecommender),
         ("NMF", rusket.NMF),
+        ("SparsePrior", rusket.SparsePrior),
+        ("ScoreExplanation", rusket.ScoreExplanation),
+        ("ItemContribution", rusket.ItemContribution),
+        ("FactorExplanation", rusket.FactorExplanation),
+        ("FactorContribution", rusket.FactorContribution),
     ]
     for sym_name, obj in rec_symbols:
+        output_lines.append(_format_symbol(sym_name, obj, level=3))
+
+    # ------------------------------------------------------------------
+    # 3b. ImplicitRecommender — shared serving contract
+    # ------------------------------------------------------------------
+    from rusket.model import ImplicitRecommender
+
+    output_lines.append("## `ImplicitRecommender` — Shared Serving Contract")
+    output_lines.append("")
+    output_lines.append(
+        "All implicit collaborative-filtering recommenders inherit these serving, ranking, "
+        "export, and explanation methods from `ImplicitRecommender`."
+    )
+    output_lines.append("")
+    for sym_name, obj in [
+        ("ImplicitRecommender.score_candidates", ImplicitRecommender.score_candidates),
+        ("ImplicitRecommender.rank_candidates", ImplicitRecommender.rank_candidates),
+        ("ImplicitRecommender.recommend_from_items", ImplicitRecommender.recommend_from_items),
+        ("ImplicitRecommender.similar_items_batch", ImplicitRecommender.similar_items_batch),
+        ("ImplicitRecommender.export_neighbors", ImplicitRecommender.export_neighbors),
+        ("ImplicitRecommender.explain", ImplicitRecommender.explain),
+    ]:
         output_lines.append(_format_symbol(sym_name, obj, level=3))
 
     # ------------------------------------------------------------------
@@ -431,6 +458,17 @@ def build_api_reference() -> str:
         ("export_user_factors", rusket.export_user_factors),
         ("export_vectors", rusket.export_vectors),
         ("export_multi_vectors", rusket.export_multi_vectors),
+        ("export_meilisearch", rusket.export_meilisearch),
+        ("export_meilisearch_multi", rusket.export_meilisearch_multi),
+        ("export_meilisearch_dual_cf", rusket.export_meilisearch_dual_cf),
+        ("MeilisearchRetriever", rusket.MeilisearchRetriever),
+        ("EmbeddingAligner", rusket.EmbeddingAligner),
+        ("align_embeddings", rusket.align_embeddings),
+        ("blend_embeddings", rusket.blend_embeddings),
+        ("mips_to_cosine_items", rusket.mips_to_cosine_items),
+        ("mips_to_cosine_queries", rusket.mips_to_cosine_queries),
+        ("l2_normalize_rows", rusket.l2_normalize_rows),
+        ("rrf_fuse", rusket.rrf_fuse),
         ("HybridEmbeddingIndex", rusket.HybridEmbeddingIndex),
         ("fuse_embeddings", rusket.fuse_embeddings),
         ("ApproximateNearestNeighbors", rusket.ApproximateNearestNeighbors),

@@ -111,6 +111,8 @@ _ALLOWED_RUST_MODELS = frozenset(
         "NextItemTransitionModel",
         "CoVisitationModel",
         "RqKMeansModel",
+        "EmbeddingAlignerModel",
+        "SparsePrior",
     }
 )
 
@@ -383,7 +385,16 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
                     f"Missing declared Rust model artifact '{filename}' in portable model directory: {path}"
                 )
             rust_cls = getattr(_rust_mod, cls_name)
-            state[key] = rust_cls.from_json_str(file_path.read_text(encoding="utf-8"))
+            rust_obj = rust_cls.from_json_str(file_path.read_text(encoding="utf-8"))
+            if cls_name == "SparsePrior":
+                from ..recommenders.graph_prior import SparsePrior as _PySparsePriorWrapper
+
+                labels = state.get("_item_labels") or state.get("_rev_item_map")
+                if labels is not None and len(labels) != rust_obj.n_items:
+                    labels = None
+                state[key] = _PySparsePriorWrapper(rust_obj, item_labels=labels)
+            else:
+                state[key] = rust_obj
 
     return saved_cls_name, module_name, state
 

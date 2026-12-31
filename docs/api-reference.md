@@ -1630,7 +1630,7 @@ Top-N items for all users efficiently computed in parallel.
 ```python
 from rusket.recommenders.als import ALS.batch_recommend
 
-ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: "Literal['pandas', 'polars', 'spark']" = 'polars', exclude: 'Any' = None) -> 'Any'
+ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: "Literal['pandas', 'polars', 'spark']" = 'polars', exclude: 'Any' = None, *, active_items: 'Any | None' = None) -> 'Any'
 ```
 
 **Parameters**
@@ -1641,6 +1641,7 @@ ALS.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: "Literal
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with during training. |
 | format | str, default="polars" | The DataFrame format to return. One of "pandas", "polars", or "spark". |
 | exclude | sparse matrix, optional | Explicit ``(n_users, n_items)`` mask of items to exclude per user, in internal index space. Use this when the set to suppress is not the training matrix -- e.g. scoring cross-sell potential against "everything this customer has ever bought or been quoted", which is a wider set than what the model was fitted on. Takes precedence over ``exclude_seen``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
@@ -1740,7 +1741,7 @@ Top-N items for a user. Set exclude_seen=False to include already-seen items.
 ```python
 from rusket.recommenders.als import ALS.recommend_items
 
-ALS.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+ALS.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 ---
@@ -1846,7 +1847,7 @@ Top-N items for a user.
 ```python
 from rusket.recommenders.bpr import BPR.recommend_items
 
-BPR.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+BPR.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 ---
@@ -2072,6 +2073,33 @@ EASE(regularization: 'float' = 500.0, verbose: 'int' = 0, use_cuda: 'bool | None
 | regularization | float | L2 regularization weight (lambda). Higher values encourage smaller weights and reduce overfitting. Default is 500.0. |
 | use_gpu | bool | If True, use GPU acceleration (CuPy or PyTorch) for recommendation. Falls back to CPU if no GPU backend found. Default False. |
 
+#### `EASE.explain`
+
+Explain a predicted item score as additive history-item contributions.
+
+```python
+from rusket.recommenders.ease import EASE.explain
+
+EASE.explain(user_or_items: 'Any', item_id: 'int', *, top_k: 'int' = 5, weights: 'Any | None' = None) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int or Sequence[int] or np.ndarray | Internal user index, or an ad-hoc sequence of seed item indices. |
+| item_id | int | Target internal item index to explain. |
+| top_k | int, default=5 | Maximum number of contributing history items to return. |
+| weights | Sequence[float] or np.ndarray, optional | Optional per-item weights when ``user_or_items`` is a sequence of items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ScoreExplanation |  | Exact additive score attribution over dense EASE weights. |
+
+---
+
 #### `EASE.fit`
 
 Fit the model to the user-item interaction matrix (Rust-accelerated).
@@ -2091,6 +2119,34 @@ EASE.fit(interactions: 'Any' = None, max_memory_gb: 'float' = 8.0, content_prior
 
 ---
 
+#### `EASE.recommend_from_items`
+
+Recommend top-N items from an ad-hoc item basket or weighted history.
+
+```python
+from rusket.recommenders.ease import EASE.recommend_from_items
+
+EASE.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices representing the seed basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude seed ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Optional finite per-item weights aligned with ``items``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking. |
+
+---
+
 #### `EASE.recommend_items`
 
 Top-N items for a user. Set exclude_seen=False to include already-seen items.
@@ -2098,8 +2154,33 @@ Top-N items for a user. Set exclude_seen=False to include already-seen items.
 ```python
 from rusket.recommenders.ease import EASE.recommend_items
 
-EASE.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+EASE.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
+
+---
+
+#### `EASE.score_candidates`
+
+Score an explicit list of candidate item IDs directly via ``item_weights``.
+
+```python
+from rusket.recommenders.ease import EASE.score_candidates
+
+EASE.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Predicted scores aligned 1:1 with ``candidate_ids``. |
 
 ---
 
@@ -2133,6 +2214,66 @@ RP3Beta(alpha: 'float' = 0.85, beta: 'float' = 0.4, top_k: 'int' = 100, normaliz
 | normalize_similarity | bool, default=False | If True, L1-normalize each row of the similarity matrix after top-K pruning. |
 | verbose | int, default=0 | Verbosity level. |
 
+#### `RP3Beta.apply_prior`
+
+Blend a sparse item-item prior graph into the fitted RP3beta CSR matrix in place.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.apply_prior
+
+RP3Beta.apply_prior(prior: 'Any', weight: 'float' = 0.2, row_norm: 'str | None' = None) -> 'RP3Beta'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| prior | SparsePrior | Directed sparse prior graph aligned with the model's item indices. |
+| weight | float, default=0.2 | Convex blend weight in ``[0.0, 1.0]`` assigned to ``prior``. |
+| row_norm | {"l1", "l2", "none"} or None, default=None | Optional post-blend row normalization mode. ``None`` keeps the exact convex combination with the prior's baked-in normalization. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| RP3Beta |  | ``self`` after updating ``w_indptr``, ``w_indices``, and ``w_data`` in place. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| RuntimeError |  | If the model has not been fitted yet. |
+| ValueError |  | If ``weight`` is non-finite or outside ``[0.0, 1.0]``, or ``row_norm`` is invalid. |
+
+---
+
+#### `RP3Beta.explain`
+
+Explain the predicted RP3beta score for ``item_id`` via history-item attribution.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.explain
+
+RP3Beta.explain(user_or_items: 'int | Sequence[int] | Any', item_id: 'int', *, top_k: 'int' = 5, weights: 'Any | None' = None) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int or 1-D sequence of int | Either a zero-based user index or a basket/history of item indices. |
+| item_id | int | Target zero-based item index to explain. |
+| top_k | int, default=5 | Maximum number of contributing history items to return. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``user_or_items`` when passing item IDs. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ScoreExplanation |  | Exact additive score attribution including prior relation provenance when available. |
+
+---
+
 #### `RP3Beta.fit`
 
 Fit the RP3beta similarity graph on the user-item interaction matrix.
@@ -2164,7 +2305,7 @@ Recommend top-N items for a batch of users.
 ```python
 from rusket.recommenders.rp3beta import RP3Beta.recommend_batch
 
-RP3Beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+RP3Beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2174,12 +2315,41 @@ RP3Beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = T
 | user_ids | array-like of int | Sequence of zero-based user indices. |
 | n | int, default=10 | Number of recommendations per user. |
 | exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``. |
+
+---
+
+#### `RP3Beta.recommend_from_items`
+
+Recommend top-N items from an unordered basket or weighted item history.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.recommend_from_items
+
+RP3Beta.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | 1-D array-like of int | Zero-based item indices in the query basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude items present in ``items``. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``items``. Duplicate items sum their weights when provided, and are deduplicated with weight ``1.0`` otherwise. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending finite score (zeros and negatives kept). |
 
 ---
 
@@ -2190,7 +2360,7 @@ Recommend top-N items for a single user.
 ```python
 from rusket.recommenders.rp3beta import RP3Beta.recommend_items
 
-RP3Beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+RP3Beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2200,12 +2370,38 @@ RP3Beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 | user_id | int | Zero-based user index. |
 | n | int, default=10 | Number of recommendations to return. |
 | exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending finite score. |
+
+---
+
+#### `RP3Beta.score_candidates`
+
+Compute exact RP3beta scores for an explicit list of candidate items.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.score_candidates
+
+RP3Beta.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | 1-D array-like of int | Candidate item indices; output preserves exact input order and duplicates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2216,7 +2412,7 @@ Return the top-N most similar items to ``item_id``.
 ```python
 from rusket.recommenders.rp3beta import RP3Beta.similar_items
 
-RP3Beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+RP3Beta.similar_items(item_id: 'int', n: 'int' = 10, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2225,12 +2421,39 @@ RP3Beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+#### `RP3Beta.similar_items_batch`
+
+Return top-N similar items for a batch of query items.
+
+```python
+from rusket.recommenders.rp3beta import RP3Beta.similar_items_batch
+
+RP3Beta.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | 1-D array-like of int | Zero-based item indices. |
+| n | int, default=10 | Number of neighbors per query item. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2264,6 +2487,66 @@ RP3beta(alpha: 'float' = 0.85, beta: 'float' = 0.4, top_k: 'int' = 100, normaliz
 | normalize_similarity | bool, default=False | If True, L1-normalize each row of the similarity matrix after top-K pruning. |
 | verbose | int, default=0 | Verbosity level. |
 
+#### `RP3beta.apply_prior`
+
+Blend a sparse item-item prior graph into the fitted RP3beta CSR matrix in place.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.apply_prior
+
+RP3beta.apply_prior(prior: 'Any', weight: 'float' = 0.2, row_norm: 'str | None' = None) -> 'RP3Beta'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| prior | SparsePrior | Directed sparse prior graph aligned with the model's item indices. |
+| weight | float, default=0.2 | Convex blend weight in ``[0.0, 1.0]`` assigned to ``prior``. |
+| row_norm | {"l1", "l2", "none"} or None, default=None | Optional post-blend row normalization mode. ``None`` keeps the exact convex combination with the prior's baked-in normalization. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| RP3Beta |  | ``self`` after updating ``w_indptr``, ``w_indices``, and ``w_data`` in place. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| RuntimeError |  | If the model has not been fitted yet. |
+| ValueError |  | If ``weight`` is non-finite or outside ``[0.0, 1.0]``, or ``row_norm`` is invalid. |
+
+---
+
+#### `RP3beta.explain`
+
+Explain the predicted RP3beta score for ``item_id`` via history-item attribution.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.explain
+
+RP3beta.explain(user_or_items: 'int | Sequence[int] | Any', item_id: 'int', *, top_k: 'int' = 5, weights: 'Any | None' = None) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int or 1-D sequence of int | Either a zero-based user index or a basket/history of item indices. |
+| item_id | int | Target zero-based item index to explain. |
+| top_k | int, default=5 | Maximum number of contributing history items to return. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``user_or_items`` when passing item IDs. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ScoreExplanation |  | Exact additive score attribution including prior relation provenance when available. |
+
+---
+
 #### `RP3beta.fit`
 
 Fit the RP3beta similarity graph on the user-item interaction matrix.
@@ -2295,7 +2578,7 @@ Recommend top-N items for a batch of users.
 ```python
 from rusket.recommenders.rp3beta import RP3beta.recommend_batch
 
-RP3beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+RP3beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2305,12 +2588,41 @@ RP3beta.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = T
 | user_ids | array-like of int | Sequence of zero-based user indices. |
 | n | int, default=10 | Number of recommendations per user. |
 | exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``. |
+
+---
+
+#### `RP3beta.recommend_from_items`
+
+Recommend top-N items from an unordered basket or weighted item history.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.recommend_from_items
+
+RP3beta.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | 1-D array-like of int | Zero-based item indices in the query basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude items present in ``items``. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``items``. Duplicate items sum their weights when provided, and are deduplicated with weight ``1.0`` otherwise. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending finite score (zeros and negatives kept). |
 
 ---
 
@@ -2321,7 +2633,7 @@ Recommend top-N items for a single user.
 ```python
 from rusket.recommenders.rp3beta import RP3beta.recommend_items
 
-RP3beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+RP3beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2331,12 +2643,38 @@ RP3beta.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 | user_id | int | Zero-based user index. |
 | n | int, default=10 | Number of recommendations to return. |
 | exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending finite score. |
+
+---
+
+#### `RP3beta.score_candidates`
+
+Compute exact RP3beta scores for an explicit list of candidate items.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.score_candidates
+
+RP3beta.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | 1-D array-like of int | Candidate item indices; output preserves exact input order and duplicates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2347,7 +2685,7 @@ Return the top-N most similar items to ``item_id``.
 ```python
 from rusket.recommenders.rp3beta import RP3beta.similar_items
 
-RP3beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+RP3beta.similar_items(item_id: 'int', n: 'int' = 10, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2356,12 +2694,39 @@ RP3beta.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+#### `RP3beta.similar_items_batch`
+
+Return top-N similar items for a batch of query items.
+
+```python
+from rusket.recommenders.rp3beta import RP3beta.similar_items_batch
+
+RP3beta.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | 1-D array-like of int | Zero-based item indices. |
+| n | int, default=10 | Number of neighbors per query item. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2395,6 +2760,35 @@ ELSA(factors: 'int' = 64, iterations: 'int' = 5, learning_rate: 'float' = 0.01, 
 | seed | int, default=42 | Deterministic PRNG seed for initialization and batch shuffling. |
 | verbose | int, default=0 | Verbosity level. |
 
+#### `ELSA.explain`
+
+Explain the predicted ELSA score for ``(user_or_items, item_id)`` by latent factor coordinates.
+
+Computes the exact decomposition of ``dot(x_u @ A, A[item_id]) - x_{u, item_id}``,
+passing ``-x_{u, item_id}`` as the additive user bias term.
+
+```python
+from rusket.recommenders.elsa import ELSA.explain
+
+ELSA.explain(user_or_items: 'Any', item_id: 'int', *, top_k: 'int' = 5) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int | Zero-based user index. |
+| item_id | int | Target zero-based item index. |
+| top_k | int, default=5 | Maximum number of contributing latent factors to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| FactorExplanation |  | Exact additive latent-factor explanation. |
+
+---
+
 #### `ELSA.fit`
 
 Fit the ELSA model on the user-item interaction matrix.
@@ -2426,7 +2820,7 @@ Recommend top-N items for a batch of users.
 ```python
 from rusket.recommenders.elsa import ELSA.recommend_batch
 
-ELSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+ELSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2436,12 +2830,41 @@ ELSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True
 | user_ids | array-like of int | Sequence of zero-based user indices. |
 | n | int, default=10 | Number of recommendations per user. |
 | exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``. |
+
+---
+
+#### `ELSA.recommend_from_items`
+
+Recommend top-N items from an unordered basket or weighted item history.
+
+```python
+from rusket.recommenders.elsa import ELSA.recommend_from_items
+
+ELSA.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | 1-D array-like of int | Zero-based item indices in the query basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude items present in ``items``. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``items``. Duplicate items sum their weights when provided, and are deduplicated with weight ``1.0`` otherwise. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
 
 ---
 
@@ -2452,7 +2875,7 @@ Recommend top-N items for a single user.
 ```python
 from rusket.recommenders.elsa import ELSA.recommend_items
 
-ELSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+ELSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2462,12 +2885,38 @@ ELSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True)
 | user_id | int | Zero-based user index. |
 | n | int, default=10 | Number of recommendations to return. |
 | exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `ELSA.score_candidates`
+
+Compute exact ELSA scores for an explicit list of candidate items.
+
+```python
+from rusket.recommenders.elsa import ELSA.score_candidates
+
+ELSA.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | 1-D array-like of int | Candidate item indices; output preserves exact input order and duplicates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2478,7 +2927,7 @@ Return the top-N most similar items to ``item_id``.
 ```python
 from rusket.recommenders.elsa import ELSA.similar_items
 
-ELSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+ELSA.similar_items(item_id: 'int', n: 'int' = 10, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2487,12 +2936,39 @@ ELSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+#### `ELSA.similar_items_batch`
+
+Return top-N similar items for a batch of query items.
+
+```python
+from rusket.recommenders.elsa import ELSA.similar_items_batch
+
+ELSA.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | 1-D array-like of int | Zero-based item indices. |
+| n | int, default=10 | Number of neighbors per query item. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2554,7 +3030,7 @@ Recommend top-N items for a batch of users.
 ```python
 from rusket.recommenders.sansa import SANSA.recommend_batch
 
-SANSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+SANSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2564,12 +3040,41 @@ SANSA.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = Tru
 | user_ids | array-like of int | Sequence of zero-based user indices. |
 | n | int, default=10 | Number of recommendations per user. |
 | exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``. |
+
+---
+
+#### `SANSA.recommend_from_items`
+
+Recommend top-N items from an unordered basket or weighted item history.
+
+```python
+from rusket.recommenders.sansa import SANSA.recommend_from_items
+
+SANSA.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | 1-D array-like of int | Zero-based item indices in the query basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude items present in ``items``. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``items``. Duplicate items sum their weights when provided, and are deduplicated with weight ``1.0`` otherwise. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
 
 ---
 
@@ -2580,7 +3085,7 @@ Recommend top-N items for a single user.
 ```python
 from rusket.recommenders.sansa import SANSA.recommend_items
 
-SANSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+SANSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2590,12 +3095,38 @@ SANSA.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True
 | user_id | int | Zero-based user index. |
 | n | int, default=10 | Number of recommendations to return. |
 | exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `SANSA.score_candidates`
+
+Compute exact SANSA scores for an explicit list of candidate items.
+
+```python
+from rusket.recommenders.sansa import SANSA.score_candidates
+
+SANSA.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | 1-D array-like of int | Candidate item indices; output preserves exact input order and duplicates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2606,7 +3137,7 @@ Return the top-N most similar items to ``item_id``.
 ```python
 from rusket.recommenders.sansa import SANSA.similar_items
 
-SANSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+SANSA.similar_items(item_id: 'int', n: 'int' = 10, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2615,12 +3146,39 @@ SANSA.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+#### `SANSA.similar_items_batch`
+
+Return top-N similar items for a batch of query items.
+
+```python
+from rusket.recommenders.sansa import SANSA.similar_items_batch
+
+SANSA.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | 1-D array-like of int | Zero-based item indices. |
+| n | int, default=10 | Number of neighbors per query item. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2686,7 +3244,7 @@ Recommend top-N items for a batch of users.
 ```python
 from rusket.recommenders.gfcf import GFCF.recommend_batch
 
-GFCF.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+GFCF.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2696,12 +3254,41 @@ GFCF.recommend_batch(user_ids: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True
 | user_ids | array-like of int | Sequence of zero-based user indices. |
 | n | int, default=10 | Number of recommendations per user. |
 | exclude_seen | bool, default=True | Whether to mask items each user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays for the requested users. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``. |
+
+---
+
+#### `GFCF.recommend_from_items`
+
+Recommend top-N items from an unordered basket or weighted item history.
+
+```python
+from rusket.recommenders.gfcf import GFCF.recommend_from_items
+
+GFCF.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | 1-D array-like of int | Zero-based item indices in the query basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude items present in ``items``. |
+| weights | 1-D array-like of float, optional | Optional finite weights aligned with ``items``. Duplicate items sum their weights when provided, and are deduplicated with weight ``1.0`` otherwise. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
 
 ---
 
@@ -2712,7 +3299,7 @@ Recommend top-N items for a single user.
 ```python
 from rusket.recommenders.gfcf import GFCF.recommend_items
 
-GFCF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+GFCF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2722,12 +3309,38 @@ GFCF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True)
 | user_id | int | Zero-based user index. |
 | n | int, default=10 | Number of recommendations to return. |
 | exclude_seen | bool, default=True | Whether to mask items the user already interacted with. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+
+---
+
+#### `GFCF.score_candidates`
+
+Compute exact GF-CF scores for an explicit list of candidate items.
+
+```python
+from rusket.recommenders.gfcf import GFCF.score_candidates
+
+GFCF.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | 1-D array-like of int | Candidate item indices; output preserves exact input order and duplicates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2738,7 +3351,7 @@ Return the top-N most similar items to ``item_id``.
 ```python
 from rusket.recommenders.gfcf import GFCF.similar_items
 
-GFCF.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+GFCF.similar_items(item_id: 'int', n: 'int' = 10, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2747,12 +3360,39 @@ GFCF.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
 | tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``. |
+
+---
+
+#### `GFCF.similar_items_batch`
+
+Return top-N similar items for a batch of query items.
+
+```python
+from rusket.recommenders.gfcf import GFCF.similar_items_batch
+
+GFCF.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | 1-D array-like of int | Zero-based item indices. |
+| n | int, default=10 | Number of neighbors per query item. |
+| active_items | array-like, optional | Optional allow-list or boolean mask restricting eligible neighbors. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2787,6 +3427,92 @@ CoVisitation(max_time_gap: 'float' = 86400.0, time_decay: "Literal['inverse', 'e
 | symmetric | bool, default=False | If ``True``, accumulate undirected pairs ``(i, j)`` and ``(j, i)``. |
 | event_weights | dict[tuple[str \| int, str \| int], float], optional | Optional ``(src_event, dst_event) -> weight`` multipliers. |
 
+#### `CoVisitation.apply_prior`
+
+Blend a directed :class:`SparsePrior` into this fitted model in place.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.apply_prior
+
+CoVisitation.apply_prior(prior: 'SparsePrior', weight: 'float' = 0.2, row_norm: 'str | None' = None, *, top_k: 'int | None' = None, preserve_empty_prior_rows: 'bool' = True) -> 'CoVisitation'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| prior | SparsePrior | Directed sparse prior graph aligned with this model's item universe. |
+| weight | float, default=0.2 | Blending coefficient in ``[0.0, 1.0]`` assigned to ``prior``. |
+| row_norm | {"none", "l1", "l2"} \| None, default=None | Optional assertion validated against ``prior.row_norm``. When ``None``, the normalization baked into ``prior`` is used directly. |
+| top_k | int \| None, default=None | Optional per-row neighbor cap after blending. |
+| preserve_empty_prior_rows | bool, default=True | If ``True``, keep CF rows unscaled where the prior has no outgoing edges. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| CoVisitation |  | ``self`` with the blended sparse matrix installed. |
+
+---
+
+#### `CoVisitation.explain`
+
+Explain the predicted score for ``item_id`` given ``history``.
+
+When :meth:`apply_prior` has been called, relation provenance from the attached
+:class:`SparsePrior` is automatically populated on each contribution.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.explain
+
+CoVisitation.explain(history: 'Sequence[Any]', item_id: 'Any', *, top_k: 'int' = 5, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None, sort_by_abs: 'bool' = True) -> 'ScoreExplanation'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| history | Sequence[Any] | Ordered session item labels. |
+| item_id | Any | Target item label to explain. |
+| top_k | int, default=5 | Maximum number of contributing history items returned. |
+| history_times | Sequence[float] \| None, default=None | Optional timestamps aligned with ``history``. |
+| history_events | Sequence[Any] \| None, default=None | Optional event labels aligned with ``history``. |
+| sort_by_abs | bool, default=True | Sort contributions by descending absolute value when ``True``, else signed value. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ScoreExplanation |  | Exact additive score attribution with ``.to_dict()`` JSON serialization. |
+
+---
+
+#### `CoVisitation.export_neighbors`
+
+Export the top-N neighbors for every item as a pandas DataFrame.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.export_neighbors
+
+CoVisitation.export_neighbors(n: 'int' = 10, *, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None, include_labels: 'bool' = True) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n | int, default=10 | Maximum number of neighbors exported per item. |
+| active_items | Sequence[Any] \| set[Any] \| frozenset[Any] \| numpy.ndarray \| None, default=None | Optional allowlist of eligible item labels or boolean mask of length ``n_items``. |
+| include_labels | bool, default=True | Map integer indices through the fitted item vocabulary when ``True``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pandas.DataFrame |  | DataFrame with columns ``["item_id", "neighbor_id", "score"]``. |
+
+---
+
 #### `CoVisitation.fit`
 
 Fit the sparse top-K Co-Visitation index in parallel Rust.
@@ -2799,6 +3525,34 @@ CoVisitation.fit(sessions: 'Sequence[Sequence[Any]] | None' = None, *, session_t
 
 ---
 
+#### `CoVisitation.rank_candidates`
+
+Rank an explicit sequence of candidate items by descending co-visitation score.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.rank_candidates
+
+CoVisitation.rank_candidates(history: 'Sequence[Any]', candidate_ids: 'Sequence[Any]', *, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None, n: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| history | Sequence[Any] | Ordered session item labels. |
+| candidate_ids | Sequence[Any] | Candidate item labels to score and rank. |
+| history_times | Sequence[float] \| None, default=None | Optional timestamps aligned with ``history``. |
+| history_events | Sequence[Any] \| None, default=None | Optional event labels aligned with ``history``. |
+| n | int \| None, default=None | Optional cap on returned candidates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[numpy.ndarray, numpy.ndarray] |  | ``(ranked_items, ranked_scores)`` sorted by descending score (stable tie breaking). |
+
+---
+
 #### `CoVisitation.recommend_batch`
 
 Recommend top-N items for a batch of histories in parallel Rust.
@@ -2806,8 +3560,37 @@ Recommend top-N items for a batch of histories in parallel Rust.
 ```python
 from rusket.recommenders.covisit import CoVisitation.recommend_batch
 
-CoVisitation.recommend_batch(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[list[list[Any]], np.ndarray]'
+CoVisitation.recommend_batch(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
 ```
+
+---
+
+#### `CoVisitation.recommend_from_items`
+
+Recommend top-N completion items from an unordered or weighted item basket.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.recommend_from_items
+
+CoVisitation.recommend_from_items(items: 'Sequence[Any]', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Sequence[float] | None' = None, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None, positive_only: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[Any] | Basket item labels. Unknown items are skipped. |
+| n | int, default=10 | Maximum number of items to return. |
+| exclude_seen | bool, default=True | Exclude basket items from recommendations. |
+| weights | Sequence[float] \| None, default=None | Optional weights aligned with ``items``. When omitted, duplicate items are deduplicated with unit weight; when supplied, duplicate weights are summed. |
+| active_items | Sequence[Any] \| set[Any] \| frozenset[Any] \| numpy.ndarray \| None, default=None | Optional allowlist of eligible item labels or boolean mask of length ``n_items``. |
+| positive_only | bool, default=True | When ``True``, return only strictly positive scores. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[numpy.ndarray, numpy.ndarray] |  | ``(items, scores)`` arrays sorted by descending score. |
 
 ---
 
@@ -2818,8 +3601,25 @@ Recommend top-N next items given a session history.
 ```python
 from rusket.recommenders.covisit import CoVisitation.recommend_items
 
-CoVisitation.recommend_items(history: 'Sequence[Any]', n: 'int' = 10, *, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+CoVisitation.recommend_items(history: 'Sequence[Any]', n: 'int' = 10, *, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| history | Sequence[Any] | Ordered session item labels. |
+| n | int, default=10 | Number of items to recommend. |
+| history_times | Sequence[float] \| None, default=None | Optional timestamps aligned with ``history``. |
+| history_events | Sequence[Any] \| None, default=None | Optional event labels aligned with ``history``. |
+| exclude_seen | bool, default=True | Exclude items present in ``history`` from recommendations. |
+| active_items | Sequence[Any] \| set[Any] \| frozenset[Any] \| numpy.ndarray \| None, default=None | Optional allowlist of eligible item labels or boolean mask of length ``n_items``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[numpy.ndarray, numpy.ndarray] |  | ``(items, scores)`` arrays sorted by descending score. |
 
 ---
 
@@ -2830,8 +3630,35 @@ Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`.
 ```python
 from rusket.recommenders.covisit import CoVisitation.recommend_table
 
-CoVisitation.recommend_table(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True) -> 'Any'
+CoVisitation.recommend_table(histories: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = True, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None) -> 'Any'
 ```
+
+---
+
+#### `CoVisitation.score_candidates`
+
+Score an explicit sequence of candidate item labels for a session history.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.score_candidates
+
+CoVisitation.score_candidates(history: 'Sequence[Any]', candidate_ids: 'Sequence[Any]', *, history_times: 'Sequence[float] | None' = None, history_events: 'Sequence[Any] | None' = None) -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| history | Sequence[Any] | Ordered session item labels. |
+| candidate_ids | Sequence[Any] | Candidate item labels to score. Unknown items receive score ``0.0``. |
+| history_times | Sequence[float] \| None, default=None | Optional timestamps aligned with ``history``. |
+| history_events | Sequence[Any] \| None, default=None | Optional event labels aligned with ``history``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| numpy.ndarray |  | 1-D ``float32`` array aligned with ``candidate_ids``. |
 
 ---
 
@@ -2842,8 +3669,34 @@ Return top-N co-visited neighbor items for ``item_id``.
 ```python
 from rusket.recommenders.covisit import CoVisitation.similar_items
 
-CoVisitation.similar_items(item_id: 'Any', n: 'int' = 5) -> 'tuple[np.ndarray, np.ndarray]'
+CoVisitation.similar_items(item_id: 'Any', n: 'int' = 5, *, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
+
+---
+
+#### `CoVisitation.similar_items_batch`
+
+Return top-N co-visited neighbors for a batch of items.
+
+```python
+from rusket.recommenders.covisit import CoVisitation.similar_items_batch
+
+CoVisitation.similar_items_batch(item_ids: 'Sequence[Any]', n: 'int' = 5, *, active_items: 'Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | Sequence[Any] | Query item labels. Unknown labels produce empty rows. |
+| n | int, default=5 | Maximum neighbors per query item. |
+| active_items | Sequence[Any] \| set[Any] \| frozenset[Any] \| numpy.ndarray \| None, default=None | Optional allowlist of eligible item labels or boolean mask of length ``n_items``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[list[list[Any]], numpy.ndarray] |  | ``(neighbor_lists, scores)`` aligned with ``item_ids``. |
 
 ---
 
@@ -2861,6 +3714,63 @@ from rusket.recommenders.item_knn import ItemKNN
 
 ItemKNN(method: "Literal['bm25', 'tfidf', 'cosine', 'count']" = 'bm25', k: 'int' = 20, bm25_k1: 'float' = 1.2, bm25_b: 'float' = 0.75, verbose: 'int' = 0, use_cuda: 'bool | None' = None, **kwargs: 'Any')
 ```
+
+#### `ItemKNN.apply_prior`
+
+Blend a directed :class:`SparsePrior` into the similarity graph in place.
+
+Updates ``w_indptr``, ``w_indices``, and ``w_data`` in place so ONNX
+export and persistence stay consistent, and records ``prior`` for
+relation provenance during :meth:`explain`.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.apply_prior
+
+ItemKNN.apply_prior(prior: 'Any', weight: 'float' = 0.2, row_norm: 'str | None' = None) -> 'ItemKNN'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| prior | SparsePrior | Directed sparse typed item-item prior graph aligned with this catalog. |
+| weight | float, default=0.2 | Convex blend weight in ``[0.0, 1.0]`` assigned to ``prior``. |
+| row_norm | {"none", "l1", "l2"} or None, default=None | Optional per-row normalization applied after blending. ``None`` keeps the exact convex combination with the prior's baked-in normalization. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ItemKNN |  | ``self``, updated in place. |
+
+---
+
+#### `ItemKNN.explain`
+
+Explain a predicted item score as additive history-item contributions.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.explain
+
+ItemKNN.explain(user_or_items: 'Any', item_id: 'int', *, top_k: 'int' = 5, weights: 'Any | None' = None) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int or Sequence[int] or np.ndarray | Internal user index, or an ad-hoc sequence of seed item indices. |
+| item_id | int | Target internal item index to explain. |
+| top_k | int, default=5 | Maximum number of contributing history items to return. |
+| weights | Sequence[float] or np.ndarray, optional | Optional per-item weights when ``user_or_items`` is a sequence of items. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| ScoreExplanation |  | Exact additive score attribution with optional prior relation provenance. |
+
+---
 
 #### `ItemKNN.fit`
 
@@ -2886,6 +3796,34 @@ ItemKNN.fit(interactions: 'Any' = None) -> 'ItemKNN'
 
 ---
 
+#### `ItemKNN.recommend_from_items`
+
+Recommend top-N items from an ad-hoc item basket or weighted history.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.recommend_from_items
+
+ItemKNN.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices representing the seed basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude seed ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Optional finite per-item weights aligned with ``items``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
 #### `ItemKNN.recommend_items`
 
 Top-N items for a user.
@@ -2893,7 +3831,7 @@ Top-N items for a user.
 ```python
 from rusket.recommenders.item_knn import ItemKNN.recommend_items
 
-ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2903,12 +3841,38 @@ ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 | user_id | int | The user ID to generate recommendations for. |
 | n | int, default=10 | Number of items to return. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
+#### `ItemKNN.score_candidates`
+
+Score an explicit list of candidate item IDs for a user.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.score_candidates
+
+ItemKNN.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Predicted scores aligned 1:1 with ``candidate_ids``. |
 
 ---
 
@@ -2916,10 +3880,13 @@ ItemKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 
 Return the top-N most similar items to ``item_id`` from the similarity graph.
 
+Retains strictly positive finite similarities, excludes ``item_id``, and
+breaks ties deterministically by ascending item ID.
+
 ```python
 from rusket.recommenders.item_knn import ItemKNN.similar_items
 
-ItemKNN.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
+ItemKNN.similar_items(item_id: 'int', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -2928,12 +3895,39 @@ ItemKNN.similar_items(item_id: 'int', n: 'int' = 10) -> 'tuple[Any, Any]'
 | --- | --- | --- |
 | item_id | int | Zero-based item index. |
 | n | int, default=10 | Number of similar items to return. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` excluding ``item_id``, sorted by descending similarity score with ascending item-ID tie breaking. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted descending by score with ascending item-ID tie breaking. |
+
+---
+
+#### `ItemKNN.similar_items_batch`
+
+Return top-N similar items for a batch of query item IDs.
+
+```python
+from rusket.recommenders.item_knn import ItemKNN.similar_items_batch
+
+ItemKNN.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+| n | int, default=10 | Number of neighbors returned per query item. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(neighbor_ids, neighbor_scores)`` of shape ``(len(item_ids), n)`` with dtypes ``(int32, float32)``, padded with ``-1`` and ``-inf``. |
 
 ---
 
@@ -2987,6 +3981,37 @@ UserKNN.fit(interactions: 'Any' = None) -> 'UserKNN'
 
 ---
 
+#### `UserKNN.recommend_from_items`
+
+Recommend top-N items by matching an ad-hoc basket against fitted users.
+
+Finds up to ``k`` users with highest positive overlap against the seed
+items and aggregates their interaction rows.
+
+```python
+from rusket.recommenders.user_knn import UserKNN.recommend_from_items
+
+UserKNN.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices representing the seed basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude seed ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Optional finite per-item weights aligned with ``items``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
 #### `UserKNN.recommend_items`
 
 Top-N items for a user based on similar users.
@@ -2994,7 +4019,7 @@ Top-N items for a user based on similar users.
 ```python
 from rusket.recommenders.user_knn import UserKNN.recommend_items
 
-UserKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+UserKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -3004,12 +4029,38 @@ UserKNN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = Tr
 | user_id | int | The user ID to generate recommendations for. |
 | n | int, default=10 | Number of items to return. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
+#### `UserKNN.score_candidates`
+
+Score an explicit list of candidate item IDs for a user.
+
+```python
+from rusket.recommenders.user_knn import UserKNN.score_candidates
+
+UserKNN.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Predicted scores aligned 1:1 with ``candidate_ids``. |
 
 ---
 
@@ -3232,7 +4283,7 @@ Combines:
 ```python
 from rusket.sequential.transition import NextItemTransition
 
-NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_weight: 'float' = 0.0, anchor_positions: 'int' = 3, user_weight: 'float' = 0.5, context_weight: 'float' = 0.2, start_weight: 'float' = 0.05, popularity_weight: 'float' = 0.01, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, recency_half_life: 'float' = 90.0, profile_top_k: 'int' = 20, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_weight: 'float' = 0.0, anchor_positions: 'int' = 3, user_weight: 'float' = 0.5, context_weight: 'float' = 0.2, start_weight: 'float' = 0.05, popularity_weight: 'float' = 0.01, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, recency_half_life: 'float' = 90.0, profile_top_k: 'int' = 20, verbose: 'int' = 0, user_purchase_weight: 'float' = 0.0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3251,6 +4302,7 @@ NextItemTransition(window: 'int' = 4, distance_decay: 'float' = 1.0, first_item_
 | min_user_groups | int, default=1 | Minimum distinct groups a user must appear in to be eligible. |
 | recency_half_life | float, default=90.0 | Half-life for exponential recency decay in days (when timestamps are datetimes) or native numeric units. |
 | profile_top_k | int, default=20 | Maximum items stored per cold-start profile key. |
+| user_purchase_weight | float, default=0.0 | Weight on user full-history purchase-share lift over transition candidates for non-empty prefixes. Must be finite and ``>= 0.0``. |
 
 #### `NextItemTransition.fit`
 
@@ -3370,7 +4422,7 @@ Top-N items for all users efficiently computed in parallel.
 ```python
 from rusket.recommenders.svd import SVD.batch_recommend
 
-SVD.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 'polars') -> 'Any'
+SVD.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 'polars', *, active_items: 'Any | None' = None) -> 'Any'
 ```
 
 **Parameters**
@@ -3380,6 +4432,7 @@ SVD.batch_recommend(n: 'int' = 10, exclude_seen: 'bool' = True, format: 'str' = 
 | n | int | Number of items per user. |
 | exclude_seen | bool | Whether to filter already-seen items. |
 | format | str | Output format: "polars" or "pandas". |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
@@ -3445,7 +4498,7 @@ Top-N items for a user.
 ```python
 from rusket.recommenders.svd import SVD.recommend_items
 
-SVD.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+SVD.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -3455,6 +4508,7 @@ SVD.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) 
 | user_id | int | User index. |
 | n | int | Number of items to recommend. |
 | exclude_seen | bool | Whether to filter already-seen items. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
@@ -3537,7 +4591,7 @@ Top-N items for a user.
 ```python
 from rusket.recommenders.lightgcn import LightGCN.recommend_items
 
-LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -3547,12 +4601,13 @@ LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = T
 | user_id | int | Original user ID (before encoding). |
 | n | int, default=10 | Number of recommendations. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices in ``[0, n_items)``. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score with ascending internal item-ID tie breaking. |
 
 ---
 
@@ -3619,7 +4674,7 @@ Return top-N items and scores for a known user index.
 ```python
 from rusket.recommenders.lightfm import LightFM.recommend_items
 
-LightFM.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+LightFM.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 ---
@@ -3830,6 +4885,34 @@ PopularityRecommender.fit(interactions: 'Any' = None) -> 'PopularityRecommender'
 
 ---
 
+#### `PopularityRecommender.recommend_from_items`
+
+Return top-N popular items, optionally excluding ``items`` and inactive items.
+
+```python
+from rusket.recommenders.popularity import PopularityRecommender.recommend_from_items
+
+PopularityRecommender.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices treated as already seen when ``exclude_seen=True``. |
+| n | int, default=10 | Number of items to return. |
+| exclude_seen | bool, default=True | Whether to exclude ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Validated if provided (unused by global popularity ranking). |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending popularity with ascending item-ID tie breaking. |
+
+---
+
 #### `PopularityRecommender.recommend_items`
 
 Return the *n* most popular items for a user.
@@ -3837,7 +4920,7 @@ Return the *n* most popular items for a user.
 ```python
 from rusket.recommenders.popularity import PopularityRecommender.recommend_items
 
-PopularityRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+PopularityRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -3847,12 +4930,38 @@ PopularityRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_see
 | user_id | int | Internal user index. |
 | n | int, default=10 | Number of items to return. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending popularity. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending popularity with ascending item-ID tie breaking. |
+
+---
+
+#### `PopularityRecommender.score_candidates`
+
+Return global popularity scores for an explicit list of candidates.
+
+```python
+from rusket.recommenders.popularity import PopularityRecommender.score_candidates
+
+PopularityRecommender.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Internal user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Popularity scores aligned 1:1 with ``candidate_ids``. |
 
 ---
 
@@ -4026,6 +5135,34 @@ RuleBasedRecommender.fit(interactions: 'Any' = None) -> 'RuleBasedRecommender'
 
 ---
 
+#### `RuleBasedRecommender.recommend_from_items`
+
+Recommend top-N items from an ad-hoc item basket under the rule graph.
+
+```python
+from rusket.recommenders.rules import RuleBasedRecommender.recommend_from_items
+
+RuleBasedRecommender.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices representing the seed basket or history. |
+| n | int, default=10 | Number of items to return. |
+| exclude_seen | bool, default=True | Whether to exclude seed ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Optional finite per-item weights aligned with ``items``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
 #### `RuleBasedRecommender.recommend_items`
 
 Top-N items for a user based on explicit rules.
@@ -4033,7 +5170,7 @@ Top-N items for a user based on explicit rules.
 ```python
 from rusket.recommenders.rules import RuleBasedRecommender.recommend_items
 
-RuleBasedRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[Any, Any]'
+RuleBasedRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -4043,12 +5180,38 @@ RuleBasedRecommender.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen
 | user_id | int | The user ID to generate recommendations for. |
 | n | int, default=10 | Number of items to return. |
 | exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score with ascending item-ID tie breaking (strictly positive scores only). |
+
+---
+
+#### `RuleBasedRecommender.score_candidates`
+
+Score an explicit list of candidate item IDs under the rule matrix.
+
+```python
+from rusket.recommenders.rules import RuleBasedRecommender.score_candidates
+
+RuleBasedRecommender.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Predicted scores aligned 1:1 with ``candidate_ids``. |
 
 ---
 
@@ -4111,7 +5274,7 @@ Top-N items for a user via W @ H^T.
 ```python
 from rusket.recommenders.nmf import NMF.recommend_items
 
-NMF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) -> 'tuple[np.ndarray, np.ndarray]'
+NMF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -4121,14 +5284,386 @@ NMF.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True) 
 | user_id | int | Internal user index. |
 | n | int, default=10 | Number of items to return. |
 | exclude_seen | bool, default=True | Whether to exclude already-seen items. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` sorted by descending score with ascending item-ID tie breaking. |
 
 ---
+
+---
+
+### `SparsePrior`
+
+Directed sparse typed item-item prior graph backed by pure Rust.
+
+Supports multi-relation edge provenance, deterministic duplicate aggregation,
+and per-row normalization (``"none"``, ``"l1"``, or ``"l2"``).
+
+```python
+from rusket.recommenders.graph_prior import SparsePrior
+
+SparsePrior(inner: 'Any', item_labels: 'Sequence[Any] | None' = None) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| inner | rusket._rusket.SparsePrior | Underlying Rust prior object. |
+| item_labels | Sequence[Any] \| None, optional | Optional external item labels indexed by contiguous item ID ``0..n_items``. |
+
+#### `SparsePrior.relations_for_edge`
+
+Return typed relation names attached to directed edge ``src -> dst``.
+
+```python
+from rusket.recommenders.graph_prior import SparsePrior.relations_for_edge
+
+SparsePrior.relations_for_edge(src: 'Any', dst: 'Any') -> 'list[str]'
+```
+
+---
+
+#### `SparsePrior.to_csr`
+
+Return underlying CSR arrays ``(indptr_i64, indices_i32, data_f32)``.
+
+```python
+from rusket.recommenders.graph_prior import SparsePrior.to_csr
+
+SparsePrior.to_csr() -> 'tuple[np.ndarray, np.ndarray, np.ndarray]'
+```
+
+---
+
+#### `SparsePrior.to_json_str`
+
+Serialize the underlying Rust prior graph and relation names to JSON.
+
+```python
+from rusket.recommenders.graph_prior import SparsePrior.to_json_str
+
+SparsePrior.to_json_str() -> 'str'
+```
+
+---
+
+---
+
+### `ScoreExplanation`
+
+Additive explanation of a predicted item score over history items.
+
+```python
+from rusket.recommenders.graph_prior import ScoreExplanation
+
+ScoreExplanation(item_id: 'int', item_label: 'Any', total_score: 'float', bias: 'float', residual: 'float', contributions: 'tuple[ItemContribution, ...]' = ()) -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Internal contiguous integer index of the explained target item. |
+| item_label | Any | External item label (falls back to ``item_id`` when no label map is present). |
+| total_score | float | Full predicted score before top-``k`` truncation of ``contributions``. |
+| bias | float | Additive bias term. |
+| residual | float | Remainder so ``total_score ≈ bias + sum(c.contribution for c in contributions) + residual``. |
+| contributions | tuple[ItemContribution, ...] | Top-``k`` contributing history items in ranked order. |
+
+#### `ScoreExplanation.to_dict`
+
+Serialize this explanation to a JSON-safe dictionary.
+
+```python
+from rusket.recommenders.graph_prior import ScoreExplanation.to_dict
+
+ScoreExplanation.to_dict() -> 'dict[str, Any]'
+```
+
+---
+
+---
+
+### `ItemContribution`
+
+Single history item's additive contribution to an item-item score.
+
+```python
+from rusket.recommenders.graph_prior import ItemContribution
+
+ItemContribution(item_id: 'int', item_label: 'Any', history_weight: 'float', edge_weight: 'float', contribution: 'float', relations: 'tuple[str, ...]' = ()) -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Internal contiguous integer index of the contributing history item. |
+| item_label | Any | External item label (falls back to ``item_id`` when no label map is present). |
+| history_weight | float | Effective weight applied to the history item. |
+| edge_weight | float | Model edge weight ``W[item_id, target_item]``. |
+| contribution | float | Additive contribution ``history_weight * edge_weight``. |
+| relations | tuple[str, ...] | Typed prior relation names associated with the edge ``(item_id, target_item)``. |
+
+#### `ItemContribution.to_dict`
+
+Serialize this contribution to a JSON-safe dictionary.
+
+```python
+from rusket.recommenders.graph_prior import ItemContribution.to_dict
+
+ItemContribution.to_dict() -> 'dict[str, Any]'
+```
+
+---
+
+---
+
+### `FactorExplanation`
+
+Additive explanation of a latent-factor dot-product score.
+
+```python
+from rusket.recommenders.graph_prior import FactorExplanation
+
+FactorExplanation(item_id: 'int', item_label: 'Any', total_score: 'float', bias: 'float', residual: 'float', contributions: 'tuple[FactorContribution, ...]' = ()) -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | int | Internal contiguous integer index of the explained target item. |
+| item_label | Any | External item label (falls back to ``item_id`` when no label map is present). |
+| total_score | float | Full predicted score including ``bias``. |
+| bias | float | Additive bias term. |
+| residual | float | Remainder so ``total_score ≈ bias + sum(c.contribution for c in contributions) + residual``. |
+| contributions | tuple[FactorContribution, ...] | Top-``k`` contributing latent factors in ranked order. |
+
+#### `FactorExplanation.to_dict`
+
+Serialize this factor explanation to a JSON-safe dictionary.
+
+```python
+from rusket.recommenders.graph_prior import FactorExplanation.to_dict
+
+FactorExplanation.to_dict() -> 'dict[str, Any]'
+```
+
+---
+
+---
+
+### `FactorContribution`
+
+Single latent factor's additive contribution to a dot-product score.
+
+```python
+from rusket.recommenders.graph_prior import FactorContribution
+
+FactorContribution(factor_index: 'int', user_value: 'float', item_value: 'float', contribution: 'float') -> None
+```
+
+**Attributes**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factor_index | int | Latent factor coordinate index. |
+| user_value | float | User latent coordinate value. |
+| item_value | float | Item latent coordinate value. |
+| contribution | float | Additive contribution ``user_value * item_value``. |
+
+#### `FactorContribution.to_dict`
+
+Serialize this factor contribution to a JSON-safe dictionary.
+
+```python
+from rusket.recommenders.graph_prior import FactorContribution.to_dict
+
+FactorContribution.to_dict() -> 'dict[str, Any]'
+```
+
+---
+
+---
+
+## `ImplicitRecommender` — Shared Serving Contract
+
+All implicit collaborative-filtering recommenders inherit these serving, ranking, export, and explanation methods from `ImplicitRecommender`.
+
+### `ImplicitRecommender.score_candidates`
+
+Score an explicit 1-D sequence of candidate item IDs, preserving order and duplicates.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.score_candidates
+
+ImplicitRecommender.score_candidates(user_id: 'int', candidate_ids: 'Any') -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Internal zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | Internal item indices in ``[0, n_items)``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray of float32 |  | Predicted scores aligned 1:1 with ``candidate_ids``. |
+
+---
+
+### `ImplicitRecommender.rank_candidates`
+
+Score and rank an explicit list of candidate item IDs for a user.
+
+Filters out non-finite scores and breaks ties deterministically by
+ascending candidate item ID.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.rank_candidates
+
+ImplicitRecommender.rank_candidates(user_id: 'int', candidate_ids: 'Any', n: 'int | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Internal zero-based user index. |
+| candidate_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+| n | int or None, default=None | Maximum number of ranked candidates to return. ``None`` returns all finite candidates. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking. |
+
+---
+
+### `ImplicitRecommender.recommend_from_items`
+
+Recommend top-N items from an ad-hoc item basket or weighted history.
+
+For factor models, computes a weighted average of ``item_factors[items]``
+and scores all eligible catalog items. Duplicate ``items`` are deduplicated
+when ``weights`` is ``None`` and summed when ``weights`` is provided.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.recommend_from_items
+
+ImplicitRecommender.recommend_from_items(items: 'Any', n: 'int' = 10, exclude_seen: 'bool' = True, *, weights: 'Any | None' = None, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| items | Sequence[int] or np.ndarray | Internal item indices representing the seed basket or history. |
+| n | int, default=10 | Number of recommendations to return. |
+| exclude_seen | bool, default=True | Whether to exclude the seed ``items`` from results. |
+| weights | Sequence[float] or np.ndarray, optional | Optional finite per-item weights aligned with ``items``. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids_int32, scores_float32)`` sorted by descending score with ascending item-ID tie breaking. |
+
+---
+
+### `ImplicitRecommender.similar_items_batch`
+
+Find the top-N most similar items for a batch of query item IDs.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.similar_items_batch
+
+ImplicitRecommender.similar_items_batch(item_ids: 'Any', n: 'int' = 10, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_ids | Sequence[int] or np.ndarray | 1-D sequence of internal item indices in ``[0, n_items)``. |
+| n | int, default=10 | Number of neighbors returned per query item. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal item indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(neighbor_ids, neighbor_scores)`` of shape ``(len(item_ids), n)`` with dtypes ``(int32, float32)``, padded with ``-1`` and ``-inf``. |
+
+---
+
+### `ImplicitRecommender.export_neighbors`
+
+Export the top-N nearest neighbors for every item as a pandas DataFrame.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.export_neighbors
+
+ImplicitRecommender.export_neighbors(n: 'int' = 10, *, active_items: 'Any | None' = None, include_labels: 'bool' = True) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| n | int, default=10 | Maximum number of neighbors to export per item. |
+| active_items | Iterable[int], optional | Optional allowlist of eligible internal neighbor item indices. |
+| include_labels | bool, default=True | Map integer indices through ``_item_labels`` when available. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pandas.DataFrame |  | DataFrame with columns ``["item_id", "neighbor_id", "score"]``. |
+
+---
+
+### `ImplicitRecommender.explain`
+
+Explain a predicted score by attributing it to latent factors.
+
+```python
+from rusket.model._recommender import ImplicitRecommender.explain
+
+ImplicitRecommender.explain(user_or_items: 'Any', item_id: 'int', *, top_k: 'int' = 5) -> 'Any'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_or_items | int or Sequence[int] | Internal zero-based user index (item-item models also accept a basket of items). |
+| item_id | int | Internal zero-based item index. |
+| top_k | int, default=5 | Maximum number of contributing latent factors to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| FactorExplanation |  | Exact additive latent-factor attribution with bias and residual. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| RuntimeError |  | If the model has not been fitted. |
+| NotImplementedError |  | If the model does not expose latent factors and does not override this method. |
 
 ---
 
@@ -4168,12 +5703,13 @@ score_potential(user_history: 'list[list[int]]', model: 'Any', target_categories
 Find the most similar items to a given item ID based on latent factors.
 
 Computes cosine similarity between the specified item's latent vector
-and all other item vectors in the ``item_factors`` matrix.
+and all other item vectors in the ``item_factors`` matrix. Ties break
+deterministically by ascending item index.
 
 ```python
 from rusket._internal.similarity import similar_items
 
-similar_items(model: 'SupportsItemFactors', item_id: 'int', n: 'int' = 5) -> 'tuple[np.ndarray, np.ndarray]'
+similar_items(model: 'SupportsItemFactors', item_id: 'int', n: 'int' = 5, *, active_mask: 'np.ndarray | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -4182,13 +5718,14 @@ similar_items(model: 'SupportsItemFactors', item_id: 'int', n: 'int' = 5) -> 'tu
 | --- | --- | --- |
 | model | SupportsItemFactors | A fitted model instance with an ``item_factors`` property. |
 | item_id | int | The internal integer index of the target item. |
-| n | int | Number of most similar items to return. |
+| n | int, default=5 | Number of most similar items to return. |
+| active_mask | np.ndarray of bool, optional | Optional 1-D boolean mask of length ``n_items`` where ``True`` marks eligible items. |
 
 **Returns**
 
 | Name | Type | Description |
 | --- | --- | --- |
-| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, cosine_similarities)`` sorted in descending order. |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, cosine_similarities)`` sorted in descending order with ascending item-ID tie breaking. |
 
 ---
 
@@ -4322,7 +5859,7 @@ The backend is **auto-detected** from the ``client`` object type.
 ```python
 from rusket.export.vector_export import export_vectors
 
-export_vectors(factors: 'np.ndarray', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = True, **kwargs: 'Any') -> 'int'
+export_vectors(factors: 'np.ndarray', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool | None' = None, **kwargs: 'Any') -> 'int'
 ```
 
 **Parameters**
@@ -4335,7 +5872,7 @@ export_vectors(factors: 'np.ndarray', client: 'Any', collection_name: 'str' = 'i
 | ids | list or ndarray, optional | Point/document IDs. Defaults to ``range(n)``. |
 | payloads | list[dict], optional | Optional metadata per vector (e.g. item names, categories). |
 | batch_size | int | Upload batch size. |
-| recreate | bool | If True, drop and recreate the collection/table. |
+| recreate | bool \| None, default=None | If True, drop and recreate the collection/table. Defaults to ``False`` for Meilisearch (to avoid wiping live indexes) and ``True`` for all other backends. |
 | **kwargs |  | Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant). |
 
 **Returns**
@@ -4378,7 +5915,7 @@ fusion / re-ranking at query time.
 ```python
 from rusket.export.vector_export import export_multi_vectors
 
-export_multi_vectors(named_vectors: 'dict[str, np.ndarray]', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = True, **kwargs: 'Any') -> 'int'
+export_multi_vectors(named_vectors: 'dict[str, np.ndarray]', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'list[Any] | np.ndarray | None' = None, payloads: 'list[dict[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool | None' = None, **kwargs: 'Any') -> 'int'
 ```
 
 **Parameters**
@@ -4391,7 +5928,7 @@ export_multi_vectors(named_vectors: 'dict[str, np.ndarray]', client: 'Any', coll
 | ids | list or ndarray, optional | Point / document IDs.  Defaults to ``range(n)``. |
 | payloads | list[dict], optional | Optional metadata per vector. |
 | batch_size | int | Upload batch size. |
-| recreate | bool | If True, drop and recreate the collection. |
+| recreate | bool \| None, default=None | If True, drop and recreate the collection. Defaults to ``False`` for Meilisearch (to avoid wiping live indexes) and ``True`` for all other backends. |
 | **kwargs |  | Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant). |
 
 **Returns**
@@ -4428,6 +5965,514 @@ Meilisearch multi-embedder::
         "items",
     )
 ```
+
+---
+
+### `export_meilisearch`
+
+Export one vector matrix to a Meilisearch ``userProvided`` embedder.
+
+```python
+from rusket.export.meilisearch import export_meilisearch
+
+export_meilisearch(factors: 'Any', client: 'Any', collection_name: 'str' = 'item_factors', *, ids: 'Sequence[Any] | np.ndarray | None' = None, payloads: 'Sequence[Mapping[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = False, replace_documents: 'bool' = False, embedder_name: 'str' = 'default', primary_key: 'str' = 'id', wait: 'bool' = True, timeout_ms: 'int' = 30000, distributions: 'Mapping[str, Mapping[str, float]] | None' = None, filterable_attributes: 'Sequence[str] | None' = None, semantic_id_tokens: 'Sequence[Sequence[str]] | None' = None, semantic_id_field: 'str' = 'semantic_ids', mips_to_cosine: 'bool' = False, item_biases: 'Any | None' = None, max_norm: 'float | None' = None, headroom: 'float' = 1.05) -> 'int'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| factors | Any | 2-D finite float matrix ``(n, d)``. |
+| client | Any | Initialized Meilisearch client. |
+| collection_name | str, default="item_factors" | Target Meilisearch index UID. |
+| embedder_name | str, default="default" | Target embedder name. |
+| mips_to_cosine | bool, default=False | Apply one catalog-wide MIPS-to-Cosine transform before batching. |
+| item_biases | Any \| None, default=None | Optional 1-D item biases (requires ``mips_to_cosine=True``). |
+| max_norm | float \| None, default=None | Optional precomputed norm bound ``M``. |
+| headroom | float, default=1.05 | Safety multiplier applied when computing ``M`` automatically. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| int |  | Number of documents exported. |
+
+---
+
+### `export_meilisearch_multi`
+
+Export multiple named ``userProvided`` embedders via merge by default.
+
+```python
+from rusket.export.meilisearch import export_meilisearch_multi
+
+export_meilisearch_multi(named_vectors: 'Mapping[str, Any]', client: 'Any', collection_name: 'str', *, ids: 'Sequence[Any] | np.ndarray | None' = None, payloads: 'Sequence[Mapping[str, Any]] | None' = None, batch_size: 'int' = 1000, recreate: 'bool' = False, replace_documents: 'bool' = False, primary_key: 'str' = 'id', wait: 'bool' = True, timeout_ms: 'int' = 30000, distributions: 'Mapping[str, Mapping[str, float]] | None' = None, filterable_attributes: 'Sequence[str] | None' = None, semantic_id_tokens: 'Sequence[Sequence[str]] | None' = None, semantic_id_field: 'str' = 'semantic_ids') -> 'int'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| named_vectors | Mapping[str, Any] | Mapping of embedder name to 2-D finite float matrix ``(n, d)``. |
+| client | Any | Initialized Meilisearch client. |
+| collection_name | str | Target Meilisearch index UID. |
+| ids, payloads, batch_size, recreate, replace_documents, primary_key, wait, |  |  |
+| timeout_ms, distributions, filterable_attributes, semantic_id_tokens, |  |  |
+| semantic_id_field |  | Optional export controls. Defaults to ``recreate=False`` and ``replace_documents=False`` (calls ``index.update_documents``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| int |  | Number of documents exported. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| ValueError |  | On empty, mismatched, non-finite inputs or incompatible embedders. |
+| RuntimeError |  | If an awaited Meilisearch task fails or is canceled. |
+
+---
+
+### `export_meilisearch_dual_cf`
+
+Export paired ``cf_mips`` and ``cf_cos`` embedders non-destructively.
+
+```python
+from rusket.export.meilisearch import export_meilisearch_dual_cf
+
+export_meilisearch_dual_cf(client: 'Any', collection_name: 'str', item_factors: 'Any', *, ids: 'Sequence[Any] | np.ndarray | None' = None, payloads: 'Sequence[Mapping[str, Any]] | None' = None, item_biases: 'Any | None' = None, max_norm: 'float | None' = None, headroom: 'float' = 1.05, mips_embedder: 'str' = 'cf_mips', cos_embedder: 'str' = 'cf_cos', primary_key: 'str' = 'id', batch_size: 'int' = 1000, recreate: 'bool' = False, wait: 'bool' = True, timeout_ms: 'int' = 30000, filterable_attributes: 'Sequence[str] | None' = None) -> 'dict[str, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| client | Any | Initialized Meilisearch client. |
+| collection_name | str | Target Meilisearch index UID. |
+| item_factors | Any | 2-D finite float matrix ``(n_items, dim)``. |
+| mips_embedder, cos_embedder | str | Embedder names for MIPS-to-Cosine retrieval and L2-normalized ``/similar``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| dict[str, Any] |  | ``{"count", "max_norm", "cf_mips_dim", "cf_cos_dim", "has_bias"}``. |
+
+---
+
+### `MeilisearchRetriever`
+
+Coordinate non-destructive model syncing and hybrid Meilisearch retrieval.
+
+```python
+from rusket.export.meilisearch_retriever import MeilisearchRetriever
+
+MeilisearchRetriever(client: 'Any', index_name: 'str', *, model: 'Any | None' = None, id_to_item_idx: 'Mapping[str, int] | None' = None, item_idx_to_id: 'Sequence[Any] | Mapping[int, Any] | None' = None, primary_key: 'str' = 'id', text_embedder: 'str | None' = None, cf_mips_embedder: 'str' = 'cf_mips', cf_cos_embedder: 'str' = 'cf_cos', rrf_k: 'float' = 60.0, timeout_ms: 'int' = 30000) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| client | Any | Initialized Meilisearch client. |
+| index_name | str | Target Meilisearch index UID. |
+| model | Any \| None, default=None | Fitted ``rusket`` recommender model. |
+| id_to_item_idx | Mapping[str, int] \| None, default=None | Optional mapping from document IDs to 0-based model item indices. |
+| item_idx_to_id | Sequence[Any] \| Mapping[int, Any] \| None, default=None | Optional inverse mapping from item indices to document IDs. |
+| primary_key | str, default="id" | Index primary key field name. |
+| text_embedder | str \| None, default=None | Optional semantic text embedder name. |
+| cf_mips_embedder, cf_cos_embedder | str | Embedder names for MIPS-to-Cosine retrieval and ``/similar``. |
+| rrf_k | float, default=60.0 | Reciprocal Rank Fusion smoothing constant. |
+| timeout_ms | int, default=30_000 | Task wait timeout in milliseconds for ``sync_model``. |
+
+#### `MeilisearchRetriever.recommend_hybrid`
+
+Retrieve hybrid search + CF recommendations fused with RRF.
+
+```python
+from rusket.export.meilisearch_retriever import MeilisearchRetriever.recommend_hybrid
+
+MeilisearchRetriever.recommend_hybrid(query: 'str', user_id_or_history: 'Any | None' = None, *, n: 'int' = 10, candidate_k: 'int' = 200, filter: 'str | list[Any] | None' = None, strategy: 'str' = 'rerank', query_text_vector: 'Any | None' = None, user_vector: 'Any | None' = None, rrf_weights: 'Sequence[float] | None' = None, exclude_seen: 'bool' = True, active_items: 'Sequence[Any] | None' = None) -> 'list[dict[str, Any]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| query | str | Keyword query string sent to Meilisearch. |
+| user_id_or_history | Any \| None, default=None | Internal user ID or interaction history list. |
+| n, candidate_k | int | Output limit and per-leg candidate pool size. |
+| filter | str \| list[Any] \| None, default=None | Mandatory Meilisearch filter applied to every leg. |
+| strategy | {"rerank", "multi_search"}, default="rerank" | ``"rerank"`` scores filtered hits via ``model.score_candidates`` or ``user_vector``; ``"multi_search"`` runs independent legs with *filter*. |
+| query_text_vector, user_vector | Any \| None, default=None | Optional 1-D semantic query vector and raw CF user factor vector. |
+| rrf_weights | Sequence[float] \| None, default=None | Optional per-leg weights for ``rrf_fuse``. |
+| exclude_seen | bool, default=True | Exclude seen items from results. |
+| active_items | Sequence[Any] \| None, default=None | Optional allow-list of external IDs or internal indices. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| list[dict[str, Any]] |  | Ranked list of ``{"id": doc_id, "score": float, "hit": dict}``. |
+
+---
+
+#### `MeilisearchRetriever.similar_items`
+
+Retrieve similar items using the L2-normalized cosine CF embedder.
+
+```python
+from rusket.export.meilisearch_retriever import MeilisearchRetriever.similar_items
+
+MeilisearchRetriever.similar_items(item_id: 'Any', *, n: 'int' = 10, embedder: 'str | None' = None, filter: 'str | list[Any] | None' = None) -> 'list[dict[str, Any]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_id | Any | Seed document ID. |
+| n | int, default=10 | Maximum number of similar items to return. |
+| embedder | str \| None, default=None | Target embedder name (defaults to ``self.cf_cos_embedder``). |
+| filter | str \| list[Any] \| None, default=None | Optional Meilisearch filter expression. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| list[dict[str, Any]] |  | Ranked list of ``{"id": doc_id, "score": float, "hit": dict}``. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| ValueError |  | If *embedder* equals ``self.cf_mips_embedder``. |
+
+---
+
+#### `MeilisearchRetriever.sync_model`
+
+Non-destructively sync model vectors and metadata to Meilisearch.
+
+```python
+from rusket.export.meilisearch_retriever import MeilisearchRetriever.sync_model
+
+MeilisearchRetriever.sync_model(model: 'Any | None' = None, *, ids: 'Sequence[Any] | np.ndarray | None' = None, payloads: 'Sequence[Mapping[str, Any]] | None' = None, text_vectors: 'Any | None' = None, text_embedder: 'str' = 'text', item_biases: 'Any | None' = None, max_norm: 'float | None' = None, headroom: 'float' = 1.05, semantic_id_tokens: 'Sequence[Sequence[str]] | None' = None, filterable_attributes: 'Sequence[str] | None' = None, batch_size: 'int' = 1000, wait: 'bool' = True) -> 'dict[str, Any]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| model | Any \| None, default=None | Optional model to sync (defaults to ``self.model``). |
+| ids, payloads, filterable_attributes, batch_size, wait |  | Optional export controls (always merges via ``update_documents``). |
+| text_vectors | Any \| None, default=None | Optional 2-D semantic embeddings stored under *text_embedder*. |
+| text_embedder | str, default="text" | Embedder name for *text_vectors*. |
+| item_biases, max_norm, headroom |  | Optional MIPS-to-Cosine controls for ``cf_mips``. |
+| semantic_id_tokens | Sequence[Sequence[str]] \| None, default=None | Optional filterable semantic ID token lists (``"semantic_ids"``). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| dict[str, Any] |  | Summary with ``count``, ``embedders``, and optional CF metadata. |
+
+---
+
+---
+
+### `EmbeddingAligner`
+
+Weighted ridge projection aligning semantic embeddings into collaborative factor space.
+
+Solves the regularized multivariate linear projection in ``f64`` inside Rust,
+automatically choosing the primal or dual Cholesky formulation.
+
+```python
+from rusket.export.alignment import EmbeddingAligner
+
+EmbeddingAligner(*, regularization: 'float' = 1.0, fit_intercept: 'bool' = True, normalize_weights: 'bool' = True) -> 'None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| regularization | float, default=1.0 | Positive L2 ridge penalty ``lambda``. |
+| fit_intercept | bool, default=True | Whether to fit an unregularized intercept vector. |
+| normalize_weights | bool, default=True | Whether to rescale active sample weights to sum to ``n_effective``. |
+
+#### `EmbeddingAligner.blend`
+
+Project ``semantic_embeddings`` and blend with ``observed_factors``.
+
+Uses empirical-Bayes shrinkage ``alpha = count / (count + prior_strength)``.
+Rows with ``interaction_counts[i] == 0`` return the projected semantic vector
+directly without reading ``observed_factors[i]`` (safe for ``NaN``/``Inf`` rows).
+For already-aligned vectors, call :func:`blend_embeddings`.
+
+```python
+from rusket.export.alignment import EmbeddingAligner.blend
+
+EmbeddingAligner.blend(observed_factors: 'Any', semantic_embeddings: 'Any', interaction_counts: 'Any', *, prior_strength: 'float' = 10.0) -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| observed_factors | array-like of shape (n_items, cf_dim) | Observed collaborative item factors (may contain ``NaN``/``Inf`` on zero-count rows). |
+| semantic_embeddings | array-like of shape (n_items, semantic_dim) | Unprojected source embeddings to transform before blending. |
+| interaction_counts | array-like of shape (n_items,) | Non-negative interaction counts per item. |
+| prior_strength | float, default=10.0 | Shrinkage prior count strength ``>= 0``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Blended ``float32`` matrix of shape ``(n_items, cf_dim)``. |
+
+---
+
+#### `EmbeddingAligner.fit`
+
+Fit the projection from ``semantic_embeddings`` to ``cf_factors``.
+
+```python
+from rusket.export.alignment import EmbeddingAligner.fit
+
+EmbeddingAligner.fit(semantic_embeddings: 'Any', cf_factors: 'Any', *, weights: 'Any | None' = None) -> 'EmbeddingAligner'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| semantic_embeddings | array-like of shape (n_samples, semantic_dim) | Source content or LLM embeddings. |
+| cf_factors | array-like of shape (n_samples, cf_dim) | Target collaborative filtering factors. |
+| weights | array-like of shape (n_samples,) \| None, default=None | Optional non-negative sample weights (zero-weight rows are excluded). |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| EmbeddingAligner |  | This fitted aligner instance. |
+
+---
+
+#### `EmbeddingAligner.fit_transform`
+
+Fit on ``(semantic_embeddings, cf_factors)`` and return aligned factors.
+
+```python
+from rusket.export.alignment import EmbeddingAligner.fit_transform
+
+EmbeddingAligner.fit_transform(semantic_embeddings: 'Any', cf_factors: 'Any', *, weights: 'Any | None' = None) -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| semantic_embeddings | array-like of shape (n_samples, semantic_dim) | Source embeddings. |
+| cf_factors | array-like of shape (n_samples, cf_dim) | Target collaborative factors. |
+| weights | array-like of shape (n_samples,) \| None, default=None | Optional non-negative sample weights. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Projected ``float32`` matrix of shape ``(n_samples, cf_dim)``. |
+
+---
+
+#### `EmbeddingAligner.transform`
+
+Project ``semantic_embeddings`` into collaborative factor space.
+
+```python
+from rusket.export.alignment import EmbeddingAligner.transform
+
+EmbeddingAligner.transform(semantic_embeddings: 'Any') -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| semantic_embeddings | array-like of shape (n_samples, semantic_dim) | Source embeddings to project. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Projected ``float32`` matrix of shape ``(n_samples, cf_dim)``. |
+
+---
+
+---
+
+### `align_embeddings`
+
+Fit and return an :class:`EmbeddingAligner` projection model.
+
+```python
+from rusket.export.alignment import align_embeddings
+
+align_embeddings(semantic_embeddings: 'Any', cf_factors: 'Any', *, weights: 'Any | None' = None, regularization: 'float' = 1.0, fit_intercept: 'bool' = True, normalize_weights: 'bool' = True) -> 'EmbeddingAligner'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| semantic_embeddings | array-like of shape (n_samples, semantic_dim) | Source content or LLM embeddings. |
+| cf_factors | array-like of shape (n_samples, cf_dim) | Target collaborative filtering factors. |
+| weights | array-like of shape (n_samples,) \| None, default=None | Optional non-negative sample weights. |
+| regularization | float, default=1.0 | Positive L2 ridge penalty. |
+| fit_intercept | bool, default=True | Whether to fit an unregularized intercept vector. |
+| normalize_weights | bool, default=True | Whether to rescale active sample weights to sum to ``n_effective``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| EmbeddingAligner |  | Fitted aligner instance. |
+
+---
+
+### `blend_embeddings`
+
+Blend ``observed_factors`` with pre-aligned ``aligned_factors``.
+
+Rows with ``interaction_counts[i] == 0`` copy ``aligned_factors[i]`` directly
+without reading ``observed_factors[i]`` (safe for ``NaN``/``Inf`` cold rows).
+
+```python
+from rusket.export.alignment import blend_embeddings
+
+blend_embeddings(observed_factors: 'Any', aligned_factors: 'Any', interaction_counts: 'Any', *, prior_strength: 'float' = 10.0) -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| observed_factors | array-like of shape (n_items, dim) | Observed collaborative factors. |
+| aligned_factors | array-like of shape (n_items, dim) | Already-aligned semantic embeddings. |
+| interaction_counts | array-like of shape (n_items,) | Non-negative interaction counts per item. |
+| prior_strength | float, default=10.0 | Shrinkage prior count strength ``>= 0``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Blended ``float32`` matrix of shape ``(n_items, dim)``. |
+
+---
+
+### `mips_to_cosine_items`
+
+Transform item factor vectors into asymmetric MIPS-to-Cosine space.
+
+```python
+from rusket.export.alignment import mips_to_cosine_items
+
+mips_to_cosine_items(item_factors: 'Any', *, item_biases: 'Any | None' = None, max_norm: 'float | None' = None, headroom: 'float' = 1.05) -> 'tuple[np.ndarray, float]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_factors | array-like of shape (n_items, dim) | Finite item factor matrix. |
+| item_biases | array-like of shape (n_items,) \| None, default=None | Optional item bias terms appended before normalization. |
+| max_norm | float \| None, default=None | Optional persisted catalog-wide norm bound ``M``. |
+| headroom | float, default=1.05 | Safety multiplier ``>= 1.0`` used when computing ``M`` automatically. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, float] |  | ``(augmented_items, max_norm_used)`` where ``augmented_items`` has dtype ``float32`` and width ``dim + (2 if item_biases is not None else 1)``. |
+
+---
+
+### `mips_to_cosine_queries`
+
+Transform 2-D user factor vectors into asymmetric MIPS-to-Cosine query space.
+
+```python
+from rusket.export.alignment import mips_to_cosine_queries
+
+mips_to_cosine_queries(user_factors: 'Any', *, has_bias: 'bool' = False) -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_factors | array-like of shape (n_users, dim) | Finite 2-D user factor matrix. |
+| has_bias | bool, default=False | Whether item vectors were augmented with item biases. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Augmented ``float32`` query matrix of shape ``(n_users, dim + (2 if has_bias else 1))``. |
+
+---
+
+### `l2_normalize_rows`
+
+L2-normalize each row of a 2-D float32 matrix (zero rows remain zero).
+
+```python
+from rusket.export.alignment import l2_normalize_rows
+
+l2_normalize_rows(matrix: 'Any') -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| matrix | array-like of shape (n_rows, dim) | Finite 2-D matrix. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Row-normalized ``float32`` matrix with the same shape. |
+
+---
+
+### `rrf_fuse`
+
+Combine multiple ranked item lists via weighted Reciprocal Rank Fusion (RRF).
+
+```python
+from rusket.export.alignment import rrf_fuse
+
+rrf_fuse(rankings: 'Sequence[Sequence[int] | np.ndarray]', *, weights: 'Sequence[float] | np.ndarray | None' = None, rrf_k: 'float' = 60.0, top_n: 'int' = 10) -> 'tuple[np.ndarray, np.ndarray]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| rankings | Sequence[Sequence[int] \| np.ndarray] | Ranked lists of non-negative integer item IDs (negative IDs ignored; duplicates within a list count at their first occurrence). |
+| weights | Sequence[float] \| np.ndarray \| None, default=None | Optional non-negative per-list weights (defaults to ``1.0`` each). |
+| rrf_k | float, default=60.0 | Positive smoothing constant ``k`` in ``w / (k + rank)``. |
+| top_n | int, default=10 | Maximum number of fused results to return. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| tuple[np.ndarray, np.ndarray] |  | ``(item_ids, scores)`` with dtypes ``(int32, float32)``. |
 
 ---
 
@@ -5236,9 +7281,41 @@ SemanticIDTokenizer(n_levels: 'int' = 3, codebook_size: 'int' = 256, max_iter: '
 | deduplicate | bool, default=False | If ``True``, ``encode()`` defaults to collision-free tuples via ``encode_unique()``. |
 | seed | int, default=42 | Deterministic PRNG seed. |
 
+#### `SemanticIDTokenizer.assign_unique_codes`
+
+Assign persistent, collision-free Semantic IDs ``(len(item_keys), n_levels + 1)``.
+
+Known keys retain their previously assigned codes even if their embeddings
+change, duplicate keys within a batch reuse the first assignment, and suffix
+counters only increment.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.assign_unique_codes
+
+SemanticIDTokenizer.assign_unique_codes(item_keys: 'Sequence[str]', embeddings: 'np.ndarray') -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_keys | Sequence[str] | Non-empty string keys identifying each row. |
+| embeddings | array-like of shape (n_samples, dim) | Finite float32 embedding matrix. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Assigned ``int32`` code matrix of shape ``(n_samples, n_levels + 1)``. |
+
+---
+
 #### `SemanticIDTokenizer.decode`
 
-Decode Semantic ID tuples ``(n_samples, n_levels)`` back to dense vectors.
+Decode Semantic ID tuples back to dense vectors.
+
+Accepts both ``(n_samples, n_levels)`` and ``(n_samples, n_levels + 1)``
+arrays (any trailing collision-disambiguation suffix column is ignored).
 
 ```python
 from rusket.export.semantic_ids import SemanticIDTokenizer.decode
@@ -5284,6 +7361,30 @@ SemanticIDTokenizer.fit(embeddings: 'np.ndarray') -> 'SemanticIDTokenizer'
 
 ---
 
+#### `SemanticIDTokenizer.get_assigned_code`
+
+Return the persistently assigned code (including suffix) for ``item_key``.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.get_assigned_code
+
+SemanticIDTokenizer.get_assigned_code(item_key: 'str') -> 'np.ndarray | None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_key | str | Item key previously passed to :meth:`assign_unique_codes`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray \| None |  | 1-D ``int32`` array of length ``n_levels + 1``, or ``None`` if unassigned. |
+
+---
+
 #### `SemanticIDTokenizer.reconstruction_error`
 
 Return mean squared reconstruction error on ``embeddings``.
@@ -5293,6 +7394,32 @@ from rusket.export.semantic_ids import SemanticIDTokenizer.reconstruction_error
 
 SemanticIDTokenizer.reconstruction_error(embeddings: 'np.ndarray') -> 'float'
 ```
+
+---
+
+#### `SemanticIDTokenizer.to_prefix_tokens`
+
+Convert Semantic ID tuples into cumulative hierarchical prefix tokens.
+
+```python
+from rusket.export.semantic_ids import SemanticIDTokenizer.to_prefix_tokens
+
+SemanticIDTokenizer.to_prefix_tokens(codes: 'np.ndarray', *, prefix: 'str' = 'sid', include_suffix: 'bool' = False) -> 'list[list[str]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| codes | array-like of shape (n_samples, n_levels) or (n_samples, n_levels + 1) | Integer Semantic ID matrix. |
+| prefix | str, default="sid" | Token namespace prefix. |
+| include_suffix | bool, default=False | Whether to append the collision-disambiguation suffix token. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| list[list[str]] |  | Hierarchical token list per row. |
 
 ---
 
@@ -5323,9 +7450,41 @@ RQKMeans(n_levels: 'int' = 3, codebook_size: 'int' = 256, max_iter: 'int' = 25, 
 | deduplicate | bool, default=False | If ``True``, ``encode()`` defaults to collision-free tuples via ``encode_unique()``. |
 | seed | int, default=42 | Deterministic PRNG seed. |
 
+#### `RQKMeans.assign_unique_codes`
+
+Assign persistent, collision-free Semantic IDs ``(len(item_keys), n_levels + 1)``.
+
+Known keys retain their previously assigned codes even if their embeddings
+change, duplicate keys within a batch reuse the first assignment, and suffix
+counters only increment.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.assign_unique_codes
+
+RQKMeans.assign_unique_codes(item_keys: 'Sequence[str]', embeddings: 'np.ndarray') -> 'np.ndarray'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_keys | Sequence[str] | Non-empty string keys identifying each row. |
+| embeddings | array-like of shape (n_samples, dim) | Finite float32 embedding matrix. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray |  | Assigned ``int32`` code matrix of shape ``(n_samples, n_levels + 1)``. |
+
+---
+
 #### `RQKMeans.decode`
 
-Decode Semantic ID tuples ``(n_samples, n_levels)`` back to dense vectors.
+Decode Semantic ID tuples back to dense vectors.
+
+Accepts both ``(n_samples, n_levels)`` and ``(n_samples, n_levels + 1)``
+arrays (any trailing collision-disambiguation suffix column is ignored).
 
 ```python
 from rusket.export.semantic_ids import RQKMeans.decode
@@ -5371,6 +7530,30 @@ RQKMeans.fit(embeddings: 'np.ndarray') -> 'SemanticIDTokenizer'
 
 ---
 
+#### `RQKMeans.get_assigned_code`
+
+Return the persistently assigned code (including suffix) for ``item_key``.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.get_assigned_code
+
+RQKMeans.get_assigned_code(item_key: 'str') -> 'np.ndarray | None'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| item_key | str | Item key previously passed to :meth:`assign_unique_codes`. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| np.ndarray \| None |  | 1-D ``int32`` array of length ``n_levels + 1``, or ``None`` if unassigned. |
+
+---
+
 #### `RQKMeans.reconstruction_error`
 
 Return mean squared reconstruction error on ``embeddings``.
@@ -5380,6 +7563,32 @@ from rusket.export.semantic_ids import RQKMeans.reconstruction_error
 
 RQKMeans.reconstruction_error(embeddings: 'np.ndarray') -> 'float'
 ```
+
+---
+
+#### `RQKMeans.to_prefix_tokens`
+
+Convert Semantic ID tuples into cumulative hierarchical prefix tokens.
+
+```python
+from rusket.export.semantic_ids import RQKMeans.to_prefix_tokens
+
+RQKMeans.to_prefix_tokens(codes: 'np.ndarray', *, prefix: 'str' = 'sid', include_suffix: 'bool' = False) -> 'list[list[str]]'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| codes | array-like of shape (n_samples, n_levels) or (n_samples, n_levels + 1) | Integer Semantic ID matrix. |
+| prefix | str, default="sid" | Token namespace prefix. |
+| include_suffix | bool, default=False | Whether to append the collision-disambiguation suffix token. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| list[list[str]] |  | Hierarchical token list per row. |
 
 ---
 
@@ -5396,14 +7605,14 @@ at Twitter/X, YouTube, and Spotify.
 ```python
 from rusket.evaluation.pipeline import Pipeline
 
-Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None, rules: 'Any | list[Any] | None' = None, filter: 'Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None' = None, merge_strategy: "Literal['max', 'mean', 'sum', 'rrf']" = 'max') -> 'None'
+Pipeline(retrieve: 'Any | Mapping[str, Any] | Sequence[tuple[str, Any]] | Sequence[Any] | None' = None, rerank: 'Any | None' = None, rules: 'Any | list[Any] | None' = None, filter: 'Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None' = None, merge_strategy: "Literal['max', 'mean', 'sum', 'rrf']" = 'max') -> 'None'
 ```
 
 **Parameters**
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| retrieve | list or single model | One or more ``ImplicitRecommender`` instances used for candidate generation.  Each model's ``recommend_items()`` is called and results are merged. |
+| retrieve | model, mapping, sequence of (name, model), or sequence of models | One or more ``ImplicitRecommender`` instances used for candidate generation.  Accepts a single model, a sequence of models, a ``Mapping[str, model]``, or a sequence of ``(name, model)`` pairs. Unique names are stored in ``self.retriever_names``. |
 | rerank | model, optional | An ``ImplicitRecommender`` used to re-score the merged candidate set. Typically a heavier model (e.g. BPR or LightGCN) that produces higher-quality rankings on a smaller candidate pool. |
 | rules | model or list, optional | One or more ``RuleBasedRecommender`` instances.  Rules are evaluated for the user's history and injected into the candidate set *after* re-ranking, with an artificially boosted score (e.g., +1,000,000) to ensure they always surface at the very top of the final recommendations. |
 | filter | callable, optional | A function ``(item_ids, scores) -> (filtered_ids, filtered_scores)`` applied at the very end.  Use for block lists, category restrictions, recency filters, NSFW removal, etc. |
@@ -5423,6 +7632,41 @@ Pipeline(retrieve: 'Any | list[Any] | None' = None, rerank: 'Any | None' = None,
 ... )
 >>> items, scores = pipeline.recommend(user_id=42, n=10)
 ```
+
+#### `Pipeline.candidate_features`
+
+Build a per-candidate feature table across all retrievers and optional reranker.
+
+```python
+from rusket.evaluation.pipeline import Pipeline.candidate_features
+
+Pipeline.candidate_features(user_id: 'int', *, n_candidates: 'int' = 100, exclude_seen: 'bool' = True, active_items: 'Any | None' = None, candidate_ids: 'Any | None' = None, rrf_k: 'float' = 60.0) -> 'pd.DataFrame'
+```
+
+**Parameters**
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| user_id | int | Target user index (or user ID accepted by the component models). |
+| n_candidates | int, default=100 | Number of top candidates to retrieve from each retriever. |
+| exclude_seen | bool, default=True | Whether to exclude items the user has already interacted with during retrieval. |
+| active_items | sequence of int, optional | Restrict retrieved candidates to these non-negative item IDs when ``candidate_ids`` is ``None`` (and when computing per-retriever ranks/RRF). |
+| candidate_ids | sequence of int, optional | Explicit candidate item IDs to score. When ``None``, uses the sorted unique union of candidates retrieved by all retrievers. |
+| rrf_k | float, default=60.0 | Reciprocal Rank Fusion smoothing constant. Must be finite and ``>= 0.0``. |
+
+**Returns**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| pd.DataFrame |  | Columns ``["item_id", *per_retriever_cols, "rrf_score", ...]`` where each named retriever contributes ``"{name}_score"``, ``"{name}_rank"`` (1-based ``float``, ``np.nan`` if not retrieved), and ``"{name}_rrf"`` (``1.0 / (rrf_k + rank)`` if retrieved, else ``0.0``). Includes ``"reranker_score"`` when ``self.reranker is not None``. Sorted by ``reranker_score`` (if present) or ``rrf_score`` descending, breaking ties by ascending ``item_id``. |
+
+**Raises**
+
+| Exception | Condition |
+| --- | --- |
+| ValueError |  | If ``rrf_k``, ``n_candidates``, ``active_items``, or ``candidate_ids`` are invalid, or if a retriever name collides with reserved columns. |
+
+---
 
 #### `Pipeline.recommend`
 

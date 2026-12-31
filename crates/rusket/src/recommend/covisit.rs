@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::math::scoring::cmp_score_desc;
+use crate::recommend::graph_prior::{SparsePrior, blend_csr_graphs};
 
 /// Pairwise time-decay kernel applied to the elapsed gap `dt = |t_b - t_a|`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -541,11 +542,60 @@ impl CoVisitationModel {
         Ok(model)
     }
 
+    /// Blend this co-visitation matrix with a directed [`SparsePrior`], preserving all metadata.
+    pub fn blend_prior(
+        &self,
+        prior: &SparsePrior,
+        alpha: f32,
+        top_k: Option<usize>,
+        preserve_empty_prior_rows: bool,
+    ) -> Result<CoVisitationModel> {
+        let (indptr, indices, data) = blend_csr_graphs(
+            &self.indptr,
+            &self.indices,
+            &self.data,
+            prior,
+            alpha,
+            top_k,
+            preserve_empty_prior_rows,
+            true,
+        )?;
+        Ok(CoVisitationModel {
+            n_items: self.n_items,
+            indptr,
+            indices,
+            data,
+            time_decay: self.time_decay,
+            time_decay_tau: self.time_decay_tau,
+            recency_half_life: self.recency_half_life,
+            event_weights: self.event_weights.clone(),
+        })
+    }
+
     /// Return the top-`k` most similar neighbors for `item_id`.
     pub fn similar_items(&self, item_id: usize, k: usize) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.similar_items_masked(item_id, k, None)
+    }
+
+    /// Return the top-`k` most similar active neighbors for `item_id`.
+    pub fn similar_items_masked(
+        &self,
+        item_id: usize,
+        k: usize,
+        active_mask: Option<&[bool]>,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
         if item_id >= self.n_items {
             return Err(Error::InvalidIndex(format!(
                 "item_id {item_id} >= n_items ({})",
+                self.n_items
+            )));
+        }
+        if let Some(mask) = active_mask
+            && mask.len() != self.n_items
+        {
+            return Err(Error::InvalidShape(format!(
+                "active_mask len {} != n_items ({})",
+                mask.len(),
                 self.n_items
             )));
         }
@@ -554,25 +604,57 @@ impl CoVisitationModel {
         }
         let start = self.indptr[item_id] as usize;
         let end = self.indptr[item_id + 1] as usize;
-        let take = k.min(end - start);
-        Ok((
-            self.indices[start..start + take].to_vec(),
-            self.data[start..start + take].to_vec(),
-        ))
+        let mut ids = Vec::with_capacity(k.min(end - start));
+        let mut vals = Vec::with_capacity(k.min(end - start));
+        for p in start..end {
+            let nbr = self.indices[p];
+            if active_mask.is_some_and(|m| !m[nbr as usize]) {
+                continue;
+            }
+            ids.push(nbr);
+            vals.push(self.data[p]);
+            if ids.len() == k {
+                break;
+            }
+        }
+        Ok((ids, vals))
     }
 
-    /// Recommend top-`k` items given a user/session interaction history.
-    pub fn recommend_items(
+    /// Return the top-`k` most similar active neighbors for a batch of items.
+    pub fn similar_items_batch(
+        &self,
+        item_ids: &[usize],
+        k: usize,
+        active_mask: Option<&[bool]>,
+    ) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+        if let Some(mask) = active_mask
+            && mask.len() != self.n_items
+        {
+            return Err(Error::InvalidShape(format!(
+                "active_mask len {} != n_items ({})",
+                mask.len(),
+                self.n_items
+            )));
+        }
+        #[cfg(feature = "parallel")]
+        let out: Result<Vec<_>> = item_ids
+            .par_iter()
+            .map(|&id| self.similar_items_masked(id, k, active_mask))
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let out: Result<Vec<_>> = item_ids
+            .iter()
+            .map(|&id| self.similar_items_masked(id, k, active_mask))
+            .collect();
+        out
+    }
+
+    fn history_weights(
         &self,
         history_items: &[usize],
         history_times: Option<&[f64]>,
         history_events: Option<&[u8]>,
-        k: usize,
-        exclude_seen: bool,
-    ) -> (Vec<i32>, Vec<f32>) {
-        if k == 0 || self.n_items == 0 || history_items.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
+    ) -> Vec<(usize, f64)> {
         let times_opt = history_times.filter(|t| t.len() == history_items.len());
         let events_opt = history_events.filter(|e| e.len() == history_items.len());
         let t_ref = times_opt.map(|ts| {
@@ -581,7 +663,6 @@ impl CoVisitationModel {
                 .filter(|v| v.is_finite())
                 .fold(f64::NEG_INFINITY, f64::max)
         });
-        let seen: Option<AHashSet<usize>> = exclude_seen.then(|| history_items.iter().copied().collect());
 
         let mut event_scale: AHashMap<u8, f64> = AHashMap::new();
         if events_opt.is_some() && !self.event_weights.is_empty() {
@@ -591,7 +672,7 @@ impl CoVisitationModel {
             }
         }
 
-        let mut scores: AHashMap<i32, f64> = AHashMap::new();
+        let mut weighted = Vec::with_capacity(history_items.len());
         for (idx, &item) in history_items.iter().enumerate() {
             if item >= self.n_items {
                 continue;
@@ -607,14 +688,89 @@ impl CoVisitationModel {
                 .and_then(|es| event_scale.get(&es[idx]).copied())
                 .unwrap_or(1.0);
             let h_w = recency_w * ev_w;
-            if h_w <= 0.0 || !h_w.is_finite() {
-                continue;
+            if h_w > 0.0 && h_w.is_finite() {
+                weighted.push((item, h_w));
             }
+        }
+        weighted
+    }
+
+    /// Score an explicit list of candidate item IDs using the exact same history weighting as [`Self::recommend_items`].
+    ///
+    /// Preserves candidate order and duplicates; rejects negative or out-of-bounds candidate IDs.
+    pub fn score_candidates(
+        &self,
+        history_items: &[usize],
+        history_times: Option<&[f64]>,
+        history_events: Option<&[u8]>,
+        candidate_ids: &[i32],
+    ) -> Result<Vec<f32>> {
+        let mut cand_scores: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
+        for &cid in candidate_ids {
+            if cid < 0 || (cid as usize) >= self.n_items {
+                return Err(Error::InvalidIndex(format!(
+                    "candidate item_id {cid} out of bounds for n_items={}",
+                    self.n_items
+                )));
+            }
+            cand_scores.entry(cid).or_insert(0.0);
+        }
+        if candidate_ids.is_empty() || history_items.is_empty() || self.n_items == 0 {
+            return Ok(vec![0.0; candidate_ids.len()]);
+        }
+
+        let weighted = self.history_weights(history_items, history_times, history_events);
+        for (item, h_w) in weighted {
+            let start = self.indptr[item] as usize;
+            let end = self.indptr[item + 1] as usize;
+            for p in start..end {
+                if let Some(acc) = cand_scores.get_mut(&self.indices[p]) {
+                    *acc += h_w * (self.data[p] as f64);
+                }
+            }
+        }
+
+        Ok(candidate_ids.iter().map(|cid| cand_scores[cid] as f32).collect())
+    }
+
+    /// Recommend top-`k` items given a user/session interaction history.
+    pub fn recommend_items(
+        &self,
+        history_items: &[usize],
+        history_times: Option<&[f64]>,
+        history_events: Option<&[u8]>,
+        k: usize,
+        exclude_seen: bool,
+    ) -> (Vec<i32>, Vec<f32>) {
+        self.recommend_items_masked(history_items, history_times, history_events, k, exclude_seen, None)
+    }
+
+    /// Recommend top-`k` active items given a user/session interaction history.
+    pub fn recommend_items_masked(
+        &self,
+        history_items: &[usize],
+        history_times: Option<&[f64]>,
+        history_events: Option<&[u8]>,
+        k: usize,
+        exclude_seen: bool,
+        active_mask: Option<&[bool]>,
+    ) -> (Vec<i32>, Vec<f32>) {
+        if k == 0 || self.n_items == 0 || history_items.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let seen: Option<AHashSet<usize>> = exclude_seen.then(|| history_items.iter().copied().collect());
+        let weighted = self.history_weights(history_items, history_times, history_events);
+
+        let mut scores: AHashMap<i32, f64> = AHashMap::new();
+        for (item, h_w) in weighted {
             let start = self.indptr[item] as usize;
             let end = self.indptr[item + 1] as usize;
             for p in start..end {
                 let nbr = self.indices[p];
                 if seen.as_ref().is_some_and(|s| s.contains(&(nbr as usize))) {
+                    continue;
+                }
+                if active_mask.is_some_and(|m| !m.get(nbr as usize).copied().unwrap_or(false)) {
                     continue;
                 }
                 *scores.entry(nbr).or_insert(0.0) += h_w * (self.data[p] as f64);
@@ -753,5 +909,73 @@ mod tests {
             assert_eq!(decoded.n_items(), model.n_items());
             assert_eq!(decoded.csr(), model.csr());
         }
+    }
+
+    #[test]
+    fn blend_prior_preserves_metadata_and_row_ordering() {
+        use crate::recommend::graph_prior::RowNorm;
+
+        let model = CoVisitation::new()
+            .time_decay(TimeDecay::Exponential)
+            .time_decay_tau(120.0)
+            .recency_half_life(600.0)
+            .event_weights(vec![(0, 1, 3.0), (1, 1, 5.0)])
+            .alpha(0.0)
+            .beta(0.0)
+            .fit(&[vec![0, 1]], Some(&[vec![0.0, 10.0]]), Some(&[vec![0, 1]]), 3)
+            .unwrap();
+        let prior = SparsePrior::from_edges(3, &[0], &[2], &[1.0], None, None, true, RowNorm::L1).unwrap();
+        let blended = model.blend_prior(&prior, 0.5, None, true).unwrap();
+
+        assert_eq!(blended.time_decay(), TimeDecay::Exponential);
+        assert_eq!(blended.time_decay_tau(), 120.0);
+        assert_eq!(blended.recency_half_life, 600.0);
+        assert_eq!(blended.event_weights, vec![(0, 1, 3.0), (1, 1, 5.0)]);
+
+        let (ids, scores) = blended.similar_items(0, 2).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(scores[0] >= scores[1]);
+        assert!(ids.contains(&1) && ids.contains(&2));
+    }
+
+    #[test]
+    fn masked_similar_batch_recommend_and_score_candidates() {
+        let model = CoVisitation::new()
+            .time_decay(TimeDecay::Inverse)
+            .time_decay_tau(100.0)
+            .recency_half_life(100.0)
+            .event_weights(vec![(0, 0, 1.0), (1, 0, 3.0)])
+            .alpha(0.0)
+            .beta(0.0)
+            .fit(
+                &[vec![0, 1, 2], vec![0, 3]],
+                Some(&[vec![0.0, 10.0, 20.0], vec![0.0, 5.0]]),
+                Some(&[vec![0, 0, 0], vec![0, 0]]),
+                4,
+            )
+            .unwrap();
+
+        let mask = [true, false, true, true];
+        let (sim_ids, _) = model.similar_items_masked(0, 2, Some(&mask)).unwrap();
+        assert!(!sim_ids.contains(&1));
+        assert_eq!(sim_ids.len(), 2);
+
+        let batch = model.similar_items_batch(&[0, 1], 2, Some(&mask)).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0, sim_ids);
+        assert!(model.similar_items_masked(0, 1, Some(&[true])).is_err());
+
+        let (rec_ids, rec_scores) =
+            model.recommend_items_masked(&[0], Some(&[100.0]), Some(&[1]), 3, true, Some(&mask));
+        assert!(!rec_ids.contains(&1));
+        let cand_scores = model
+            .score_candidates(&[0], Some(&[100.0]), Some(&[1]), &[rec_ids[0], 0, rec_ids[0]])
+            .unwrap();
+        assert_eq!(cand_scores.len(), 3);
+        assert!((cand_scores[0] - rec_scores[0]).abs() < 1e-6);
+        assert_eq!(cand_scores[1], 0.0);
+        assert_eq!(cand_scores[0], cand_scores[2]);
+        assert!(model.score_candidates(&[0], None, None, &[-1]).is_err());
+        assert!(model.score_candidates(&[0], None, None, &[99]).is_err());
     }
 }

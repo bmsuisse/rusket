@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::data::CsrView;
 use crate::error::{Error, Result};
-use crate::math::scoring::{cmp_score_desc, top_k_from_scores};
+use crate::math::scoring::{checked_csr_row, cmp_score_desc, top_k_from_scores, top_k_from_scores_masked};
 
 thread_local! {
     /// Per-thread scratch buffers `(scores, seen, touched)` for sparse row accumulation.
@@ -420,6 +420,230 @@ impl Rp3BetaModel {
     }
 }
 
+fn validate_rp3beta_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<()> {
+    let expected_indptr = n_items
+        .checked_add(1)
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflow".into()))?;
+    if w_indptr.len() != expected_indptr {
+        return Err(Error::InvalidShape(format!(
+            "w_indptr length {} != n_items + 1 ({expected_indptr})",
+            w_indptr.len(),
+        )));
+    }
+    if w_indices.len() != w_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "w_indices length ({}) != w_data length ({})",
+            w_indices.len(),
+            w_data.len()
+        )));
+    }
+    if let Some(mask) = active_mask
+        && mask.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "active_mask length {} != n_items ({n_items})",
+            mask.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Score all items from borrowed RP3beta CSR slices (`s = x * W`) and return top-`n`.
+///
+/// Validates accessed CSR rows in `O(row_nnz)` without cloning or scanning the full matrix.
+#[allow(clippy::too_many_arguments)]
+pub fn rp3beta_recommend_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    n: usize,
+    exclude_sorted: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_rp3beta_csr(w_indptr, w_indices, w_data, n_items, active_mask)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    if n == 0 || n_items == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut scores = vec![0.0f32; n_items];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        let (cols, vals) = checked_csr_row(w_indptr, w_indices, w_data, i_raw as usize, n_items)?;
+        for (&j, &w_ij) in cols.iter().zip(vals.iter()) {
+            scores[j as usize] += u_i * w_ij;
+        }
+    }
+    Ok(top_k_from_scores_masked(&scores, n, exclude_sorted, active_mask))
+}
+
+/// Recommend top-`n` items for a batch of users from borrowed RP3beta and interaction CSR slices.
+#[allow(clippy::too_many_arguments)]
+pub fn rp3beta_recommend_batch_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    fit_indptr: &[i64],
+    fit_indices: &[i32],
+    fit_data: &[f32],
+    user_ids: &[usize],
+    n: usize,
+    exclude_seen: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_rp3beta_csr(w_indptr, w_indices, w_data, n_items, active_mask)?;
+    if fit_indices.len() != fit_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "fit_indices length ({}) != fit_data length ({})",
+            fit_indices.len(),
+            fit_data.len()
+        )));
+    }
+    let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        let (idx, val) = checked_csr_row(fit_indptr, fit_indices, fit_data, uid, n_items)?;
+        let excl = if exclude_seen { Some(idx) } else { None };
+        rp3beta_recommend_from_csr(w_indptr, w_indices, w_data, n_items, idx, val, n, excl, active_mask)
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
+    out
+}
+
+/// Return the top-`n` most similar items to `item_id` from borrowed RP3beta CSR slices.
+///
+/// Runs in `O(row_nnz)`, excluding `item_id`, non-finite entries, and inactive items.
+pub fn rp3beta_similar_items_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    item_id: usize,
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_rp3beta_csr(w_indptr, w_indices, w_data, n_items, active_mask)?;
+    if item_id >= n_items {
+        return Err(Error::InvalidIndex(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let (cols, vals) = checked_csr_row(w_indptr, w_indices, w_data, item_id, n_items)?;
+    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(cols.len());
+    for (&j_raw, &v) in cols.iter().zip(vals.iter()) {
+        let j = j_raw as usize;
+        if j != item_id && v.is_finite() && active_mask.is_none_or(|m| m[j]) {
+            candidates.push((j_raw, v));
+        }
+    }
+    if candidates.len() > n {
+        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
+        candidates.truncate(n);
+    }
+    candidates.sort_unstable_by(cmp_score_desc);
+    let ids = candidates.iter().map(|&(id, _)| id).collect();
+    let out_vals = candidates.iter().map(|&(_, v)| v).collect();
+    Ok((ids, out_vals))
+}
+
+/// Return top-`n` similar items for a batch of `item_ids` from borrowed RP3beta CSR slices.
+pub fn rp3beta_similar_items_batch_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    item_ids: &[usize],
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_rp3beta_csr(w_indptr, w_indices, w_data, n_items, active_mask)?;
+    let work = |&item_id: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        rp3beta_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, item_id, n, active_mask)
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = item_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = item_ids.iter().map(work).collect();
+    out
+}
+
+/// Compute exact RP3beta scores `x * W` only for `candidate_ids`, preserving order and duplicates.
+pub fn rp3beta_score_candidates_from_csr(
+    w_indptr: &[i64],
+    w_indices: &[i32],
+    w_data: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    validate_rp3beta_csr(w_indptr, w_indices, w_data, n_items, None)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    for &i_raw in user_indices {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+    }
+    let mut cand_scores: ahash::AHashMap<i32, f32> = ahash::AHashMap::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+        cand_scores.entry(cid).or_insert(0.0);
+    }
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        let (cols, vals) = checked_csr_row(w_indptr, w_indices, w_data, i_raw as usize, n_items)?;
+        for (&j, &w_ij) in cols.iter().zip(vals.iter()) {
+            if let Some(acc) = cand_scores.get_mut(&j) {
+                *acc += u_i * w_ij;
+            }
+        }
+    }
+
+    Ok(candidate_ids.iter().map(|cid| cand_scores[cid]).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +732,161 @@ mod tests {
         let model = Rp3Beta::new().fit(&csr.as_view()).unwrap();
         assert!(model.similar_items(99, 5).is_err());
         assert!(model.recommend_items(&[0, 1], &[1.0], 5, None).is_err());
+    }
+
+    fn model_csr_i64_i32(model: &Rp3BetaModel) -> (Vec<i64>, Vec<i32>) {
+        let ip = model.indptr.iter().map(|&v| v as i64).collect();
+        let ix = model.indices.iter().map(|&v| v as i32).collect();
+        (ip, ix)
+    }
+
+    #[test]
+    fn rp3beta_borrowed_slice_kernels_match_owned_model() {
+        let csr = clustered_csr();
+        let model = Rp3Beta::new()
+            .alpha(0.85)
+            .beta(0.4)
+            .top_k(10)
+            .fit(&csr.as_view())
+            .unwrap();
+        let (w_ip, w_ix) = model_csr_i64_i32(&model);
+        let fit_v = csr.as_view();
+        let (u_ix, u_dt) = fit_v.row(0).unwrap();
+
+        // recommend_from_csr parity
+        let expected = model.recommend_items(u_ix, u_dt, 5, Some(u_ix)).unwrap();
+        let actual = rp3beta_recommend_from_csr(
+            &w_ip,
+            &w_ix,
+            &model.data,
+            model.n_items,
+            u_ix,
+            u_dt,
+            5,
+            Some(u_ix),
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        // recommend_from_csr with active_mask
+        let mut mask = vec![true; model.n_items];
+        mask[3] = false;
+        let masked = rp3beta_recommend_from_csr(
+            &w_ip,
+            &w_ix,
+            &model.data,
+            model.n_items,
+            u_ix,
+            u_dt,
+            5,
+            Some(u_ix),
+            Some(&mask),
+        )
+        .unwrap();
+        assert!(!masked.0.contains(&3));
+
+        // recommend_batch_from_csr parity
+        let batch_expected = model.recommend_batch(&fit_v, &[0, 4], 4, true).unwrap();
+        let batch_actual = rp3beta_recommend_batch_from_csr(
+            &w_ip,
+            &w_ix,
+            &model.data,
+            model.n_items,
+            fit_v.indptr(),
+            fit_v.indices(),
+            fit_v.data(),
+            &[0, 4],
+            4,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(batch_actual, batch_expected);
+
+        // similar_items and similar_items_batch parity + active_mask
+        let sim_exp = model.similar_items(0, 4).unwrap();
+        let sim_act = rp3beta_similar_items_from_csr(&w_ip, &w_ix, &model.data, model.n_items, 0, 4, None).unwrap();
+        assert_eq!(sim_act, sim_exp);
+        let sim_batch =
+            rp3beta_similar_items_batch_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[0, 4], 3, Some(&mask))
+                .unwrap();
+        assert!(!sim_batch[0].0.contains(&3));
+        assert_eq!(
+            sim_batch[1],
+            rp3beta_similar_items_from_csr(&w_ip, &w_ix, &model.data, model.n_items, 4, 3, Some(&mask)).unwrap()
+        );
+
+        // score_candidates parity including duplicates
+        let all_ids: Vec<i32> = (0..model.n_items as i32).collect();
+        let (full_ids, full_scores) = model.recommend_items(u_ix, u_dt, model.n_items, None).unwrap();
+        let cands = [3, 0, 7, 3, 2];
+        let cand_scores =
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, u_ix, u_dt, &cands).unwrap();
+        assert_eq!(cand_scores.len(), cands.len());
+        assert_eq!(cand_scores[0], cand_scores[3]);
+        for (&cid, &sc) in cands.iter().zip(cand_scores.iter()) {
+            let pos = full_ids.iter().position(|&id| id == cid).unwrap();
+            assert_eq!(sc, full_scores[pos]);
+        }
+        assert_eq!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, u_ix, u_dt, &all_ids)
+                .unwrap()
+                .len(),
+            model.n_items
+        );
+    }
+
+    #[test]
+    fn rp3beta_borrowed_slice_validation_and_zero_len() {
+        let csr = clustered_csr();
+        let model = Rp3Beta::new().fit(&csr.as_view()).unwrap();
+        let (w_ip, w_ix) = model_csr_i64_i32(&model);
+        let bad_mask = [true; 2];
+
+        assert!(
+            rp3beta_recommend_from_csr(&w_ip[..3], &w_ix, &model.data, model.n_items, &[], &[], 3, None, None).is_err()
+        );
+        assert!(
+            rp3beta_recommend_from_csr(
+                &w_ip,
+                &w_ix,
+                &model.data,
+                model.n_items,
+                &[],
+                &[],
+                3,
+                None,
+                Some(&bad_mask)
+            )
+            .is_err()
+        );
+        assert!(
+            rp3beta_similar_items_from_csr(&w_ip, &w_ix, &model.data, model.n_items, 0, 3, Some(&bad_mask)).is_err()
+        );
+        assert!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[0], &[1.0, 2.0], &[1])
+                .is_err()
+        );
+        assert!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[99], &[1.0], &[1]).is_err()
+        );
+        assert!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[0], &[1.0], &[-1]).is_err()
+        );
+        assert!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[0], &[1.0], &[99]).is_err()
+        );
+        assert!(
+            rp3beta_score_candidates_from_csr(&w_ip, &w_ix, &model.data, model.n_items, &[0], &[1.0], &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            rp3beta_recommend_from_csr(&[0], &[], &[], 0, &[], &[], 5, None, Some(&[]))
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 }

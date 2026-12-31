@@ -329,6 +329,8 @@ class ALS(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[Any, Any]:
         """Top-N items for a user. Set exclude_seen=False to include already-seen items."""
         import numpy as np
@@ -336,6 +338,11 @@ class ALS(ImplicitRecommender):
         self._check_fitted()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -357,6 +364,8 @@ class ALS(ImplicitRecommender):
                     end = self._fit_indptr[user_id + 1]
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
+                if active_mask is not None:
+                    scores[~active_mask] = -np.inf
                 from .._internal._validation import top_n_finite
 
                 return top_n_finite(scores, n, index_dtype=np.int32)
@@ -365,9 +374,9 @@ class ALS(ImplicitRecommender):
             exc_indptr = self._fit_indptr
             exc_indices = self._fit_indices
         else:
-            exc_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-            exc_indices = np.array([], dtype=np.int32)
-        ids, scores = _rust.als_recommend_items(
+            exc_indptr = None
+            exc_indices = None
+        ids, scores = _rust.als_recommend_items(  # type: ignore[call-arg]
             self._user_factors,
             self._item_factors,
             user_id,
@@ -377,8 +386,9 @@ class ALS(ImplicitRecommender):
             self._global_bias,
             self._user_biases,
             self._item_biases,
+            active_mask,
         )
-        return np.asarray(ids), np.asarray(scores)
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
     @classmethod
     def from_factors(
@@ -463,6 +473,8 @@ class ALS(ImplicitRecommender):
         exclude_seen: bool = True,
         format: Literal["pandas", "polars", "spark"] = "polars",
         exclude: Any = None,
+        *,
+        active_items: Any | None = None,
     ) -> Any:
         """Top-N items for all users efficiently computed in parallel.
 
@@ -482,6 +494,8 @@ class ALS(ImplicitRecommender):
             "everything this customer has ever bought or been quoted", which is
             a wider set than what the model was fitted on. Takes precedence
             over ``exclude_seen``.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
@@ -491,6 +505,9 @@ class ALS(ImplicitRecommender):
         import numpy as np
 
         self._check_fitted()
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
         if exclude is not None:
             from scipy import sparse as sp
 
@@ -506,20 +523,53 @@ class ALS(ImplicitRecommender):
             exc_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
             exc_indices = np.array([], dtype=np.int32)
 
-        u_ids, i_ids, scores = _rust.als_recommend_all(
-            self._user_factors,
-            self._item_factors,
-            n,
-            exc_indptr,
-            exc_indices,
-            self._global_bias,
-            self._user_biases,
-            self._item_biases,
-        )
-
-        u_ids_arr = np.asarray(u_ids)
-        i_ids_arr = np.asarray(i_ids)
-        scores_arr = np.asarray(scores)
+        if active_mask is None:
+            u_ids, i_ids, scores = _rust.als_recommend_all(
+                self._user_factors,
+                self._item_factors,
+                n,
+                exc_indptr,
+                exc_indices,
+                self._global_bias,
+                self._user_biases,
+                self._item_biases,
+            )
+            u_ids_arr = np.asarray(u_ids)
+            i_ids_arr = np.asarray(i_ids)
+            scores_arr = np.asarray(scores)
+        elif n == 0 or not np.any(active_mask):
+            u_ids_arr = np.empty(0, dtype=np.int32)
+            i_ids_arr = np.empty(0, dtype=np.int32)
+            scores_arr = np.empty(0, dtype=np.float32)
+        else:
+            u_parts: list[np.ndarray] = []
+            i_parts: list[np.ndarray] = []
+            s_parts: list[np.ndarray] = []
+            for uid in range(self._n_users):
+                ids_u, scores_u = _rust.als_recommend_items(  # type: ignore[call-arg]
+                    self._user_factors,
+                    self._item_factors,
+                    uid,
+                    n,
+                    exc_indptr,
+                    exc_indices,
+                    self._global_bias,
+                    self._user_biases,
+                    self._item_biases,
+                    active_mask,
+                )
+                if len(ids_u) > 0:
+                    u_parts.append(np.full(len(ids_u), uid, dtype=np.int32))
+                    i_parts.append(np.asarray(ids_u, dtype=np.int32))
+                    s_parts.append(np.asarray(scores_u, dtype=np.float32))
+            if u_parts:
+                u_ids_arr = np.concatenate(u_parts)
+                i_ids_arr = np.concatenate(i_parts)
+                scores_arr = np.concatenate(s_parts)
+            else:
+                u_ids_arr = np.empty(0, dtype=np.int32)
+                i_ids_arr = np.empty(0, dtype=np.int32)
+                scores_arr = np.empty(0, dtype=np.float32)
 
         if format == "pandas":
             # ponytail: build the pandas frame directly from numpy instead of

@@ -254,11 +254,309 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """Alias for item_factors, commonly used in GenAI/LLM contexts."""
         return self.item_factors
 
-    def similar_items(self, item_id: int, n: int = 5) -> tuple[Any, Any]:
+    def _resolve_active_mask(self, active_items: Any | None) -> Any | None:
+        """Validate ``active_items`` and return a contiguous bool mask of length ``n_items``.
+
+        Raises ``ValueError`` if any element is non-integer, boolean, or outside ``[0, n_items)``.
+        """
+        if active_items is None:
+            return None
+        import numpy as np
+
+        n_items = int(self._n_items)
+        mask = np.zeros(n_items, dtype=np.bool_)
+        if isinstance(active_items, (str, bytes)):
+            raise ValueError("active_items must be a 1-D iterable of integer item indices, not a string/bytes.")
+        if isinstance(active_items, np.ndarray):
+            if active_items.ndim != 1:
+                raise ValueError(f"active_items must be 1-D, got shape {active_items.shape}.")
+            if active_items.size == 0:
+                return mask
+            if active_items.dtype != object:
+                if active_items.dtype == np.bool_ or not np.issubdtype(active_items.dtype, np.integer):
+                    raise ValueError(f"active_items must contain integer item indices, got dtype {active_items.dtype}.")
+                if int(active_items.min()) < 0 or int(active_items.max()) >= n_items:
+                    raise ValueError(f"active_items indices must lie in [0, {n_items}).")
+                mask[active_items] = True
+                return np.ascontiguousarray(mask, dtype=np.bool_)
+
+        for raw in active_items:
+            if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+                raise ValueError(f"active_items elements must be integers (not bool), got {type(raw).__name__}.")
+            idx = int(raw)
+            if idx < 0 or idx >= n_items:
+                raise ValueError(f"active_items index {idx} is out of bounds for model with {n_items} items.")
+            mask[idx] = True
+        return np.ascontiguousarray(mask, dtype=np.bool_)
+
+    def _validate_candidate_ids(self, candidate_ids: Any) -> Any:
+        """Validate a 1-D sequence of integer candidate item IDs preserving order and duplicates."""
+        import numpy as np
+
+        n_items = int(self._n_items)
+        if candidate_ids is None or isinstance(candidate_ids, (str, bytes, set, frozenset, dict)):
+            raise ValueError("candidate_ids must be a 1-D ordered sequence of integer item indices.")
+        arr = candidate_ids if isinstance(candidate_ids, np.ndarray) else np.asarray(candidate_ids)
+        if arr.ndim != 1:
+            raise ValueError(f"candidate_ids must be 1-D, got shape {arr.shape}.")
+        if arr.size == 0:
+            return np.empty(0, dtype=np.int32)
+        if arr.dtype != object:
+            if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+                raise ValueError(f"candidate_ids must contain integer indices, got dtype {arr.dtype}.")
+            if int(arr.min()) < 0 or int(arr.max()) >= n_items:
+                raise ValueError(f"candidate_ids must lie in [0, {n_items}).")
+            return np.ascontiguousarray(arr, dtype=np.int32)
+
+        out = np.empty(arr.size, dtype=np.int32)
+        for pos, raw in enumerate(arr):
+            if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+                raise ValueError(f"candidate_ids elements must be integers (not bool), got {type(raw).__name__}.")
+            idx = int(raw)
+            if idx < 0 or idx >= n_items:
+                raise ValueError(f"candidate_ids index {idx} is out of bounds for model with {n_items} items.")
+            out[pos] = idx
+        return out
+
+    def _canonicalize_item_weights(self, items: Any, weights: Any | None = None) -> tuple[Any, Any]:
+        """Validate and canonicalize ``(items, weights)`` into unique ascending ``(ids_i32, weights_f32)``.
+
+        When ``weights`` is ``None``, duplicate item IDs are deduplicated with weight ``1.0``.
+        When ``weights`` is provided, duplicate item IDs sum their finite weights.
+        """
+        import numpy as np
+
+        item_ids = self._validate_candidate_ids(items)
+        if weights is None:
+            if item_ids.size == 0:
+                return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+            uniq = np.unique(item_ids).astype(np.int32, copy=False)
+            return np.ascontiguousarray(uniq, dtype=np.int32), np.ones(uniq.size, dtype=np.float32)
+
+        if isinstance(weights, (str, bytes, set, frozenset, dict)):
+            raise ValueError("weights must be a 1-D numeric sequence matching items length.")
+        w_arr = np.asarray(weights)
+        if w_arr.ndim != 1 or w_arr.size != item_ids.size:
+            raise ValueError(f"weights must be 1-D with length {item_ids.size}, got shape {w_arr.shape}.")
+        if w_arr.size == 0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        if w_arr.dtype == np.bool_:
+            raise ValueError("weights must contain finite numeric values, not bool.")
+        if w_arr.dtype == object:
+            for raw in w_arr:
+                if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.number)):
+                    raise ValueError(f"weights elements must be numeric (not bool), got {type(raw).__name__}.")
+        elif not (np.issubdtype(w_arr.dtype, np.integer) or np.issubdtype(w_arr.dtype, np.floating)):
+            raise ValueError(f"weights must contain finite numeric values, got dtype {w_arr.dtype}.")
+
+        w_f64 = w_arr.astype(np.float64, copy=False)
+        if not np.all(np.isfinite(w_f64)):
+            raise ValueError("weights must contain only finite values.")
+
+        uniq, inv = np.unique(item_ids, return_inverse=True)
+        summed = np.zeros(uniq.size, dtype=np.float64)
+        np.add.at(summed, inv, w_f64)
+        if not np.all(np.isfinite(summed)):
+            raise ValueError("Aggregated item weights must be finite.")
+        summed_f32 = summed.astype(np.float32)
+        if not np.all(np.isfinite(summed_f32)):
+            raise ValueError("Aggregated item weights overflow float32.")
+        return np.ascontiguousarray(uniq, dtype=np.int32), np.ascontiguousarray(summed_f32, dtype=np.float32)
+
+    def _get_factor_biases(self) -> tuple[float, Any | None, Any | None]:
+        """Return ``(global_bias, user_biases, item_biases)`` for factor-based models."""
+        gb_raw = getattr(self, "_global_bias", None)
+        if gb_raw is None:
+            gb_raw = getattr(self, "_global_mean", 0.0)
+        global_bias = float(gb_raw) if gb_raw is not None else 0.0
+        user_biases = getattr(self, "_user_biases", None)
+        item_biases = getattr(self, "_item_biases", None)
+        return global_bias, user_biases, item_biases
+
+    def score_candidates(self, user_id: int, candidate_ids: Any) -> Any:
+        """Score an explicit 1-D sequence of candidate item IDs, preserving order and duplicates.
+
+        Parameters
+        ----------
+        user_id : int
+            Internal zero-based user index.
+        candidate_ids : Sequence[int] or np.ndarray
+            Internal item indices in ``[0, n_items)``.
+
+        Returns
+        -------
+        np.ndarray of float32
+            Predicted scores aligned 1:1 with ``candidate_ids``.
+        """
+        import numpy as np
+
+        from .. import _rusket as _rust  # type: ignore[attr-defined]
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        try:
+            uf = self.user_factors
+            itf = self.item_factors
+        except (AttributeError, NotImplementedError) as exc:
+            raise NotImplementedError(f"{self.__class__.__name__} does not support score_candidates.") from exc
+
+        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
+            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
+        uid = int(user_id)
+        if uid < 0 or uid >= uf.shape[0]:
+            raise ValueError(f"user_id {uid} is out of bounds for model with {uf.shape[0]} users.")
+
+        cids = self._validate_candidate_ids(candidate_ids)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.float32)
+
+        global_bias, user_biases, item_biases = self._get_factor_biases()
+        u_bias = float(user_biases[uid]) if user_biases is not None else 0.0
+        ib_arr = None if item_biases is None else np.ascontiguousarray(item_biases, dtype=np.float32)
+        u_vec = np.ascontiguousarray(uf[uid], dtype=np.float32)
+        itf_arr = np.ascontiguousarray(itf, dtype=np.float32)
+        return np.asarray(
+            _rust.factor_score_candidates(
+                u_vec, itf_arr, cids, global_bias=global_bias, user_bias=u_bias, item_biases=ib_arr
+            ),
+            dtype=np.float32,
+        )
+
+    def rank_candidates(
+        self,
+        user_id: int,
+        candidate_ids: Any,
+        n: int | None = None,
+    ) -> tuple[Any, Any]:
+        """Score and rank an explicit list of candidate item IDs for a user.
+
+        Filters out non-finite scores and breaks ties deterministically by
+        ascending candidate item ID.
+
+        Parameters
+        ----------
+        user_id : int
+            Internal zero-based user index.
+        candidate_ids : Sequence[int] or np.ndarray
+            1-D sequence of internal item indices in ``[0, n_items)``.
+        n : int or None, default=None
+            Maximum number of ranked candidates to return. ``None`` returns all
+            finite candidates.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(item_ids_int32, scores_float32)`` sorted by descending score with
+            ascending item-ID tie breaking.
+        """
+        import numpy as np
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        cids = self._validate_candidate_ids(candidate_ids)
+        if n is not None:
+            if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)):
+                raise ValueError(f"n must be an integer or None, got {type(n).__name__}.")
+            if int(n) < 0:
+                raise ValueError(f"n must be non-negative, got {n}.")
+            if int(n) == 0:
+                return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+        scores = np.asarray(self.score_candidates(user_id, cids), dtype=np.float32)
+        valid = np.flatnonzero(np.isfinite(scores))
+        if valid.size == 0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        v_ids = cids[valid]
+        v_scores = scores[valid]
+        order = np.lexsort((v_ids, -v_scores))
+        if n is not None:
+            order = order[: int(n)]
+        return v_ids[order].astype(np.int32), v_scores[order].astype(np.float32)
+
+    def recommend_from_items(
+        self,
+        items: Any,
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        weights: Any | None = None,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Recommend top-N items from an ad-hoc item basket or weighted history.
+
+        For factor models, computes a weighted average of ``item_factors[items]``
+        and scores all eligible catalog items. Duplicate ``items`` are deduplicated
+        when ``weights`` is ``None`` and summed when ``weights`` is provided.
+
+        Parameters
+        ----------
+        items : Sequence[int] or np.ndarray
+            Internal item indices representing the seed basket or history.
+        n : int, default=10
+            Number of recommendations to return.
+        exclude_seen : bool, default=True
+            Whether to exclude the seed ``items`` from results.
+        weights : Sequence[float] or np.ndarray, optional
+            Optional finite per-item weights aligned with ``items``.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(item_ids_int32, scores_float32)`` sorted by descending score with
+            ascending item-ID tie breaking.
+        """
+        import numpy as np
+
+        from .._internal._validation import top_n_finite
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        try:
+            itf = self.item_factors
+        except (AttributeError, NotImplementedError) as exc:
+            raise NotImplementedError(f"{self.__class__.__name__} does not support recommend_from_items.") from exc
+
+        active_mask = self._resolve_active_mask(active_items)
+        item_ids, item_weights = self._canonicalize_item_weights(items, weights)
+        if n == 0 or item_ids.size == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+        denom = float(np.sum(np.abs(item_weights)))
+        if denom == 0.0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+        itf_f32 = np.asarray(itf, dtype=np.float32)
+        q_vec = ((item_weights / denom) @ itf_f32[item_ids]).astype(np.float32, copy=False)
+        scores = np.asarray(itf_f32 @ q_vec, dtype=np.float32).copy()
+        global_bias, _, item_biases = self._get_factor_biases()
+        if global_bias != 0.0:
+            scores += np.float32(global_bias)
+        if item_biases is not None:
+            scores += np.asarray(item_biases, dtype=np.float32)
+        if exclude_seen:
+            scores[item_ids] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
+        return top_n_finite(scores, n, index_dtype=np.int32)
+
+    def similar_items(
+        self,
+        item_id: int,
+        n: int = 5,
+        *,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
         """Find the most similar items to a given item ID.
 
         Computes cosine similarity between the specified item's latent vector
-        and all other item vectors in the ``item_factors`` matrix.
+        and all other item vectors in the ``item_factors`` matrix. Ties break
+        deterministically by ascending item index.
 
         Parameters
         ----------
@@ -266,15 +564,183 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             The internal integer index of the target item.
         n : int, default=5
             Number of most similar items to return.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, cosine_similarities)`` sorted in descending order.
+            ``(item_ids, cosine_similarities)`` sorted in descending order with
+            ascending item-ID tie breaking.
         """
         from .._internal.similarity import similar_items
 
-        return similar_items(self, item_id, n)
+        _ = self.item_factors  # ensures fitted error precedes active_items validation
+        active_mask = self._resolve_active_mask(active_items)
+        return similar_items(self, item_id, n, active_mask=active_mask)
+
+    def similar_items_batch(
+        self,
+        item_ids: Any,
+        n: int = 10,
+        *,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Find the top-N most similar items for a batch of query item IDs.
+
+        Parameters
+        ----------
+        item_ids : Sequence[int] or np.ndarray
+            1-D sequence of internal item indices in ``[0, n_items)``.
+        n : int, default=10
+            Number of neighbors returned per query item.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(neighbor_ids, neighbor_scores)`` of shape ``(len(item_ids), n)``
+            with dtypes ``(int32, float32)``, padded with ``-1`` and ``-inf``.
+        """
+        import numpy as np
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        q_ids = self._validate_candidate_ids(item_ids)
+        active_mask = self._resolve_active_mask(active_items)
+        out_ids = np.full((q_ids.size, n), -1, dtype=np.int32)
+        out_scores = np.full((q_ids.size, n), -np.inf, dtype=np.float32)
+        if q_ids.size == 0 or n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return out_ids, out_scores
+        for row_idx, q in enumerate(q_ids):
+            nbr_ids, nbr_scores = self.similar_items(int(q), n=n, active_items=active_items)
+            k = min(int(n), len(nbr_ids))
+            if k > 0:
+                out_ids[row_idx, :k] = nbr_ids[:k]
+                out_scores[row_idx, :k] = nbr_scores[:k]
+        return out_ids, out_scores
+
+    def export_neighbors(
+        self,
+        n: int = 10,
+        *,
+        active_items: Any | None = None,
+        include_labels: bool = True,
+    ) -> Any:
+        """Export the top-N nearest neighbors for every item as a pandas DataFrame.
+
+        Parameters
+        ----------
+        n : int, default=10
+            Maximum number of neighbors to export per item.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal neighbor item indices.
+        include_labels : bool, default=True
+            Map integer indices through ``_item_labels`` when available.
+
+        Returns
+        -------
+        pandas.DataFrame
+            DataFrame with columns ``["item_id", "neighbor_id", "score"]``.
+        """
+        import numpy as np
+
+        from .._internal._dependencies import import_optional_dependency
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        pd = import_optional_dependency("pandas")
+        n_items = int(self._n_items)
+        all_items = np.arange(n_items, dtype=np.int32)
+        nbr_ids, nbr_scores = self.similar_items_batch(all_items, n=n, active_items=active_items)
+        valid_mask = nbr_ids >= 0
+        src_col = np.repeat(all_items, n)[valid_mask.ravel()]
+        dst_col = nbr_ids[valid_mask]
+        score_col = nbr_scores[valid_mask].astype(np.float32, copy=False)
+        if include_labels and self._item_labels is not None and len(self._item_labels) == n_items:
+            labels_arr = np.asarray(self._item_labels, dtype=object)
+            item_out: Any = labels_arr[src_col]
+            nbr_out: Any = labels_arr[dst_col]
+        else:
+            item_out = src_col.astype(np.int32, copy=False)
+            nbr_out = dst_col.astype(np.int32, copy=False)
+        return pd.DataFrame({"item_id": item_out, "neighbor_id": nbr_out, "score": score_col})
+
+    def explain(
+        self,
+        user_or_items: Any,
+        item_id: int,
+        *,
+        top_k: int = 5,
+    ) -> Any:
+        """Explain a predicted score by attributing it to latent factors.
+
+        Parameters
+        ----------
+        user_or_items : int or Sequence[int]
+            Internal zero-based user index (item-item models also accept a basket of items).
+        item_id : int
+            Internal zero-based item index.
+        top_k : int, default=5
+            Maximum number of contributing latent factors to return.
+
+        Returns
+        -------
+        FactorExplanation
+            Exact additive latent-factor attribution with bias and residual.
+
+        Raises
+        ------
+        RuntimeError
+            If the model has not been fitted.
+        NotImplementedError
+            If the model does not expose latent factors and does not override this method.
+        """
+        import numpy as np
+
+        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from ..recommenders.graph_prior import _factor_explanation_from_rust
+
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        try:
+            uf = self.user_factors
+            itf = self.item_factors
+        except (AttributeError, NotImplementedError) as exc:
+            raise NotImplementedError(f"{self.__class__.__name__} does not support explain.") from exc
+
+        if isinstance(user_or_items, (bool, np.bool_)) or not isinstance(user_or_items, (int, np.integer)):
+            raise ValueError(f"user_or_items must be an integer user_id, got {type(user_or_items).__name__}.")
+        if isinstance(item_id, (bool, np.bool_)) or not isinstance(item_id, (int, np.integer)):
+            raise ValueError(f"item_id must be an integer, got {type(item_id).__name__}.")
+        if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
+            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}.")
+        uid, iid = int(user_or_items), int(item_id)
+        if uid < 0 or uid >= uf.shape[0]:
+            raise ValueError(f"user_id {uid} is out of bounds for model with {uf.shape[0]} users.")
+        if iid < 0 or iid >= itf.shape[0]:
+            raise ValueError(f"item_id {iid} is out of bounds for model with {itf.shape[0]} items.")
+
+        global_bias, user_biases, item_biases = self._get_factor_biases()
+        bias = (
+            global_bias
+            + (float(user_biases[uid]) if user_biases is not None else 0.0)
+            + (float(item_biases[iid]) if item_biases is not None else 0.0)
+        )
+        raw = _rust.explain_factor_score(
+            np.ascontiguousarray(uf[uid], dtype=np.float32),
+            np.ascontiguousarray(itf[iid], dtype=np.float32),
+            top_k=int(top_k),
+            bias=bias,
+            item_id=iid,
+            sort_by_abs=True,
+        )
+        return _factor_explanation_from_rust(raw, iid, item_labels=self._item_labels)
 
     def export_factors(
         self,

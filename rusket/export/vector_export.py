@@ -79,7 +79,7 @@ def export_vectors(
     ids: list[Any] | np.ndarray | None = None,
     payloads: list[dict[str, Any]] | None = None,
     batch_size: int = 1000,
-    recreate: bool = True,
+    recreate: bool | None = None,
     **kwargs: Any,
 ) -> int:
     """Upload factor vectors to a vector database.
@@ -112,8 +112,10 @@ def export_vectors(
         Optional metadata per vector (e.g. item names, categories).
     batch_size : int
         Upload batch size.
-    recreate : bool
-        If True, drop and recreate the collection/table.
+    recreate : bool | None, default=None
+        If True, drop and recreate the collection/table. Defaults to ``False``
+        for Meilisearch (to avoid wiping live indexes) and ``True`` for all
+        other backends.
     **kwargs
         Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant).
 
@@ -169,8 +171,9 @@ def export_vectors(
         "typesense": _export_typesense,
     }
 
+    eff_recreate = (backend != "meilisearch") if recreate is None else bool(recreate)
     fn = dispatch[backend]
-    return fn(factors, client, collection_name, ids_list, payloads, batch_size, recreate, **kwargs)
+    return fn(factors, client, collection_name, ids_list, payloads, batch_size, eff_recreate, **kwargs)
 
 
 # --- Multi-vector export (DB-side fusion) ---
@@ -185,7 +188,7 @@ def export_multi_vectors(
     ids: list[Any] | np.ndarray | None = None,
     payloads: list[dict[str, Any]] | None = None,
     batch_size: int = 1000,
-    recreate: bool = True,
+    recreate: bool | None = None,
     **kwargs: Any,
 ) -> int:
     """Upload multiple named vector spaces to a vector database.
@@ -215,8 +218,10 @@ def export_multi_vectors(
         Optional metadata per vector.
     batch_size : int
         Upload batch size.
-    recreate : bool
-        If True, drop and recreate the collection.
+    recreate : bool | None, default=None
+        If True, drop and recreate the collection. Defaults to ``False`` for
+        Meilisearch (to avoid wiping live indexes) and ``True`` for all other
+        backends.
     **kwargs
         Backend-specific options (e.g. ``distance="Cosine"`` for Qdrant).
 
@@ -291,7 +296,8 @@ def export_multi_vectors(
         "meilisearch": _export_meilisearch_multi,
         "weaviate": _export_weaviate_multi,
     }
-    return dispatch[backend](coerced, client, collection_name, ids_list, payloads, batch_size, recreate, **kwargs)
+    eff_recreate = (backend != "meilisearch") if recreate is None else bool(recreate)
+    return dispatch[backend](coerced, client, collection_name, ids_list, payloads, batch_size, eff_recreate, **kwargs)
 
 
 # --- Multi-vector backends ---
@@ -348,22 +354,22 @@ def _export_meilisearch_multi(
     ids: list[Any],
     payloads: list[dict[str, Any]] | None,
     batch_size: int,
-    _recreate: bool,
-    **_kw: Any,
+    recreate: bool,
+    **kwargs: Any,
 ) -> int:
     """Export multiple named embedders to Meilisearch."""
-    n = next(iter(named_vectors.values())).shape[0]
-    index = client.index(collection_name)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        batch = []
-        for i in range(start, end):
-            doc = dict(payloads[i]) if payloads and i < len(payloads) else {}
-            doc["id"] = ids[i]
-            doc["_vectors"] = {name: mat[i].tolist() for name, mat in named_vectors.items()}
-            batch.append(doc)
-        index.add_documents(batch)
-    return n
+    from .meilisearch import export_meilisearch_multi
+
+    return export_meilisearch_multi(
+        named_vectors,
+        client,
+        collection_name,
+        ids=ids,
+        payloads=payloads,
+        batch_size=batch_size,
+        recreate=recreate,
+        **kwargs,
+    )
 
 
 def _export_weaviate_multi(
@@ -501,22 +507,23 @@ def _export_meilisearch(
     ids: list[Any],
     payloads: list[dict[str, Any]] | None,
     batch_size: int,
-    _recreate: bool,
+    recreate: bool,
     embedder_name: str = "default",
-    **_kw: Any,
+    **kwargs: Any,
 ) -> int:
-    n = factors.shape[0]
-    index = client.index(collection_name)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        batch = []
-        for i in range(start, end):
-            doc = dict(payloads[i]) if payloads and i < len(payloads) else {}
-            doc["id"] = ids[i]
-            doc["_vectors"] = {embedder_name: factors[i].tolist()}
-            batch.append(doc)
-        index.add_documents(batch)
-    return n
+    from .meilisearch import export_meilisearch
+
+    return export_meilisearch(
+        factors,
+        client,
+        collection_name,
+        ids=ids,
+        payloads=payloads,
+        batch_size=batch_size,
+        recreate=recreate,
+        embedder_name=embedder_name,
+        **kwargs,
+    )
 
 
 # --- pgvector (PostgreSQL) ---

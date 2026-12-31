@@ -96,6 +96,8 @@ class PopularityRecommender(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return the *n* most popular items for a user.
 
@@ -107,11 +109,14 @@ class PopularityRecommender(ImplicitRecommender):
             Number of items to return.
         exclude_seen : bool, default=True
             Whether to exclude items the user has already interacted with.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, scores)`` sorted by descending popularity.
+            ``(item_ids, scores)`` sorted by descending popularity with
+            ascending item-ID tie breaking.
         """
         self._check_fitted()
         assert self._item_scores is not None  # for type narrowing
@@ -120,7 +125,8 @@ class PopularityRecommender(ImplicitRecommender):
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        if n == 0:
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
             return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
         from .._internal._validation import top_n_finite
@@ -132,8 +138,84 @@ class PopularityRecommender(ImplicitRecommender):
             end = self._fit_indptr[user_id + 1]
             seen = self._fit_indices[start:end]
             scores[seen] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
 
         return top_n_finite(scores, n, index_dtype=np.intp)
+
+    def score_candidates(self, user_id: int, candidate_ids: Any) -> np.ndarray:
+        """Return global popularity scores for an explicit list of candidates.
+
+        Parameters
+        ----------
+        user_id : int
+            Internal user index.
+        candidate_ids : Sequence[int] or np.ndarray
+            1-D sequence of internal item indices in ``[0, n_items)``.
+
+        Returns
+        -------
+        np.ndarray of float32
+            Popularity scores aligned 1:1 with ``candidate_ids``.
+        """
+        self._check_fitted()
+        assert self._item_scores is not None
+        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
+            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
+        uid = int(user_id)
+        if uid < 0 or uid >= self._n_users:
+            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        cids = self._validate_candidate_ids(candidate_ids)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.float32)
+        return np.asarray(self._item_scores[cids], dtype=np.float32)
+
+    def recommend_from_items(
+        self,
+        items: Any,
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        weights: Any | None = None,
+        active_items: Any | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return top-N popular items, optionally excluding ``items`` and inactive items.
+
+        Parameters
+        ----------
+        items : Sequence[int] or np.ndarray
+            Internal item indices treated as already seen when ``exclude_seen=True``.
+        n : int, default=10
+            Number of items to return.
+        exclude_seen : bool, default=True
+            Whether to exclude ``items`` from results.
+        weights : Sequence[float] or np.ndarray, optional
+            Validated if provided (unused by global popularity ranking).
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(item_ids_int32, scores_float32)`` sorted by descending popularity
+            with ascending item-ID tie breaking.
+        """
+        from .._internal._validation import top_n_finite
+
+        self._check_fitted()
+        assert self._item_scores is not None
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        item_ids, _ = self._canonicalize_item_weights(items, weights)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        scores = np.asarray(self._item_scores, dtype=np.float32).copy()
+        if exclude_seen and item_ids.size > 0:
+            scores[item_ids] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
+        return top_n_finite(scores, n, index_dtype=np.int32)
 
     # ── helpers ────────────────────────────────────────────────────────
 

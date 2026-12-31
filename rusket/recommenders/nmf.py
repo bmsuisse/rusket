@@ -145,6 +145,8 @@ class NMF(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Top-N items for a user via W @ H^T.
 
@@ -156,11 +158,14 @@ class NMF(ImplicitRecommender):
             Number of items to return.
         exclude_seen : bool, default=True
             Whether to exclude already-seen items.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, scores)`` sorted by descending score.
+            ``(item_ids, scores)`` sorted by descending score with ascending
+            item-ID tie breaking.
         """
         self._check_fitted()
         assert self._user_factors is not None
@@ -170,7 +175,8 @@ class NMF(ImplicitRecommender):
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        if n == 0:
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
             return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
 
         from .._internal._validation import top_n_finite
@@ -192,6 +198,8 @@ class NMF(ImplicitRecommender):
                     end = self._fit_indptr[user_id + 1]
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
+                if active_mask is not None:
+                    scores[~active_mask] = -np.inf
                 return top_n_finite(scores, n, index_dtype=np.intp)
 
         scores = self._user_factors[user_id] @ self._item_factors.T
@@ -201,6 +209,8 @@ class NMF(ImplicitRecommender):
             end = self._fit_indptr[user_id + 1]
             seen = self._fit_indices[start:end]
             scores[seen] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
 
         return top_n_finite(scores, n, index_dtype=np.intp)
 

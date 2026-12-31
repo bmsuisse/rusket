@@ -198,6 +198,8 @@ class SVD(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[Any, Any]:
         """Top-N items for a user.
 
@@ -209,6 +211,8 @@ class SVD(ImplicitRecommender):
             Number of items to recommend.
         exclude_seen : bool
             Whether to filter already-seen items.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
@@ -222,7 +226,8 @@ class SVD(ImplicitRecommender):
             raise ValueError(f"n must be non-negative, got {n}.")
         import numpy as np
 
-        if n == 0:
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
             return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
         if self.use_cuda:
@@ -249,6 +254,8 @@ class SVD(ImplicitRecommender):
                     elif fit_indptr is not None and fit_indices is not None:
                         seen = fit_indices[fit_indptr[user_id] : fit_indptr[user_id + 1]]
                         scores[seen] = -np.inf
+                if active_mask is not None:
+                    scores[~active_mask] = -np.inf
                 from .._internal._validation import top_n_finite
 
                 return top_n_finite(scores, n, index_dtype=np.int32)
@@ -263,10 +270,10 @@ class SVD(ImplicitRecommender):
             indptr = np.asarray(fit_indptr, dtype=np.int64)
             indices = np.asarray(fit_indices, dtype=np.int32)
         else:
-            indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-            indices = np.array([], dtype=np.int32)
+            indptr = None
+            indices = None
 
-        return _rust.svd_recommend_items(
+        ids, scores = _rust.svd_recommend_items(  # type: ignore[call-arg]
             self._user_factors_flat,  # type: ignore
             self._item_factors_flat,  # type: ignore
             self._user_biases_f32,  # type: ignore
@@ -276,7 +283,9 @@ class SVD(ImplicitRecommender):
             n,
             indptr,
             indices,
+            active_mask,
         )
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
     def predict(self, user_id: int, item_id: int) -> float:
         """Predict the rating for a user-item pair.
@@ -311,6 +320,8 @@ class SVD(ImplicitRecommender):
         n: int = 10,
         exclude_seen: bool = True,
         format: str = "polars",
+        *,
+        active_items: Any | None = None,
     ) -> Any:
         """Top-N items for all users efficiently computed in parallel.
 
@@ -322,6 +333,8 @@ class SVD(ImplicitRecommender):
             Whether to filter already-seen items.
         format : str
             Output format: "polars" or "pandas".
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
@@ -329,8 +342,11 @@ class SVD(ImplicitRecommender):
             A DataFrame with columns ``user_id``, ``item_id``, and ``score``.
         """
         self._check_fitted()
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
         import numpy as np
 
+        active_mask = self._resolve_active_mask(active_items)
         interactions = getattr(self, "_interactions", None)
         fit_indptr = getattr(self, "_fit_indptr", None)
         fit_indices = getattr(self, "_fit_indices", None)
@@ -345,20 +361,53 @@ class SVD(ImplicitRecommender):
             indptr = np.zeros(n_users + 1, dtype=np.int64)
             indices = np.array([], dtype=np.int32)
 
-        u_ids, i_ids, scores = _rust.svd_recommend_all(
-            self._user_factors_flat,  # type: ignore
-            self._item_factors_flat,  # type: ignore
-            self._user_biases_f32,  # type: ignore
-            self._item_biases_f32,  # type: ignore
-            self._global_mean,
-            n,
-            indptr,
-            indices,
-        )
-
-        u_arr = np.asarray(u_ids)
-        i_arr = np.asarray(i_ids)
-        s_arr = np.asarray(scores)
+        if active_mask is None:
+            u_ids, i_ids, scores = _rust.svd_recommend_all(
+                self._user_factors_flat,  # type: ignore
+                self._item_factors_flat,  # type: ignore
+                self._user_biases_f32,  # type: ignore
+                self._item_biases_f32,  # type: ignore
+                self._global_mean,
+                n,
+                indptr,
+                indices,
+            )
+            u_arr = np.asarray(u_ids)
+            i_arr = np.asarray(i_ids)
+            s_arr = np.asarray(scores)
+        elif n == 0 or not np.any(active_mask):
+            u_arr = np.empty(0, dtype=np.int32)
+            i_arr = np.empty(0, dtype=np.int32)
+            s_arr = np.empty(0, dtype=np.float32)
+        else:
+            u_parts: list[np.ndarray] = []
+            i_parts: list[np.ndarray] = []
+            s_parts: list[np.ndarray] = []
+            for uid in range(self._n_users):
+                ids_u, scores_u = _rust.svd_recommend_items(  # type: ignore[call-arg]
+                    self._user_factors_flat,  # type: ignore
+                    self._item_factors_flat,  # type: ignore
+                    self._user_biases_f32,  # type: ignore
+                    self._item_biases_f32,  # type: ignore
+                    self._global_mean,
+                    uid,
+                    n,
+                    indptr,
+                    indices,
+                    active_mask,
+                )
+                if len(ids_u) > 0:
+                    u_parts.append(np.full(len(ids_u), uid, dtype=np.int32))
+                    i_parts.append(np.asarray(ids_u, dtype=np.int32))
+                    s_parts.append(np.asarray(scores_u, dtype=np.float32))
+            if u_parts:
+                u_arr = np.concatenate(u_parts)
+                i_arr = np.concatenate(i_parts)
+                s_arr = np.concatenate(s_parts)
+            else:
+                u_arr = np.empty(0, dtype=np.int32)
+                i_arr = np.empty(0, dtype=np.int32)
+                s_arr = np.empty(0, dtype=np.float32)
         user_labels = getattr(self, "_user_labels", None)
         item_labels = getattr(self, "_item_labels", None)
         has_u_labels = user_labels is not None and len(user_labels) == self._n_users

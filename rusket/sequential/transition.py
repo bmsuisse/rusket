@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -62,6 +63,9 @@ class NextItemTransition(SequentialRecommender):
         or native numeric units.
     profile_top_k : int, default=20
         Maximum items stored per cold-start profile key.
+    user_purchase_weight : float, default=0.0
+        Weight on user full-history purchase-share lift over transition candidates
+        for non-empty prefixes. Must be finite and ``>= 0.0``.
     """
 
     def __init__(
@@ -79,15 +83,19 @@ class NextItemTransition(SequentialRecommender):
         recency_half_life: float = 90.0,
         profile_top_k: int = 20,
         verbose: int = 0,
+        user_purchase_weight: float = 0.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        if not math.isfinite(user_purchase_weight) or user_purchase_weight < 0.0:
+            raise ValueError("user_purchase_weight must be finite and >= 0")
         self.verbose = verbose
         self.window = window
         self.distance_decay = distance_decay
         self.first_item_weight = first_item_weight
         self.anchor_positions = anchor_positions
         self.user_weight = user_weight
+        self.user_purchase_weight = float(user_purchase_weight)
         self.context_weight = context_weight
         self.start_weight = start_weight
         self.popularity_weight = popularity_weight
@@ -119,7 +127,8 @@ class NextItemTransition(SequentialRecommender):
     def __repr__(self) -> str:
         return (
             f"NextItemTransition(window={self.window}, distance_decay={self.distance_decay}, "
-            f"first_item_weight={self.first_item_weight}, min_item_groups={self.min_item_groups})"
+            f"first_item_weight={self.first_item_weight}, min_item_groups={self.min_item_groups}, "
+            f"user_purchase_weight={self.user_purchase_weight})"
         )
 
     @classmethod
@@ -336,6 +345,7 @@ class NextItemTransition(SequentialRecommender):
             profile_tiers=enc_tiers,
             boost_profiles=enc_boosts,
             active_items=enc_active,
+            user_purchase_weight=float(self.user_purchase_weight),
         )
         self._pending_sequences = None
         self._pending_users = None
@@ -526,6 +536,8 @@ class NextItemTransition(SequentialRecommender):
             self._context_map = {}
         self._profile_cols = [tuple(cols) for cols in getattr(self, "_profile_cols", [])]
         self._boost_cols = [(tuple(cols), float(w), int(mc)) for cols, w, mc in getattr(self, "_boost_cols", [])]
+        if not hasattr(self, "user_purchase_weight"):
+            self.user_purchase_weight = 0.0
 
     def _check_fitted(self) -> None:
         if not self.fitted or self._rust_model is None:

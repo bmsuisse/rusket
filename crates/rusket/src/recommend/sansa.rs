@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
-use crate::math::scoring::top_k_from_scores;
+use crate::math::scoring::{checked_csr_row, top_k_from_scores, top_k_from_scores_masked};
 
 /// Builder for fitting a [`SansaModel`].
 #[derive(Debug, Clone)]
@@ -489,65 +489,380 @@ impl SansaModel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn clustered_csr() -> CsrMatrix {
-        let rows = [
-            0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, // cluster A
-            4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, // cluster B
-        ];
-        let cols = [
-            0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3, // cluster A
-            4, 5, 6, 4, 5, 7, 4, 6, 7, 5, 6, 7, // cluster B
-        ];
-        let vals = [1.0f32; 24];
-        CsrMatrix::from_coo(&rows, &cols, &vals, 8, 8).unwrap()
+#[allow(clippy::too_many_arguments)]
+fn validate_sansa_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<()> {
+    let expected_indptr = n_items
+        .checked_add(1)
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflow".into()))?;
+    if w1_indptr.len() != expected_indptr {
+        return Err(Error::InvalidShape(format!(
+            "w1_indptr length {} != n_items + 1 ({expected_indptr})",
+            w1_indptr.len(),
+        )));
     }
-
-    #[test]
-    fn sansa_recovers_clusters_and_excludes_seen() {
-        let csr = clustered_csr();
-        let model = Sansa::new()
-            .l2(1.0)
-            .density(1.0)
-            .target_nnz_per_row(8)
-            .refinement_steps(4)
-            .fit(&csr.as_view())
-            .unwrap();
-
-        let (excl, data) = csr.as_view().row(0).unwrap();
-        let (ids, scores) = model.recommend_items(excl, data, 3, Some(excl)).unwrap();
-        assert_eq!(ids[0], 3, "expected cluster peer item 3 first, got {ids:?}");
-        assert!(scores[0] > 0.0);
-        for &id in &ids {
-            assert!(excl.binary_search(&id).is_err());
-        }
-
-        let (sim_ids, _) = model.similar_items(0, 3).unwrap();
-        assert_eq!(sim_ids.len(), 3);
-        assert!(sim_ids.iter().all(|&id| (1..=3).contains(&id)));
+    if w1_indices.len() != w1_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "w1_indices length ({}) != w1_data length ({})",
+            w1_indices.len(),
+            w1_data.len()
+        )));
     }
-
-    #[test]
-    fn sansa_is_deterministic_and_validates_inputs() {
-        let csr = clustered_csr();
-        let b = Sansa::new()
-            .l2(5.0)
-            .density(0.8)
-            .target_nnz_per_row(6)
-            .refinement_steps(2);
-        let m1 = b.fit(&csr.as_view()).unwrap();
-        let m2 = b.fit(&csr.as_view()).unwrap();
-        assert_eq!(m1.diag_inv, m2.diag_inv);
-        assert_eq!(m1.w2.indices(), m2.w2.indices());
-        assert_eq!(m1.w2.data(), m2.w2.data());
-
-        assert!(Sansa::new().l2(0.0).fit(&csr.as_view()).is_err());
-        assert!(Sansa::new().density(0.0).fit(&csr.as_view()).is_err());
-        assert!(Sansa::new().density(1.5).fit(&csr.as_view()).is_err());
-        assert!(Sansa::new().target_nnz_per_row(0).fit(&csr.as_view()).is_err());
-        assert!(m1.similar_items(99, 2).is_err());
+    if w2_indptr.len() != expected_indptr {
+        return Err(Error::InvalidShape(format!(
+            "w2_indptr length {} != n_items + 1 ({expected_indptr})",
+            w2_indptr.len(),
+        )));
     }
+    if w2_indices.len() != w2_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "w2_indices length ({}) != w2_data length ({})",
+            w2_indices.len(),
+            w2_data.len()
+        )));
+    }
+    if diag_inv.len() != n_items {
+        return Err(Error::InvalidShape(format!(
+            "diag_inv length {} != n_items ({n_items})",
+            diag_inv.len()
+        )));
+    }
+    if let Some(mask) = active_mask
+        && mask.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "active_mask length {} != n_items ({n_items})",
+            mask.len()
+        )));
+    }
+    Ok(())
 }
+
+/// Score all items from borrowed SANSA CSR slices (`s = x - ((x * w1) * w2) * diag_inv`).
+#[allow(clippy::too_many_arguments)]
+pub fn sansa_recommend_from_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    n: usize,
+    exclude_sorted: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_sansa_slices(
+        w1_indptr,
+        w1_indices,
+        w1_data,
+        w2_indptr,
+        w2_indices,
+        w2_data,
+        diag_inv,
+        n_items,
+        active_mask,
+    )?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    if n == 0 || n_items == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Stage 1: h = x * w1
+    let mut h = vec![0.0f32; n_items];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        let (cols, vals) = checked_csr_row(w1_indptr, w1_indices, w1_data, i_raw as usize, n_items)?;
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
+            h[c as usize] += u_i * v;
+        }
+    }
+
+    // Stage 2: z = h * w2
+    let mut scores = vec![0.0f32; n_items];
+    for (k, &h_k) in h.iter().enumerate() {
+        if h_k == 0.0 {
+            continue;
+        }
+        let (cols, vals) = checked_csr_row(w2_indptr, w2_indices, w2_data, k, n_items)?;
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
+            scores[c as usize] += h_k * v;
+        }
+    }
+
+    for (j, score) in scores.iter_mut().enumerate().take(n_items) {
+        *score = -*score * diag_inv[j];
+    }
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        scores[i_raw as usize] += u_i;
+    }
+
+    Ok(top_k_from_scores_masked(&scores, n, exclude_sorted, active_mask))
+}
+
+/// Recommend top-`n` items for a batch of users from borrowed SANSA and interaction CSR slices.
+#[allow(clippy::too_many_arguments)]
+pub fn sansa_recommend_batch_from_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    fit_indptr: &[i64],
+    fit_indices: &[i32],
+    fit_data: &[f32],
+    user_ids: &[usize],
+    n: usize,
+    exclude_seen: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_sansa_slices(
+        w1_indptr,
+        w1_indices,
+        w1_data,
+        w2_indptr,
+        w2_indices,
+        w2_data,
+        diag_inv,
+        n_items,
+        active_mask,
+    )?;
+    if fit_indices.len() != fit_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "fit_indices length ({}) != fit_data length ({})",
+            fit_indices.len(),
+            fit_data.len()
+        )));
+    }
+    let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        let (idx, val) = checked_csr_row(fit_indptr, fit_indices, fit_data, uid, n_items)?;
+        let excl = if exclude_seen { Some(idx) } else { None };
+        sansa_recommend_from_slices(
+            w1_indptr,
+            w1_indices,
+            w1_data,
+            w2_indptr,
+            w2_indices,
+            w2_data,
+            diag_inv,
+            n_items,
+            idx,
+            val,
+            n,
+            excl,
+            active_mask,
+        )
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
+    out
+}
+
+/// Return the top-`n` most similar items to `item_id` from borrowed SANSA CSR slices.
+#[allow(clippy::too_many_arguments)]
+pub fn sansa_similar_items_from_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    item_id: usize,
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_sansa_slices(
+        w1_indptr,
+        w1_indices,
+        w1_data,
+        w2_indptr,
+        w2_indices,
+        w2_data,
+        diag_inv,
+        n_items,
+        active_mask,
+    )?;
+    if item_id >= n_items {
+        return Err(Error::InvalidIndex(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    let excl = [item_id as i32];
+    sansa_recommend_from_slices(
+        w1_indptr,
+        w1_indices,
+        w1_data,
+        w2_indptr,
+        w2_indices,
+        w2_data,
+        diag_inv,
+        n_items,
+        &excl,
+        &[1.0],
+        n,
+        Some(&excl),
+        active_mask,
+    )
+}
+
+/// Return top-`n` similar items for a batch of `item_ids` from borrowed SANSA CSR slices.
+#[allow(clippy::too_many_arguments)]
+pub fn sansa_similar_items_batch_from_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    item_ids: &[usize],
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_sansa_slices(
+        w1_indptr,
+        w1_indices,
+        w1_data,
+        w2_indptr,
+        w2_indices,
+        w2_data,
+        diag_inv,
+        n_items,
+        active_mask,
+    )?;
+    let work = |&item_id: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        sansa_similar_items_from_slices(
+            w1_indptr,
+            w1_indices,
+            w1_data,
+            w2_indptr,
+            w2_indices,
+            w2_data,
+            diag_inv,
+            n_items,
+            item_id,
+            n,
+            active_mask,
+        )
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = item_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = item_ids.iter().map(work).collect();
+    out
+}
+
+/// Compute exact SANSA scores `x - ((x * w1) * w2) * diag_inv` only for `candidate_ids`.
+///
+/// Preserves candidate order and duplicates without materializing or sorting full-catalog scores.
+#[allow(clippy::too_many_arguments)]
+pub fn sansa_score_candidates_from_slices(
+    w1_indptr: &[i64],
+    w1_indices: &[i32],
+    w1_data: &[f32],
+    w2_indptr: &[i64],
+    w2_indices: &[i32],
+    w2_data: &[f32],
+    diag_inv: &[f32],
+    n_items: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    validate_sansa_slices(
+        w1_indptr, w1_indices, w1_data, w2_indptr, w2_indices, w2_data, diag_inv, n_items, None,
+    )?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    for &i_raw in user_indices {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+    }
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+    }
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Stage 1: h = x * w1 (dense L1-resident accumulator matching sansa_recommend_from_slices).
+    let mut h = vec![0.0f32; n_items];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        let (cols, vals) = checked_csr_row(w1_indptr, w1_indices, w1_data, i_raw as usize, n_items)?;
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
+            h[c as usize] += u_i * v;
+        }
+    }
+
+    // Stage 2: z = h * w2 in ascending k order for exact parity with full-catalog scoring.
+    let mut z = vec![0.0f32; n_items];
+    for (k, &h_k) in h.iter().enumerate() {
+        if h_k == 0.0 {
+            continue;
+        }
+        let (cols, vals) = checked_csr_row(w2_indptr, w2_indices, w2_data, k, n_items)?;
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
+            z[c as usize] += h_k * v;
+        }
+    }
+
+    let mut user_add = vec![0.0f32; n_items];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        user_add[i_raw as usize] += u_i;
+    }
+
+    let mut out = Vec::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        let j = cid as usize;
+        out.push(-z[j] * diag_inv[j] + user_add[j]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "sansa_tests.rs"]
+mod tests;

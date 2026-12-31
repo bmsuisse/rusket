@@ -284,7 +284,14 @@ class LightGCN(ImplicitRecommender):
         self._item_labels = [str(it) for it in unique_items]
         self.item_names = self._item_labels
 
-    def recommend_items(self, user_id: int, n: int = 10, exclude_seen: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    def recommend_items(
+        self,
+        user_id: int,
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Top-N items for a user.
 
         Parameters
@@ -295,19 +302,25 @@ class LightGCN(ImplicitRecommender):
             Number of recommendations.
         exclude_seen : bool, default=True
             Whether to exclude items the user has already interacted with.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices in ``[0, n_items)``.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, scores)`` sorted by descending score.
+            ``(item_ids, scores)`` sorted by descending score with ascending
+            internal item-ID tie breaking.
         """
+        from .._internal._validation import top_n_finite
+
         self._check_fitted()
         assert self._user_factors is not None
         assert self._item_factors is not None
 
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        if n == 0:
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
             return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
 
         uid = self._user_map.get(to_python_scalar(user_id))
@@ -332,10 +345,13 @@ class LightGCN(ImplicitRecommender):
                     end_idx = self._fit_indptr[uid + 1]
                     seen_items = self._fit_indices[start_idx:end_idx]
                     scores[seen_items] = -np.inf
-                top_idx = np.argsort(scores)[::-1][:n]
-                top_idx = top_idx[np.isfinite(scores[top_idx])]
-                original_ids = np.array([self._rev_item_map[i] for i in top_idx])
-                return original_ids, scores[top_idx]
+                if active_mask is not None:
+                    scores[~active_mask] = -np.inf
+                top_idx, top_scores = top_n_finite(scores, n, index_dtype=np.intp)
+                if top_idx.size == 0:
+                    return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+                original_ids = np.array([self._rev_item_map[int(i)] for i in top_idx])
+                return original_ids, top_scores
 
         scores = (self._user_factors[uid] @ self._item_factors.T).astype(np.float32, copy=True)
 
@@ -344,11 +360,14 @@ class LightGCN(ImplicitRecommender):
             end_idx = self._fit_indptr[uid + 1]
             seen_items = self._fit_indices[start_idx:end_idx]
             scores[seen_items] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
 
-        top_idx = np.argsort(scores)[::-1][:n]
-        top_idx = top_idx[np.isfinite(scores[top_idx])]
-        original_ids = np.array([self._rev_item_map[i] for i in top_idx])
-        return original_ids, scores[top_idx]
+        top_idx, top_scores = top_n_finite(scores, n, index_dtype=np.intp)
+        if top_idx.size == 0:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+        original_ids = np.array([self._rev_item_map[int(i)] for i in top_idx])
+        return original_ids, top_scores
 
     @property
     def user_factors(self) -> Any:

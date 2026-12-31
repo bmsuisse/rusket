@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use crate::data::CsrView;
 use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
-use crate::math::scoring::{cmp_score_desc, top_k_from_scores};
+use crate::math::scoring::{checked_csr_row, cmp_score_desc, top_k_from_scores, top_k_from_scores_masked};
 use crate::math::simd;
 
 /// Builder for fitting an [`ElsaModel`].
@@ -418,6 +418,235 @@ impl ElsaModel {
     }
 }
 
+fn validate_elsa_slices(factors: &[f32], n_items: usize, n_factors: usize, active_mask: Option<&[bool]>) -> Result<()> {
+    let expected = n_items
+        .checked_mul(n_factors)
+        .ok_or_else(|| Error::CapacityExceeded("factors size overflow".into()))?;
+    if factors.len() != expected {
+        return Err(Error::InvalidShape(format!(
+            "factors length {} != {n_items} * {n_factors}",
+            factors.len()
+        )));
+    }
+    if let Some(mask) = active_mask
+        && mask.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "active_mask length {} != n_items ({n_items})",
+            mask.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Score all items from a borrowed ELSA factor slice (`score(u) = A (A^T x_u) - x_u`).
+#[allow(clippy::too_many_arguments)]
+pub fn elsa_recommend_from_slice(
+    factors: &[f32],
+    n_items: usize,
+    n_factors: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    n: usize,
+    exclude_sorted: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    if n == 0 || n_items == 0 || n_factors == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut z = vec![0.0f32; n_factors];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        let i = i_raw as usize;
+        let row = &factors[i * n_factors..(i + 1) * n_factors];
+        simd::axpy(u_i, row, &mut z);
+    }
+
+    let mut scores = vec![0.0f32; n_items];
+    for (i, s) in scores.iter_mut().enumerate() {
+        let row = &factors[i * n_factors..(i + 1) * n_factors];
+        *s = simd::dot(row, &z);
+    }
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        scores[i_raw as usize] -= u_i;
+    }
+
+    Ok(top_k_from_scores_masked(&scores, n, exclude_sorted, active_mask))
+}
+
+/// Recommend top-`n` items for a batch of users from a borrowed ELSA factor slice and CSR data.
+#[allow(clippy::too_many_arguments)]
+pub fn elsa_recommend_batch_from_slice(
+    factors: &[f32],
+    n_items: usize,
+    n_factors: usize,
+    fit_indptr: &[i64],
+    fit_indices: &[i32],
+    fit_data: &[f32],
+    user_ids: &[usize],
+    n: usize,
+    exclude_seen: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    if fit_indices.len() != fit_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "fit_indices length ({}) != fit_data length ({})",
+            fit_indices.len(),
+            fit_data.len()
+        )));
+    }
+    let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        let (idx, val) = checked_csr_row(fit_indptr, fit_indices, fit_data, uid, n_items)?;
+        let excl = if exclude_seen { Some(idx) } else { None };
+        elsa_recommend_from_slice(factors, n_items, n_factors, idx, val, n, excl, active_mask)
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
+    out
+}
+
+/// Return the top-`n` most similar items to `item_id` from a borrowed ELSA factor slice.
+pub fn elsa_similar_items_from_slice(
+    factors: &[f32],
+    n_items: usize,
+    n_factors: usize,
+    item_id: usize,
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    if item_id >= n_items {
+        return Err(Error::InvalidIndex(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let query = &factors[item_id * n_factors..(item_id + 1) * n_factors];
+    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(n_items - 1);
+    for i in 0..n_items {
+        if i == item_id || active_mask.is_some_and(|m| !m[i]) {
+            continue;
+        }
+        let row = &factors[i * n_factors..(i + 1) * n_factors];
+        let s = simd::dot(query, row);
+        if s.is_finite() {
+            candidates.push((i as i32, s));
+        }
+    }
+    if candidates.len() > n {
+        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
+        candidates.truncate(n);
+    }
+    candidates.sort_unstable_by(cmp_score_desc);
+    let ids = candidates.iter().map(|&(id, _)| id).collect();
+    let vals = candidates.iter().map(|&(_, s)| s).collect();
+    Ok((ids, vals))
+}
+
+/// Return top-`n` similar items for a batch of `item_ids` from a borrowed ELSA factor slice.
+pub fn elsa_similar_items_batch_from_slice(
+    factors: &[f32],
+    n_items: usize,
+    n_factors: usize,
+    item_ids: &[usize],
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    let work = |&item_id: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        elsa_similar_items_from_slice(factors, n_items, n_factors, item_id, n, active_mask)
+    };
+
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = item_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = item_ids.iter().map(work).collect();
+    out
+}
+
+/// Compute exact ELSA scores `(x A) A^T - x` only for `candidate_ids`, preserving order and duplicates.
+pub fn elsa_score_candidates_from_slice(
+    factors: &[f32],
+    n_items: usize,
+    n_factors: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    validate_elsa_slices(factors, n_items, n_factors, None)?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    for &i_raw in user_indices {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+    }
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+    }
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut z = vec![0.0f32; n_factors];
+    let mut user_sub: ahash::AHashMap<i32, f32> = ahash::AHashMap::with_capacity(user_indices.len());
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+        let i = i_raw as usize;
+        if n_factors > 0 {
+            let row = &factors[i * n_factors..(i + 1) * n_factors];
+            simd::axpy(u_i, row, &mut z);
+        }
+        *user_sub.entry(i_raw).or_insert(0.0) += u_i;
+    }
+
+    let mut out = Vec::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        let i = cid as usize;
+        let mut s = if n_factors > 0 {
+            let row = &factors[i * n_factors..(i + 1) * n_factors];
+            simd::dot(row, &z)
+        } else {
+            0.0
+        };
+        if let Some(&u_sum) = user_sub.get(&cid) {
+            s -= u_sum;
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +716,166 @@ mod tests {
         assert!(Elsa::new().batch_size(0).fit(&csr.as_view()).is_err());
         assert!(m1.similar_items(99, 2).is_err());
         assert!(m1.recommend_items(&[0], &[1.0, 2.0], 2, None).is_err());
+    }
+
+    #[test]
+    fn elsa_borrowed_slice_kernels_match_owned_model() {
+        let csr = clustered_csr();
+        let model = Elsa::new()
+            .factors(4)
+            .iterations(10)
+            .batch_size(4)
+            .seed(7)
+            .fit(&csr.as_view())
+            .unwrap();
+        let fit_v = csr.as_view();
+        let (u_ix, u_dt) = fit_v.row(0).unwrap();
+
+        let expected = model.recommend_items(u_ix, u_dt, 5, Some(u_ix)).unwrap();
+        let actual = elsa_recommend_from_slice(
+            &model.factors,
+            model.n_items,
+            model.n_factors,
+            u_ix,
+            u_dt,
+            5,
+            Some(u_ix),
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        let mut mask = vec![true; model.n_items];
+        mask[3] = false;
+        let masked = elsa_recommend_from_slice(
+            &model.factors,
+            model.n_items,
+            model.n_factors,
+            u_ix,
+            u_dt,
+            5,
+            Some(u_ix),
+            Some(&mask),
+        )
+        .unwrap();
+        assert!(!masked.0.contains(&3));
+
+        let batch_exp = model.recommend_batch(&fit_v, &[0, 4], 4, true).unwrap();
+        let batch_act = elsa_recommend_batch_from_slice(
+            &model.factors,
+            model.n_items,
+            model.n_factors,
+            fit_v.indptr(),
+            fit_v.indices(),
+            fit_v.data(),
+            &[0, 4],
+            4,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(batch_act, batch_exp);
+
+        let sim_exp = model.similar_items(0, 4).unwrap();
+        let sim_act =
+            elsa_similar_items_from_slice(&model.factors, model.n_items, model.n_factors, 0, 4, None).unwrap();
+        assert_eq!(sim_act, sim_exp);
+        let sim_batch = elsa_similar_items_batch_from_slice(
+            &model.factors,
+            model.n_items,
+            model.n_factors,
+            &[0, 4],
+            3,
+            Some(&mask),
+        )
+        .unwrap();
+        assert!(!sim_batch[0].0.contains(&3));
+        assert_eq!(
+            sim_batch[1],
+            elsa_similar_items_from_slice(&model.factors, model.n_items, model.n_factors, 4, 3, Some(&mask)).unwrap()
+        );
+
+        let (full_ids, full_scores) = model.recommend_items(u_ix, u_dt, model.n_items, None).unwrap();
+        let cands = [3, 0, 7, 3, 2];
+        let cand_scores =
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, u_ix, u_dt, &cands)
+                .unwrap();
+        assert_eq!(cand_scores.len(), cands.len());
+        assert_eq!(cand_scores[0], cand_scores[3]);
+        for (&cid, &sc) in cands.iter().zip(cand_scores.iter()) {
+            let pos = full_ids.iter().position(|&id| id == cid).unwrap();
+            assert_eq!(sc, full_scores[pos]);
+        }
+    }
+
+    #[test]
+    fn elsa_borrowed_slice_validation_and_zero_len() {
+        let csr = clustered_csr();
+        let model = Elsa::new()
+            .factors(4)
+            .iterations(2)
+            .batch_size(4)
+            .seed(7)
+            .fit(&csr.as_view())
+            .unwrap();
+        let bad_mask = [true; 2];
+
+        assert!(
+            elsa_recommend_from_slice(
+                &model.factors[..4],
+                model.n_items,
+                model.n_factors,
+                &[],
+                &[],
+                3,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            elsa_recommend_from_slice(
+                &model.factors,
+                model.n_items,
+                model.n_factors,
+                &[],
+                &[],
+                3,
+                None,
+                Some(&bad_mask),
+            )
+            .is_err()
+        );
+        assert!(
+            elsa_similar_items_from_slice(&model.factors, model.n_items, model.n_factors, 0, 3, Some(&bad_mask))
+                .is_err()
+        );
+        assert!(
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, &[0], &[1.0, 2.0], &[1],)
+                .is_err()
+        );
+        assert!(
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, &[99], &[1.0], &[1])
+                .is_err()
+        );
+        assert!(
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, &[0], &[1.0], &[-1])
+                .is_err()
+        );
+        assert!(
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, &[0], &[1.0], &[99])
+                .is_err()
+        );
+        assert!(
+            elsa_score_candidates_from_slice(&model.factors, model.n_items, model.n_factors, &[0], &[1.0], &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            elsa_recommend_from_slice(&[], 0, 0, &[], &[], 5, None, Some(&[]))
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 }

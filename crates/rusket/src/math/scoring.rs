@@ -25,10 +25,24 @@ pub fn cmp_score_desc(a: &(i32, f32), b: &(i32, f32)) -> Ordering {
 ///
 /// Returns fewer than `k` entries when fewer eligible finite items remain.
 pub fn top_k_from_scores(scores: &[f32], k: usize, exclude_ids: Option<&[i32]>) -> (Vec<i32>, Vec<f32>) {
+    top_k_from_scores_masked(scores, k, exclude_ids, None)
+}
+
+/// Select the top `k` finite entries from `scores`, optionally filtering by `exclude_ids`
+/// and a boolean `active_mask` (`true` = eligible).
+///
+/// Uses deterministic descending-score, ascending-item-ID ordering.
+pub fn top_k_from_scores_masked(
+    scores: &[f32],
+    k: usize,
+    exclude_ids: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> (Vec<i32>, Vec<f32>) {
     if k == 0 || scores.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(scores.len());
+    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(scores.len().min(k.saturating_mul(4).max(64)));
+    let is_active = |idx: usize| -> bool { active_mask.is_none_or(|m| m.get(idx).copied().unwrap_or(false)) };
     if let Some(excl) = exclude_ids {
         // Fast O(n) two-pointer merge scan when sorted; sort once if unsorted.
         let sorted_owned: Vec<i32>;
@@ -49,13 +63,13 @@ pub fn top_k_from_scores(scores: &[f32], k: usize, exclude_ids: Option<&[i32]>) 
             if ex_pos < excl_sorted.len() && excl_sorted[ex_pos] == id {
                 continue;
             }
-            if s.is_finite() {
+            if is_active(idx) && s.is_finite() {
                 candidates.push((id, s));
             }
         }
     } else {
         for (idx, &s) in scores.iter().enumerate() {
-            if s.is_finite() {
+            if is_active(idx) && s.is_finite() {
                 candidates.push((idx as i32, s));
             }
         }
@@ -72,6 +86,116 @@ pub fn top_k_from_scores(scores: &[f32], k: usize, exclude_ids: Option<&[i32]>) 
         vals.push(s);
     }
     (ids, vals)
+}
+
+/// Validate and borrow a single CSR row in `O(row_nnz)` without scanning the full matrix.
+pub fn checked_csr_row<'a>(
+    indptr: &[i64],
+    indices: &'a [i32],
+    data: &'a [f32],
+    row: usize,
+    n_cols: usize,
+) -> Result<(&'a [i32], &'a [f32])> {
+    if indices.len() != data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "CSR indices length ({}) != data length ({})",
+            indices.len(),
+            data.len()
+        )));
+    }
+    if row.checked_add(1).is_none_or(|next| next >= indptr.len()) {
+        return Err(Error::InvalidIndex(format!(
+            "CSR row {row} out of bounds for n_rows={}",
+            indptr.len().saturating_sub(1)
+        )));
+    }
+    let start_raw = indptr[row];
+    let end_raw = indptr[row + 1];
+    if start_raw < 0 || end_raw < start_raw {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "invalid CSR row pointers [{start_raw}, {end_raw}) at row {row}"
+        )));
+    }
+    let start =
+        usize::try_from(start_raw).map_err(|_| Error::InvalidSparseMatrix("CSR indptr overflows usize".into()))?;
+    let end = usize::try_from(end_raw).map_err(|_| Error::InvalidSparseMatrix("CSR indptr overflows usize".into()))?;
+    if end > indices.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "CSR row {row} end {end} exceeds nnz {}",
+            indices.len()
+        )));
+    }
+    let row_ix = &indices[start..end];
+    let row_dt = &data[start..end];
+    for (&col, &val) in row_ix.iter().zip(row_dt.iter()) {
+        if col < 0 || (col as usize) >= n_cols {
+            return Err(Error::InvalidSparseMatrix(format!(
+                "CSR column index {col} out of bounds for n_cols={n_cols}"
+            )));
+        }
+        if !val.is_finite() {
+            return Err(Error::NumericalFailure(format!(
+                "non-finite CSR data at row {row} col {col}"
+            )));
+        }
+    }
+    Ok((row_ix, row_dt))
+}
+
+/// Score an explicit list of candidate item IDs against a latent user vector and optional biases.
+///
+/// Preserves candidate order and duplicates; rejects negative or out-of-bounds candidate IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn score_candidates_for_vector(
+    query: &[f32],
+    item_factors: &[f32],
+    n_items: usize,
+    k: usize,
+    global_bias: f32,
+    user_bias: f32,
+    item_biases: Option<&[f32]>,
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    if query.len() != k {
+        return Err(Error::InvalidShape(format!(
+            "query len {} != factor dim {k}",
+            query.len()
+        )));
+    }
+    let expected = n_items
+        .checked_mul(k)
+        .ok_or_else(|| Error::CapacityExceeded("item_factors size overflow".into()))?;
+    if item_factors.len() != expected {
+        return Err(Error::InvalidShape(format!(
+            "item_factors len {} != {n_items} * {k}",
+            item_factors.len()
+        )));
+    }
+    if let Some(ib) = item_biases
+        && ib.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "item_biases len {} != n_items ({n_items})",
+            ib.len()
+        )));
+    }
+    let base_bias = global_bias + user_bias;
+    let mut out = Vec::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+        let i = cid as usize;
+        let item_vec = &item_factors[i * k..(i + 1) * k];
+        let mut s = base_bias + simd::dot(query, item_vec);
+        if let Some(ib) = item_biases {
+            s += ib[i];
+        }
+        out.push(s);
+    }
+    Ok(out)
 }
 
 /// Score a single user vector against all item vectors, adding optional biases, and return top-`k`.

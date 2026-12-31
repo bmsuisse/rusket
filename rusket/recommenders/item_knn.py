@@ -102,6 +102,7 @@ class ItemKNN(ImplicitRecommender):
         self.w_indptr: np.ndarray | None = None
         self.w_indices: np.ndarray | None = None
         self.w_data: np.ndarray | None = None
+        self._prior: Any = None
         self._n_users: int = 0
         self._n_items: int = 0
         self.fitted: bool = False
@@ -186,6 +187,7 @@ class ItemKNN(ImplicitRecommender):
         self._fit_indptr = interactions.indptr.astype(np.int64)
         self._fit_indices = interactions.indices.astype(np.int32)
         self._fit_data = interactions.data.astype(np.float32)
+        self._prior = None
         self.fitted = True
 
         return self
@@ -194,8 +196,31 @@ class ItemKNN(ImplicitRecommender):
         if not self.fitted:
             raise RuntimeError("Model has not been fitted. Call .fit() first.")
 
-    def similar_items(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
+    def _fit_csr_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        import numpy as np
+
+        fit_indptr = getattr(self, "_fit_indptr", None)
+        fit_indices = getattr(self, "_fit_indices", None)
+        if fit_indptr is None:
+            fit_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
+        if fit_indices is None:
+            fit_indices = np.array([], dtype=np.int32)
+        fit_data = getattr(self, "_fit_data", None)
+        if fit_data is None:
+            fit_data = np.ones_like(fit_indices, dtype=np.float32)
+        return fit_indptr, fit_indices, fit_data
+
+    def similar_items(
+        self,
+        item_id: int,
+        n: int = 10,
+        *,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
         """Return the top-N most similar items to ``item_id`` from the similarity graph.
+
+        Retains strictly positive finite similarities, excludes ``item_id``, and
+        breaks ties deterministically by ascending item ID.
 
         Parameters
         ----------
@@ -203,42 +228,135 @@ class ItemKNN(ImplicitRecommender):
             Zero-based item index.
         n : int, default=10
             Number of similar items to return.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, scores)`` excluding ``item_id``, sorted by descending
-            similarity score with ascending item-ID tie breaking.
+            ``(item_ids_int32, scores_float32)`` sorted descending by score with
+            ascending item-ID tie breaking.
         """
         import numpy as np
 
         self._check_fitted()
         assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
-
-        if item_id < 0 or item_id >= self._n_items:
-            raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
-        if n <= 0:
+        if isinstance(item_id, (bool, np.bool_)) or not isinstance(item_id, (int, np.integer)):
+            raise ValueError(f"item_id must be an integer, got {type(item_id).__name__}.")
+        iid = int(item_id)
+        if iid < 0 or iid >= self._n_items:
+            raise ValueError(f"item_id {iid} is out of bounds for model with {self._n_items} items.")
+        active_mask = self._resolve_active_mask(active_items)
+        if n <= 0 or (active_mask is not None and not np.any(active_mask)):
             return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
-        start = int(self.w_indptr[item_id])
-        end = int(self.w_indptr[item_id + 1])
-        nbr_ids = np.asarray(self.w_indices[start:end], dtype=np.int32)
-        nbr_scores = np.asarray(self.w_data[start:end], dtype=np.float32)
+        ids, scores = _rust.itemknn_similar_items(  # type: ignore[attr-defined]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            iid,
+            int(n),
+            self._n_items,
+            active_mask,
+        )
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
-        mask = (nbr_ids != item_id) & np.isfinite(nbr_scores)
-        nbr_ids = nbr_ids[mask]
-        nbr_scores = nbr_scores[mask]
-        if nbr_ids.size == 0:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+    def similar_items_batch(
+        self,
+        item_ids: Any,
+        n: int = 10,
+        *,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Return top-N similar items for a batch of query item IDs.
 
-        order = np.lexsort((nbr_ids, -nbr_scores))[:n]
-        return nbr_ids[order], nbr_scores[order]
+        Parameters
+        ----------
+        item_ids : Sequence[int] or np.ndarray
+            1-D sequence of internal item indices in ``[0, n_items)``.
+        n : int, default=10
+            Number of neighbors returned per query item.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(neighbor_ids, neighbor_scores)`` of shape ``(len(item_ids), n)``
+            with dtypes ``(int32, float32)``, padded with ``-1`` and ``-inf``.
+        """
+        import numpy as np
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        q_ids = self._validate_candidate_ids(item_ids)
+        active_mask = self._resolve_active_mask(active_items)
+        if q_ids.size == 0 or n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return (
+                np.full((q_ids.size, n), -1, dtype=np.int32),
+                np.full((q_ids.size, n), -np.inf, dtype=np.float32),
+            )
+        ids, scores = _rust.itemknn_similar_items_batch(  # type: ignore[attr-defined]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            np.ascontiguousarray(q_ids, dtype=np.int64),
+            int(n),
+            self._n_items,
+            active_mask,
+        )
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
+
+    def score_candidates(self, user_id: int, candidate_ids: Any) -> Any:
+        """Score an explicit list of candidate item IDs for a user.
+
+        Parameters
+        ----------
+        user_id : int
+            Zero-based user index.
+        candidate_ids : Sequence[int] or np.ndarray
+            1-D sequence of internal item indices in ``[0, n_items)``.
+
+        Returns
+        -------
+        np.ndarray of float32
+            Predicted scores aligned 1:1 with ``candidate_ids``.
+        """
+        import numpy as np
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
+            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
+        uid = int(user_id)
+        if uid < 0 or uid >= self._n_users:
+            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        cids = self._validate_candidate_ids(candidate_ids)
+        if cids.size == 0:
+            return np.empty(0, dtype=np.float32)
+        fit_indptr, fit_indices, user_data = self._fit_csr_arrays()
+        scores = _rust.itemknn_score_candidates(  # type: ignore[attr-defined]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            fit_indptr,
+            fit_indices,
+            user_data,
+            uid,
+            cids,
+            self._n_items,
+        )
+        return np.asarray(scores, dtype=np.float32)
 
     def recommend_items(
         self,
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[Any, Any]:
         """Top-N items for a user.
 
@@ -250,58 +368,231 @@ class ItemKNN(ImplicitRecommender):
             Number of items to return.
         exclude_seen : bool, default=True
             Whether to exclude items the user has already interacted with.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
 
         Returns
         -------
         tuple[np.ndarray, np.ndarray]
-            ``(item_ids, scores)`` sorted by descending score.
+            ``(item_ids, scores)`` sorted by descending score with ascending
+            item-ID tie breaking (strictly positive scores only).
         """
-        self._check_fitted()
-        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
-
         import numpy as np
 
-        if user_id < 0 or user_id >= self._n_users:
-            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
+            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
+        uid = int(user_id)
+        if uid < 0 or uid >= self._n_users:
+            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
-        if self.use_cuda:
-            # KNN similarity matrices are sparse × sparse — CUDA acceleration
-            # for sparse×sparse is not beneficial. Fall through to Rust path.
-            pass
+        fit_indptr, fit_indices, user_data = self._fit_csr_arrays()
+        exc_indptr = fit_indptr if exclude_seen else None
+        exc_indices = fit_indices if exclude_seen else None
 
-        fit_indptr = getattr(self, "_fit_indptr", None)
-        fit_indices = getattr(self, "_fit_indices", None)
-        if fit_indptr is None:
-            fit_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-        if fit_indices is None:
-            fit_indices = np.array([], dtype=np.int32)
-
-        if exclude_seen and fit_indptr is not None and fit_indices is not None:
-            exc_indptr = fit_indptr
-            exc_indices = fit_indices
-        else:
-            exc_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-            exc_indices = np.array([], dtype=np.int32)
-
-        fit_data = getattr(self, "_fit_data", None)
-        if fit_data is None:
-            user_data = np.ones_like(fit_indices, dtype=np.float32)
-        else:
-            user_data = fit_data
-
-        # All arrays below were already cast to their exact Rust dtypes once in
-        # fit() (or constructed with those dtypes above), so this is zero-copy.
-        ids, scores = _rust.itemknn_recommend_items(
+        ids, scores = _rust.itemknn_recommend_items(  # type: ignore[call-arg]
             self.w_indptr,
             self.w_indices,
             self.w_data,
             fit_indptr,
             fit_indices,
             user_data,
-            user_id,
+            uid,
             n,
             exc_indptr,
             exc_indices,
             self._n_items,
+            active_mask,
         )
-        return np.asarray(ids), np.asarray(scores)
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
+
+    def recommend_from_items(
+        self,
+        items: Any,
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        weights: Any | None = None,
+        active_items: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Recommend top-N items from an ad-hoc item basket or weighted history.
+
+        Parameters
+        ----------
+        items : Sequence[int] or np.ndarray
+            Internal item indices representing the seed basket or history.
+        n : int, default=10
+            Number of recommendations to return.
+        exclude_seen : bool, default=True
+            Whether to exclude seed ``items`` from results.
+        weights : Sequence[float] or np.ndarray, optional
+            Optional finite per-item weights aligned with ``items``.
+        active_items : Iterable[int], optional
+            Optional allowlist of eligible internal item indices.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            ``(item_ids_int32, scores_float32)`` sorted by descending score with
+            ascending item-ID tie breaking (strictly positive scores only).
+        """
+        import numpy as np
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        item_ids, item_weights = self._canonicalize_item_weights(items, weights)
+        if n == 0 or item_ids.size == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+
+        row_indptr = np.array([0, item_ids.size], dtype=np.int64)
+        exc_indptr = row_indptr if exclude_seen else None
+        exc_indices = item_ids if exclude_seen else None
+        ids, scores = _rust.itemknn_recommend_items(  # type: ignore[call-arg]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            row_indptr,
+            item_ids,
+            item_weights,
+            0,
+            n,
+            exc_indptr,
+            exc_indices,
+            self._n_items,
+            active_mask,
+        )
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
+
+    def apply_prior(
+        self,
+        prior: Any,
+        weight: float = 0.2,
+        row_norm: str | None = None,
+    ) -> ItemKNN:
+        """Blend a directed :class:`SparsePrior` into the similarity graph in place.
+
+        Updates ``w_indptr``, ``w_indices``, and ``w_data`` in place so ONNX
+        export and persistence stay consistent, and records ``prior`` for
+        relation provenance during :meth:`explain`.
+
+        Parameters
+        ----------
+        prior : SparsePrior
+            Directed sparse typed item-item prior graph aligned with this catalog.
+        weight : float, default=0.2
+            Convex blend weight in ``[0.0, 1.0]`` assigned to ``prior``.
+        row_norm : {"none", "l1", "l2"} or None, default=None
+            Optional per-row normalization applied after blending. ``None`` keeps
+            the exact convex combination with the prior's baked-in normalization.
+
+        Returns
+        -------
+        ItemKNN
+            ``self``, updated in place.
+        """
+        import numpy as np
+
+        from .graph_prior import SparsePrior
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if not isinstance(prior, SparsePrior):
+            raise TypeError(f"Expected SparsePrior, got {type(prior).__name__}.")
+        if prior.n_items != self._n_items:
+            raise ValueError(f"prior.n_items ({prior.n_items}) must match model n_items ({self._n_items}).")
+        prior_inner = getattr(prior, "_inner", prior)
+        out_ip, out_ix, out_dt = _rust.blend_csr_graphs(  # type: ignore[attr-defined]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            self._n_items,
+            prior_inner,
+            weight=float(weight),
+            row_norm=row_norm,
+            top_k=None,
+            preserve_empty_prior_rows=True,
+            sort_by_score_desc=False,
+        )
+        self.w_indptr = np.asarray(out_ip, dtype=np.int64)
+        self.w_indices = np.asarray(out_ix, dtype=np.int32)
+        self.w_data = np.asarray(out_dt, dtype=np.float32)
+        self._prior = prior
+        return self
+
+    def explain(
+        self,
+        user_or_items: Any,
+        item_id: int,
+        *,
+        top_k: int = 5,
+        weights: Any | None = None,
+    ) -> Any:
+        """Explain a predicted item score as additive history-item contributions.
+
+        Parameters
+        ----------
+        user_or_items : int or Sequence[int] or np.ndarray
+            Internal user index, or an ad-hoc sequence of seed item indices.
+        item_id : int
+            Target internal item index to explain.
+        top_k : int, default=5
+            Maximum number of contributing history items to return.
+        weights : Sequence[float] or np.ndarray, optional
+            Optional per-item weights when ``user_or_items`` is a sequence of items.
+
+        Returns
+        -------
+        ScoreExplanation
+            Exact additive score attribution with optional prior relation provenance.
+        """
+        import numpy as np
+
+        from .graph_prior import _score_explanation_from_rust
+
+        self._check_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        if isinstance(item_id, (bool, np.bool_)) or not isinstance(item_id, (int, np.integer)):
+            raise ValueError(f"item_id must be an integer, got {type(item_id).__name__}.")
+        if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
+            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}.")
+        iid = int(item_id)
+        if iid < 0 or iid >= self._n_items:
+            raise ValueError(f"item_id {iid} is out of bounds for model with {self._n_items} items.")
+
+        if isinstance(user_or_items, (int, np.integer)) and not isinstance(user_or_items, (bool, np.bool_)):
+            if weights is not None:
+                raise ValueError("weights cannot be provided when explaining by user_id.")
+            uid = int(user_or_items)
+            if uid < 0 or uid >= self._n_users:
+                raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+            fit_indptr, fit_indices, fit_data = self._fit_csr_arrays()
+            s, e = int(fit_indptr[uid]), int(fit_indptr[uid + 1])
+            hist_ids = np.ascontiguousarray(fit_indices[s:e], dtype=np.int32)
+            hist_weights = np.ascontiguousarray(fit_data[s:e], dtype=np.float32)
+        else:
+            hist_ids, hist_weights = self._canonicalize_item_weights(user_or_items, weights)
+
+        prior_obj = getattr(self, "_prior", None)
+        prior_inner = getattr(prior_obj, "_inner", prior_obj) if prior_obj is not None else None
+        raw = _rust.explain_csr_score(  # type: ignore[attr-defined]
+            self.w_indptr,
+            self.w_indices,
+            self.w_data,
+            hist_ids,
+            hist_weights,
+            iid,
+            top_k=int(top_k),
+            prior=prior_inner,
+            bias=0.0,
+            sort_by_abs=True,
+        )
+        return _score_explanation_from_rust(raw, iid, item_labels=self._item_labels)

@@ -6,8 +6,10 @@ pub mod content_based;
 pub mod covisit;
 pub mod ease;
 pub mod elsa;
+pub mod explain;
 pub mod fm;
 pub mod gfcf;
+pub mod graph_prior;
 pub mod knn;
 pub mod lightfm;
 pub mod lightgcn;
@@ -21,15 +23,35 @@ pub use bpr::{Bpr, BprModel};
 pub use content_based::{ContentBased, build_tfidf_csr, tfidf_cosine_dense, tfidf_cosine_top_k};
 pub use covisit::{CoVisitation, CoVisitationModel, TimeDecay};
 pub use ease::{Ease, EaseModel};
-pub use elsa::{Elsa, ElsaModel};
+pub use elsa::{
+    Elsa, ElsaModel, elsa_recommend_batch_from_slice, elsa_recommend_from_slice, elsa_score_candidates_from_slice,
+    elsa_similar_items_batch_from_slice, elsa_similar_items_from_slice,
+};
+pub use explain::{
+    FactorContribution, FactorExplanation, ItemContribution, ScoreExplanation, explain_csr_score,
+    explain_dense_ease_score, explain_factor_score, recommend_from_items_csr,
+};
 pub use fm::{Fm, FmModel};
-pub use gfcf::{Gfcf, GfcfModel};
-pub use knn::{Knn, KnnMode, KnnModel, fused_gram_top_k};
+pub use gfcf::{
+    Gfcf, GfcfModel, gfcf_recommend_batch_from_slices, gfcf_recommend_from_slices, gfcf_score_candidates_from_slices,
+    gfcf_similar_items_batch_from_slices, gfcf_similar_items_from_slices,
+};
+pub use graph_prior::{RowNorm, SparsePrior, blend_csr_graphs};
+pub use knn::{
+    Knn, KnnMode, KnnModel, fused_gram_top_k, itemknn_recommend_from_csr, itemknn_score_candidates_from_csr,
+    itemknn_similar_items_batch_from_csr, itemknn_similar_items_from_csr,
+};
 pub use lightfm::{LightFm, LightFmLoss, LightFmModel};
 pub use lightgcn::{LightGcn, LightGcnModel};
 pub use nmf::{Nmf, NmfModel};
-pub use rp3beta::{Rp3Beta, Rp3BetaModel};
-pub use sansa::{Sansa, SansaModel};
+pub use rp3beta::{
+    Rp3Beta, Rp3BetaModel, rp3beta_recommend_batch_from_csr, rp3beta_recommend_from_csr,
+    rp3beta_score_candidates_from_csr, rp3beta_similar_items_batch_from_csr, rp3beta_similar_items_from_csr,
+};
+pub use sansa::{
+    Sansa, SansaModel, sansa_recommend_batch_from_slices, sansa_recommend_from_slices,
+    sansa_score_candidates_from_slices, sansa_similar_items_batch_from_slices, sansa_similar_items_from_slices,
+};
 pub use svd::{FunkSvd, SvdModel, SvdPp, SvdPpModel};
 
 #[cfg(test)]

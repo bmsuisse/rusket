@@ -11,6 +11,8 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
+#[cfg(feature = "serde")]
+use crate::math::serde_helpers::serde_amap_sorted;
 use crate::math::simd::dot;
 
 const EPS: f32 = 1e-12;
@@ -202,6 +204,8 @@ impl RqKMeans {
             global_mean,
             level_scales,
             codebooks,
+            next_suffix_by_prefix: AHashMap::new(),
+            assigned_codes: AHashMap::new(),
         })
     }
 }
@@ -219,6 +223,10 @@ pub struct RqKMeansModel {
     #[cfg_attr(feature = "serde", serde(default))]
     level_scales: Vec<f32>,
     codebooks: Vec<Vec<f32>>,
+    #[cfg_attr(feature = "serde", serde(default, with = "serde_amap_sorted"))]
+    next_suffix_by_prefix: AHashMap<Vec<i32>, i32>,
+    #[cfg_attr(feature = "serde", serde(default, with = "serde_amap_sorted"))]
+    assigned_codes: AHashMap<String, Vec<i32>>,
 }
 
 #[cfg(feature = "serde")]
@@ -232,6 +240,10 @@ struct RqKMeansModelRaw {
     #[serde(default)]
     level_scales: Vec<f32>,
     codebooks: Vec<Vec<f32>>,
+    #[serde(default, with = "serde_amap_sorted")]
+    next_suffix_by_prefix: AHashMap<Vec<i32>, i32>,
+    #[serde(default, with = "serde_amap_sorted")]
+    assigned_codes: AHashMap<String, Vec<i32>>,
 }
 
 #[cfg(feature = "serde")]
@@ -247,6 +259,8 @@ impl TryFrom<RqKMeansModelRaw> for RqKMeansModel {
             global_mean: raw.global_mean,
             level_scales: raw.level_scales,
             codebooks: raw.codebooks,
+            next_suffix_by_prefix: raw.next_suffix_by_prefix,
+            assigned_codes: raw.assigned_codes,
         };
         model.validate()?;
         Ok(model)
@@ -291,6 +305,54 @@ impl RqKMeansModel {
                 self.level_scales.len(),
                 self.n_levels
             ));
+        }
+        let check_prefix = |p: &[i32], ctx: &str| -> std::result::Result<(), String> {
+            p.iter().try_for_each(|&c| {
+                (c >= 0 && (c as usize) < self.codebook_size)
+                    .then_some(())
+                    .ok_or_else(|| format!("RqKMeansModel {ctx} code {c} out of bounds [0, {})", self.codebook_size))
+            })
+        };
+        for (prefix, &next) in &self.next_suffix_by_prefix {
+            if prefix.len() != self.n_levels {
+                return Err(format!(
+                    "RqKMeansModel prefix len {} != {}",
+                    prefix.len(),
+                    self.n_levels
+                ));
+            }
+            check_prefix(prefix, "next_suffix_by_prefix")?;
+            if next < 0 {
+                return Err(format!("RqKMeansModel next_suffix {next} must be >= 0"));
+            }
+        }
+        let full_len = self
+            .n_levels
+            .checked_add(1)
+            .ok_or("RqKMeansModel n_levels + 1 overflow")?;
+        let mut seen_full: std::collections::HashSet<&[i32]> =
+            std::collections::HashSet::with_capacity(self.assigned_codes.len());
+        for (key, code) in &self.assigned_codes {
+            if key.is_empty() || code.len() != full_len {
+                return Err(format!("RqKMeansModel invalid assigned_codes entry for {key:?}"));
+            }
+            let (prefix, suffix) = (&code[..self.n_levels], code[self.n_levels]);
+            check_prefix(prefix, "assigned_codes")?;
+            if suffix < 0 {
+                return Err(format!("RqKMeansModel assigned_codes[{key:?}] suffix {suffix} < 0"));
+            }
+            match self.next_suffix_by_prefix.get(prefix) {
+                Some(&next) if next > suffix => {}
+                Some(&next) => {
+                    return Err(format!(
+                        "RqKMeansModel suffix {suffix} >= next_suffix {next} for {key:?}"
+                    ));
+                }
+                None => return Err(format!("RqKMeansModel missing next_suffix_by_prefix for {key:?}")),
+            }
+            if !seen_full.insert(code.as_slice()) {
+                return Err(format!("RqKMeansModel duplicate assigned code for {key:?}"));
+            }
         }
         Ok(())
     }
@@ -352,9 +414,98 @@ impl RqKMeansModel {
         Ok(out)
     }
 
-    /// Decode row-major Semantic ID `codes` `(n_samples, n_levels)` to `(n_samples, dim)`.
+    /// Assign persistent, strictly unique Semantic IDs `(item_keys.len(), n_levels + 1)`.
+    ///
+    /// Known keys keep their previously assigned full codes even if their embeddings change,
+    /// duplicate keys within a batch reuse the code assigned to their first occurrence, and
+    /// suffix counters only increment. Updates are staged and committed atomically.
+    pub fn assign_unique_codes(&mut self, item_keys: &[String], embeddings: &[f32]) -> Result<Vec<i32>> {
+        check_len(embeddings.len(), item_keys.len(), self.dim, "embeddings")?;
+        if item_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stride = self
+            .n_levels
+            .checked_add(1)
+            .ok_or_else(|| Error::CapacityExceeded("n_levels overflow".into()))?;
+        let out_len = item_keys
+            .len()
+            .checked_mul(stride)
+            .ok_or_else(|| Error::CapacityExceeded("output overflow".into()))?;
+        if let Some(i) = item_keys.iter().position(String::is_empty) {
+            return Err(Error::InvalidParameter(format!("item_keys[{i}] must be non-empty")));
+        }
+        if let Some((i, &v)) = embeddings.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(Error::NumericalFailure(format!(
+                "embeddings[{i}] must be finite, got {v}"
+            )));
+        }
+        let (mut unseen_pos, mut unseen_seen, mut unseen_embs) = (Vec::new(), ahash::AHashSet::new(), Vec::new());
+        for (i, key) in item_keys.iter().enumerate() {
+            if !self.assigned_codes.contains_key(key) && unseen_seen.insert(key.as_str()) {
+                unseen_pos.push(i);
+                unseen_embs.extend_from_slice(&embeddings[i * self.dim..(i + 1) * self.dim]);
+            }
+        }
+        let (mut staged_next, mut staged_codes) = (AHashMap::new(), AHashMap::with_capacity(unseen_pos.len()));
+        if !unseen_pos.is_empty() {
+            let encoded = self.encode(&unseen_embs, unseen_pos.len())?;
+            for (u_idx, &row_idx) in unseen_pos.iter().enumerate() {
+                let prefix = &encoded[u_idx * self.n_levels..(u_idx + 1) * self.n_levels];
+                let next = staged_next
+                    .get(prefix)
+                    .or_else(|| self.next_suffix_by_prefix.get(prefix))
+                    .copied()
+                    .unwrap_or(0);
+                let updated = next
+                    .checked_add(1)
+                    .ok_or_else(|| Error::CapacityExceeded(format!("suffix counter overflow for prefix {prefix:?}")))?;
+                let mut full_code = Vec::with_capacity(stride);
+                full_code.extend_from_slice(prefix);
+                full_code.push(next);
+                staged_next.insert(prefix.to_vec(), updated);
+                staged_codes.insert(item_keys[row_idx].clone(), full_code);
+            }
+        }
+        let mut out = vec![0i32; out_len];
+        for (i, key) in item_keys.iter().enumerate() {
+            let code = self
+                .assigned_codes
+                .get(key)
+                .or_else(|| staged_codes.get(key))
+                .ok_or_else(|| Error::InvalidModel(format!("missing assigned code for key {key:?}")))?;
+            out[i * stride..(i + 1) * stride].copy_from_slice(code);
+        }
+        self.next_suffix_by_prefix.extend(staged_next);
+        self.assigned_codes.extend(staged_codes);
+        Ok(out)
+    }
+
+    /// Return the number of item keys stored in the persistent collision registry.
+    pub fn assigned_count(&self) -> usize {
+        self.assigned_codes.len()
+    }
+
+    /// Return the persistently assigned full Semantic ID code (including suffix) for `item_key`.
+    pub fn get_assigned_code(&self, item_key: &str) -> Option<&[i32]> {
+        self.assigned_codes.get(item_key).map(Vec::as_slice)
+    }
+
+    /// Decode row-major Semantic ID `codes` of shape `(n_samples, n_levels)` or
+    /// `(n_samples, n_levels + 1)` (ignoring the trailing suffix) to `(n_samples, dim)`.
     pub fn decode(&self, codes: &[i32], n_samples: usize) -> Result<Vec<f32>> {
-        check_len(codes.len(), n_samples, self.n_levels, "codes")?;
+        let stride = if n_samples.checked_mul(self.n_levels) == Some(codes.len()) {
+            self.n_levels
+        } else if self.n_levels.checked_add(1).and_then(|s| n_samples.checked_mul(s)) == Some(codes.len()) {
+            self.n_levels + 1
+        } else {
+            return Err(Error::InvalidShape(format!(
+                "expected codes for stride {} or {}, got {}",
+                self.n_levels,
+                self.n_levels + 1,
+                codes.len()
+            )));
+        };
         let mut out = vec![0.0f32; n_samples * self.dim];
         for i in 0..n_samples {
             let row = &mut out[i * self.dim..(i + 1) * self.dim];
@@ -362,7 +513,7 @@ impl RqKMeansModel {
                 row.copy_from_slice(&self.global_mean);
             }
             for level in 0..self.n_levels {
-                let raw = codes[i * self.n_levels + level];
+                let raw = codes[i * stride + level];
                 if raw < 0 || raw as usize >= self.codebook_size {
                     return Err(Error::InvalidIndex(format!(
                         "code {raw} at sample {i} level {level} out of bounds [0, {})",
@@ -424,6 +575,44 @@ impl RqKMeansModel {
     pub fn projected(&self) -> bool {
         self.projected
     }
+}
+
+/// Convert row-major Semantic ID `codes` `(n_samples, stride)` into cumulative prefix tokens.
+///
+/// Each sample emits `["{prefix}_0_{c0}", "{prefix}_1_{c0}_{c1}", ...]` for all `n_levels`,
+/// and when `include_suffix` is `true`, appends `"{prefix}_s_{c0}_..._{c_{L-1}}_{suffix}"`.
+pub fn to_prefix_tokens(
+    codes: &[i32],
+    n_samples: usize,
+    stride: usize,
+    n_levels: usize,
+    prefix: &str,
+    include_suffix: bool,
+) -> Result<Vec<Vec<String>>> {
+    if n_levels == 0 || stride < n_levels || (include_suffix && stride <= n_levels) {
+        return Err(Error::InvalidParameter(format!(
+            "invalid to_prefix_tokens args: stride={stride}, n_levels={n_levels}, include_suffix={include_suffix}"
+        )));
+    }
+    check_len(codes.len(), n_samples, stride, "codes")?;
+    use std::fmt::Write as _;
+    let mut out = Vec::with_capacity(n_samples);
+    for i in 0..n_samples {
+        let row = &codes[i * stride..(i + 1) * stride];
+        let (mut tokens, mut path) = (
+            Vec::with_capacity(n_levels + usize::from(include_suffix)),
+            String::new(),
+        );
+        for (level, &code) in row[..n_levels].iter().enumerate() {
+            let _ = write!(path, "_{code}");
+            tokens.push(format!("{prefix}_{level}{path}"));
+        }
+        if include_suffix {
+            tokens.push(format!("{prefix}_s{path}_{}", row[n_levels]));
+        }
+        out.push(tokens);
+    }
+    Ok(out)
 }
 
 fn check_len(actual: usize, rows: usize, cols: usize, name: &str) -> Result<()> {
@@ -613,119 +802,5 @@ fn update_centroids(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    fn make_clusters(n_clusters: usize, per_cluster: usize, dim: usize, spread: f32, seed: u64) -> Vec<f32> {
-        let mut rng = XorShift64::new(seed);
-        let mut out = Vec::with_capacity(n_clusters * per_cluster * dim);
-        for c in 0..n_clusters {
-            for _ in 0..per_cluster {
-                for j in 0..dim {
-                    let base = if j == c % dim { 1.0 } else { 0.0 };
-                    out.push(base + (rng.next_f32() * 2.0 - 1.0) * spread);
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn well_separated_clusters_share_prefix_and_reconstruct() {
-        let (n_clusters, per_cluster, dim) = (4, 12, 8);
-        let n_samples = n_clusters * per_cluster;
-        let data = make_clusters(n_clusters, per_cluster, dim, 0.03, 7);
-
-        for projected in [false, true] {
-            let model = RqKMeans::new()
-                .n_levels(2)
-                .codebook_size(n_clusters)
-                .max_iter(30)
-                .projected(projected)
-                .seed(42)
-                .fit(&data, n_samples, dim)
-                .unwrap();
-            let codes = model.encode(&data, n_samples).unwrap();
-            assert_eq!(codes.len(), n_samples * 2);
-            for c in 0..n_clusters {
-                let prefix = codes[c * per_cluster * 2];
-                for j in 1..per_cluster {
-                    assert_eq!(codes[(c * per_cluster + j) * 2], prefix);
-                }
-            }
-            assert!(model.reconstruction_error(&data, n_samples).unwrap() < 0.05);
-        }
-    }
-
-    #[test]
-    fn reconstruction_error_decreases_with_levels() {
-        let (dim, n_samples) = (12, 64);
-        let mut rng = XorShift64::new(123);
-        let data: Vec<f32> = (0..n_samples * dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-
-        for projected in [false, true] {
-            let mut prev = f32::INFINITY;
-            for levels in [1, 2, 3, 4] {
-                let model = RqKMeans::new()
-                    .n_levels(levels)
-                    .codebook_size(8)
-                    .max_iter(25)
-                    .projected(projected)
-                    .seed(42)
-                    .fit(&data, n_samples, dim)
-                    .unwrap();
-                let err = model.reconstruction_error(&data, n_samples).unwrap();
-                assert!(
-                    err <= prev + 1e-5,
-                    "projected={projected} level {levels}: {err} > {prev}"
-                );
-                prev = err;
-            }
-        }
-    }
-
-    #[test]
-    fn encode_unique_eliminates_duplicate_collisions() {
-        let dim = 4;
-        let mut data = Vec::new();
-        for _ in 0..5 {
-            data.extend_from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
-        }
-        for _ in 0..3 {
-            data.extend_from_slice(&[0.0f32, 1.0, 0.0, 0.0]);
-        }
-        let model = RqKMeans::new()
-            .n_levels(2)
-            .codebook_size(4)
-            .deduplicate(true)
-            .seed(9)
-            .fit(&data, 8, dim)
-            .unwrap();
-        let unique = model.encode_unique(&data, 8).unwrap();
-        assert_eq!(unique.len(), 8 * 3);
-        let seen: HashSet<&[i32; 3]> = unique.as_chunks::<3>().0.iter().collect();
-        assert_eq!(seen.len(), 8);
-    }
-
-    #[cfg(all(feature = "serde", feature = "safetensors"))]
-    #[test]
-    fn serde_json_round_trip_preserves_codes_and_error() {
-        let data = make_clusters(3, 8, 6, 0.1, 99);
-        let model = RqKMeans::new()
-            .n_levels(3)
-            .codebook_size(6)
-            .projected(true)
-            .seed(11)
-            .fit(&data, 24, 6)
-            .unwrap();
-        let json = serde_json::to_string(&model).unwrap();
-        let restored: RqKMeansModel = serde_json::from_str(&json).unwrap();
-        assert_eq!(model.encode(&data, 24).unwrap(), restored.encode(&data, 24).unwrap());
-        let (e1, e2) = (
-            model.reconstruction_error(&data, 24).unwrap(),
-            restored.reconstruction_error(&data, 24).unwrap(),
-        );
-        assert!((e1 - e2).abs() < 1e-6);
-    }
-}
+#[path = "rq_kmeans_tests.rs"]
+mod tests;

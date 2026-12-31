@@ -180,31 +180,34 @@ class LightFM(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return top-N items and scores for a known user index."""
+        from .._internal._validation import top_n_finite
+
         self._check_fitted()
         assert self._user_factors is not None and self._item_factors is not None
         assert self._user_biases is not None and self._item_biases is not None
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} out of range [0, {self._n_users}).")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
         scores = (
             self._item_factors @ self._user_factors[user_id] + self._item_biases + float(self._user_biases[user_id])
-        )
+        ).astype(np.float32, copy=True)
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
             s = int(self._fit_indptr[user_id])
             e = int(self._fit_indptr[user_id + 1])
-            scores = scores.copy()
             scores[self._fit_indices[s:e]] = -np.inf
+        if active_mask is not None:
+            scores[~active_mask] = -np.inf
 
-        k = min(n, self._n_items)
-        if k <= 0:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
-        top = np.argpartition(scores, -k)[-k:]
-        top = top[np.argsort(-scores[top], kind="stable")]
-        valid = np.isfinite(scores[top])
-        top = top[valid]
-        return top.astype(np.int32), scores[top].astype(np.float32)
+        return top_n_finite(scores, n, index_dtype=np.int32)
 
     def recommend_cold_user(
         self,

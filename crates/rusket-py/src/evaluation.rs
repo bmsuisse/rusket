@@ -186,6 +186,12 @@ pub fn train_test_split(
     k_rerank=0,
     user_ids=None,
     budget_bytes=67_108_864,
+    retriever_global_biases=None,
+    retriever_user_biases_list=None,
+    retriever_item_biases_list=None,
+    reranker_global_bias=0.0,
+    reranker_user_biases=None,
+    reranker_item_biases=None,
 ))]
 pub fn pipeline_batch_recommend<'py>(
     py: Python<'py>,
@@ -205,15 +211,46 @@ pub fn pipeline_batch_recommend<'py>(
     k_rerank: usize,
     user_ids: Option<PyReadonlyArray1<'py, usize>>,
     budget_bytes: usize,
+    retriever_global_biases: Option<Vec<f32>>,
+    retriever_user_biases_list: Option<Vec<Option<PyReadonlyArray1<'py, f32>>>>,
+    retriever_item_biases_list: Option<Vec<Option<PyReadonlyArray1<'py, f32>>>>,
+    reranker_global_bias: f32,
+    reranker_user_biases: Option<PyReadonlyArray1<'py, f32>>,
+    reranker_item_biases: Option<PyReadonlyArray1<'py, f32>>,
 ) -> PyResult<(
     Bound<'py, PyArray1<i32>>,
     Bound<'py, PyArray1<i32>>,
     Bound<'py, PyArray1<f32>>,
 )> {
-    if retriever_user_factors_list.len() != retriever_item_factors_list.len() {
+    let n_ret = retriever_user_factors_list.len();
+    if n_ret != retriever_item_factors_list.len() {
         return Err(PyValueError::new_err(
             "retriever_user_factors_list and retriever_item_factors_list must have equal length",
         ));
+    }
+    if let Some(ref gb) = retriever_global_biases
+        && gb.len() != n_ret
+    {
+        return Err(PyValueError::new_err(format!(
+            "retriever_global_biases length {} does not match retriever count {n_ret}",
+            gb.len()
+        )));
+    }
+    if let Some(ref ubs) = retriever_user_biases_list
+        && ubs.len() != n_ret
+    {
+        return Err(PyValueError::new_err(format!(
+            "retriever_user_biases_list length {} does not match retriever count {n_ret}",
+            ubs.len()
+        )));
+    }
+    if let Some(ref ibs) = retriever_item_biases_list
+        && ibs.len() != n_ret
+    {
+        return Err(PyValueError::new_err(format!(
+            "retriever_item_biases_list length {} does not match retriever count {n_ret}",
+            ibs.len()
+        )));
     }
     let strategy = match merge_strategy {
         0 => MergeStrategy::Max,
@@ -224,7 +261,7 @@ pub fn pipeline_batch_recommend<'py>(
             return Err(PyValueError::new_err(format!("unknown merge_strategy code {other}")));
         }
     };
-    let mut retrievers = Vec::with_capacity(retriever_user_factors_list.len());
+    let mut retrievers = Vec::with_capacity(n_ret);
     for (idx, (uf, itf)) in retriever_user_factors_list
         .iter()
         .zip(retriever_item_factors_list.iter())
@@ -234,26 +271,87 @@ pub fn pipeline_batch_recommend<'py>(
         let if_s = slice2(itf, "retriever_item_factors")?;
         let n_items = n_items_list.get(idx).copied().unwrap_or_else(|| itf.shape()[0]);
         let k_f = k_factors_list.get(idx).copied().unwrap_or_else(|| uf.shape()[1]);
+        let g_bias = retriever_global_biases.as_ref().map_or(0.0, |v| v[idx]);
+        let u_bias = if let Some(arr) = retriever_user_biases_list.as_ref().and_then(|v| v[idx].as_ref()) {
+            let s = slice1(arr, "retriever_user_biases")?;
+            if s.len() != n_users {
+                return Err(PyValueError::new_err(format!(
+                    "retriever[{idx}] user_biases length {} does not match n_users ({n_users})",
+                    s.len()
+                )));
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let i_bias = if let Some(arr) = retriever_item_biases_list.as_ref().and_then(|v| v[idx].as_ref()) {
+            let s = slice1(arr, "retriever_item_biases")?;
+            if s.len() != n_items {
+                return Err(PyValueError::new_err(format!(
+                    "retriever[{idx}] item_biases length {} does not match n_items ({n_items})",
+                    s.len()
+                )));
+            }
+            Some(s)
+        } else {
+            None
+        };
         retrievers.push(RetrieverFactors {
             user_factors: uf_s,
             item_factors: if_s,
             n_items,
             k_factors: k_f,
-            biases: ScoreBiases::default(),
+            biases: ScoreBiases {
+                global: g_bias,
+                user: u_bias,
+                item: i_bias,
+            },
         });
     }
     let reranker = match (&reranker_user_factors, &reranker_item_factors) {
-        (Some(ruf), Some(rif)) => Some(RerankerFactors {
-            user_factors: slice2(ruf, "reranker_user_factors")?,
-            item_factors: slice2(rif, "reranker_item_factors")?,
-            n_items: if n_reranker_items > 0 {
+        (Some(ruf), Some(rif)) => {
+            let rr_n_items = if n_reranker_items > 0 {
                 n_reranker_items
             } else {
                 rif.shape()[0]
-            },
-            k_factors: if k_rerank > 0 { k_rerank } else { ruf.shape()[1] },
-            biases: ScoreBiases::default(),
-        }),
+            };
+            let rr_k = if k_rerank > 0 { k_rerank } else { ruf.shape()[1] };
+            let rr_u_bias = if let Some(arr) = reranker_user_biases.as_ref() {
+                let s = slice1(arr, "reranker_user_biases")?;
+                if s.len() != n_users {
+                    return Err(PyValueError::new_err(format!(
+                        "reranker user_biases length {} does not match n_users ({n_users})",
+                        s.len()
+                    )));
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let rr_i_bias = if let Some(arr) = reranker_item_biases.as_ref() {
+                let s = slice1(arr, "reranker_item_biases")?;
+                if s.len() != rr_n_items {
+                    return Err(PyValueError::new_err(format!(
+                        "reranker item_biases length {} does not match n_items ({rr_n_items})",
+                        s.len()
+                    )));
+                }
+                Some(s)
+            } else {
+                None
+            };
+            Some(RerankerFactors {
+                user_factors: slice2(ruf, "reranker_user_factors")?,
+                item_factors: slice2(rif, "reranker_item_factors")?,
+                n_items: rr_n_items,
+                k_factors: rr_k,
+                biases: ScoreBiases {
+                    global: reranker_global_bias,
+                    user: rr_u_bias,
+                    item: rr_i_bias,
+                },
+            })
+        }
         _ => None,
     };
     let excl_ip = slice1(&exclude_indptr, "exclude_indptr")?;

@@ -11,15 +11,17 @@
 //!
 //! Never allocates a dense `n_users x n_items` or `n_items x n_items` matrix.
 
-use faer::Mat;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
-use crate::math::rng::XorShift64;
-use crate::math::scoring::{cmp_score_desc, top_k_from_scores};
+use crate::math::scoring::{checked_csr_row, cmp_score_desc, top_k_from_scores, top_k_from_scores_masked};
 use crate::math::simd;
+
+#[path = "gfcf_svd.rs"]
+mod gfcf_svd;
+use gfcf_svd::randomized_right_singular_vectors;
 
 /// Builder for fitting a [`GfcfModel`].
 #[derive(Debug, Clone)]
@@ -173,86 +175,6 @@ impl Gfcf {
             alpha: self.alpha,
         })
     }
-}
-
-/// Sparse CSR times dense column-major matrix: `out = csr * mat`.
-fn spmm(csr: &CsrView<'_>, mat: &Mat<f64>) -> Mat<f64> {
-    let n_rows = csr.n_rows();
-    let n_cols = mat.ncols();
-    let mut out = Mat::<f64>::zeros(n_rows, n_cols);
-    let ip = csr.indptr();
-    let ix = csr.indices();
-    let dt = csr.data();
-
-    for j in 0..n_cols {
-        let out_col = out.col_as_slice_mut(j);
-        let mat_col = mat.col_as_slice(j);
-        for (r, out_cell) in out_col.iter_mut().enumerate() {
-            let s = ip[r] as usize;
-            let e = ip[r + 1] as usize;
-            let mut acc = 0.0f64;
-            for pos in s..e {
-                acc += (dt[pos] as f64) * mat_col[ix[pos] as usize];
-            }
-            *out_cell = acc;
-        }
-    }
-    out
-}
-
-/// Compute top-`k` right singular vectors `V_k` (row-major `n_items x k`) of `a_norm`
-/// using QR-stabilized randomized SVD without allocating a dense `n_users x n_items` matrix.
-fn randomized_right_singular_vectors(
-    a_norm: &CsrView<'_>,
-    a_norm_t: &CsrView<'_>,
-    k: usize,
-    l: usize,
-    n_iter: usize,
-    seed: u64,
-) -> Result<Vec<f32>> {
-    let n_items = a_norm.n_cols();
-
-    // Generate Gaussian sketch Omega (n_items x l) deterministically via Box-Muller.
-    let mut rng = XorShift64::new(seed);
-    let mut omega = Mat::<f64>::zeros(n_items, l);
-    for j in 0..l {
-        for i in 0..n_items {
-            let u1 = (1e-12 + rng.next_f64() * (1.0 - 1e-12)).min(1.0);
-            let u2 = rng.next_f64() * std::f64::consts::TAU;
-            omega[(i, j)] = (-2.0 * u1.ln()).sqrt() * u2.cos();
-        }
-    }
-
-    // Y = A_norm * Omega  (n_users x l)
-    let mut y = spmm(a_norm, &omega);
-
-    // QR-stabilized power iterations.
-    for _ in 0..n_iter {
-        let q_y = y.qr().compute_thin_Q();
-        let z = spmm(a_norm_t, &q_y);
-        let q_z = z.qr().compute_thin_Q();
-        y = spmm(a_norm, &q_z);
-    }
-
-    // Orthonormal basis Q (n_users x l).
-    let q = y.qr().compute_thin_Q();
-
-    // B^T = A_norm^T * Q  (n_items x l); left singular vectors of B^T are right singular vectors of A.
-    let bt = spmm(a_norm_t, &q);
-    let svd = bt
-        .thin_svd()
-        .map_err(|_| Error::NumericalFailure("GFCF thin SVD failed to converge".into()))?;
-    let u_bt = svd.U();
-
-    // Extract first k columns into row-major Vec<f32> of shape (n_items, k).
-    let mut v_k = vec![0.0f32; n_items * k];
-    for i in 0..n_items {
-        let row = &mut v_k[i * k..(i + 1) * k];
-        for c in 0..k {
-            row[c] = u_bt[(i, c)] as f32;
-        }
-    }
-    Ok(v_k)
 }
 
 /// Fitted GF-CF graph filter model.
@@ -453,59 +375,578 @@ impl GfcfModel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+struct GfcfScratchGuard<'a>(&'a mut (Vec<f32>, Vec<bool>, Vec<usize>));
 
-    fn clustered_csr() -> CsrMatrix {
-        let rows = [
-            0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, // cluster A
-            4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, // cluster B
-        ];
-        let cols = [
-            0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3, // cluster A
-            4, 5, 6, 4, 5, 7, 4, 6, 7, 5, 6, 7, // cluster B
-        ];
-        let vals = [1.0f32; 24];
-        CsrMatrix::from_coo(&rows, &cols, &vals, 8, 8).unwrap()
-    }
-
-    #[test]
-    fn gfcf_recovers_clusters_and_excludes_seen() {
-        let csr = clustered_csr();
-        let model = Gfcf::new()
-            .factors(2)
-            .alpha(0.5)
-            .n_iter(2)
-            .seed(42)
-            .fit(&csr.as_view())
-            .unwrap();
-
-        let (excl, data) = csr.as_view().row(0).unwrap();
-        let (ids, scores) = model.recommend_items(excl, data, 3, Some(excl)).unwrap();
-        assert_eq!(ids[0], 3, "expected cluster peer item 3 first, got {ids:?}");
-        assert!(scores[0] > 0.0);
-        for &id in &ids {
-            assert!(excl.binary_search(&id).is_err());
+impl Drop for GfcfScratchGuard<'_> {
+    fn drop(&mut self) {
+        let (h, seen_u, touched_u) = &mut *self.0;
+        for u in touched_u.drain(..) {
+            h[u] = 0.0;
+            seen_u[u] = false;
         }
-
-        let (sim_ids, _) = model.similar_items(0, 3).unwrap();
-        assert_eq!(sim_ids.len(), 3);
-        assert!(sim_ids.iter().all(|&id| (1..=3).contains(&id)));
-    }
-
-    #[test]
-    fn gfcf_is_deterministic_and_validates_inputs() {
-        let csr = clustered_csr();
-        let b = Gfcf::new().factors(4).alpha(0.3).n_iter(2).seed(99);
-        let m1 = b.fit(&csr.as_view()).unwrap();
-        let m2 = b.fit(&csr.as_view()).unwrap();
-        assert_eq!(m1.v_k, m2.v_k);
-
-        assert!(Gfcf::new().factors(0).fit(&csr.as_view()).is_err());
-        assert!(Gfcf::new().alpha(-0.1).fit(&csr.as_view()).is_err());
-        assert!(Gfcf::new().alpha(1.1).fit(&csr.as_view()).is_err());
-        assert!(m1.similar_items(99, 2).is_err());
-        assert!(m1.recommend_items(&[0, 1], &[1.0], 2, None).is_err());
     }
 }
+
+thread_local! {
+    static GFCF_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<bool>, Vec<usize>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_two_hop(
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    x_tilde: &[(usize, f32)],
+    mut on_score: impl FnMut(i32, f32),
+) -> Result<()> {
+    GFCF_SCRATCH.with(|cell| -> Result<()> {
+        let mut buf = cell.borrow_mut();
+        let guard = GfcfScratchGuard(&mut buf);
+        let (h, seen_u, touched_u) = &mut *guard.0;
+        if h.len() < n_users {
+            h.resize(n_users, 0.0);
+            seen_u.resize(n_users, false);
+        }
+        touched_u.clear();
+        for &(i, val) in x_tilde {
+            let (users, weights) = checked_csr_row(a_norm_t_indptr, a_norm_t_indices, a_norm_t_data, i, n_users)?;
+            for (&u_raw, &w) in users.iter().zip(weights.iter()) {
+                let u = u_raw as usize;
+                if !seen_u[u] {
+                    seen_u[u] = true;
+                    touched_u.push(u);
+                }
+                h[u] += val * w;
+            }
+        }
+        for u in touched_u.drain(..) {
+            let hu = h[u] * alpha;
+            h[u] = 0.0;
+            seen_u[u] = false;
+            let (items, weights) = checked_csr_row(a_norm_indptr, a_norm_indices, a_norm_data, u, n_items)?;
+            for (&j_raw, &w) in items.iter().zip(weights.iter()) {
+                on_score(j_raw, hu * w);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_gfcf_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<()> {
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return Err(Error::InvalidParameter("alpha must be finite and in [0, 1]".into()));
+    }
+    if user_norm.len() != n_users {
+        return Err(Error::InvalidShape(format!(
+            "user_norm length {} != n_users ({n_users})",
+            user_norm.len()
+        )));
+    }
+    if item_norm.len() != n_items {
+        return Err(Error::InvalidShape(format!(
+            "item_norm length {} != n_items ({n_items})",
+            item_norm.len()
+        )));
+    }
+    if 1.0 - alpha > 0.0 && n_factors > 0 {
+        let expected_vk = n_items
+            .checked_mul(n_factors)
+            .ok_or_else(|| Error::CapacityExceeded("v_k size overflow".into()))?;
+        if v_k.len() != expected_vk {
+            return Err(Error::InvalidShape(format!(
+                "v_k length {} != {n_items} * {n_factors}",
+                v_k.len()
+            )));
+        }
+    }
+    let expected_users = n_users
+        .checked_add(1)
+        .ok_or_else(|| Error::CapacityExceeded("n_users + 1 overflow".into()))?;
+    if a_norm_indptr.len() != expected_users {
+        return Err(Error::InvalidShape(format!(
+            "a_norm_indptr length {} != n_users + 1 ({expected_users})",
+            a_norm_indptr.len(),
+        )));
+    }
+    if a_norm_indices.len() != a_norm_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "a_norm_indices length ({}) != a_norm_data length ({})",
+            a_norm_indices.len(),
+            a_norm_data.len()
+        )));
+    }
+    let expected_items = n_items
+        .checked_add(1)
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflow".into()))?;
+    if a_norm_t_indptr.len() != expected_items {
+        return Err(Error::InvalidShape(format!(
+            "a_norm_t_indptr length {} != n_items + 1 ({expected_items})",
+            a_norm_t_indptr.len(),
+        )));
+    }
+    if a_norm_t_indices.len() != a_norm_t_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "a_norm_t_indices length ({}) != a_norm_t_data length ({})",
+            a_norm_t_indices.len(),
+            a_norm_t_data.len()
+        )));
+    }
+    if let Some(mask) = active_mask
+        && mask.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "active_mask length {} != n_items ({n_items})",
+            mask.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Score all items for a user interaction vector from borrowed GF-CF slices.
+#[allow(clippy::too_many_arguments)]
+pub fn gfcf_recommend_from_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    n: usize,
+    exclude_sorted: Option<&[i32]>,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_gfcf_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        active_mask,
+    )?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    if n == 0 || n_items == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut x_tilde: Vec<(usize, f32)> = Vec::with_capacity(user_indices.len());
+    for (&i_raw, &v) in user_indices.iter().zip(user_data.iter()) {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        let i = i_raw as usize;
+        x_tilde.push((i, v * item_norm[i]));
+    }
+
+    let mut scores = vec![0.0f32; n_items];
+    if alpha > 0.0 {
+        accumulate_two_hop(
+            a_norm_indptr,
+            a_norm_indices,
+            a_norm_data,
+            a_norm_t_indptr,
+            a_norm_t_indices,
+            a_norm_t_data,
+            alpha,
+            n_users,
+            n_items,
+            &x_tilde,
+            |j, delta| scores[j as usize] += delta,
+        )?;
+    }
+
+    let beta = 1.0 - alpha;
+    if beta > 0.0 && n_factors > 0 {
+        let mut z = vec![0.0f32; n_factors];
+        for &(i, val) in &x_tilde {
+            simd::axpy(val, &v_k[i * n_factors..(i + 1) * n_factors], &mut z);
+        }
+        for (j, s) in scores.iter_mut().enumerate() {
+            *s += beta * simd::dot(&v_k[j * n_factors..(j + 1) * n_factors], &z);
+        }
+    }
+
+    for (j, s) in scores.iter_mut().enumerate() {
+        let inv = item_norm[j];
+        if inv > 0.0 {
+            *s /= inv;
+        } else {
+            *s = 0.0;
+        }
+    }
+    Ok(top_k_from_scores_masked(&scores, n, exclude_sorted, active_mask))
+}
+
+/// Recommend top-`n` items for a batch of users from borrowed GF-CF and interaction CSR slices.
+#[allow(clippy::too_many_arguments)]
+pub fn gfcf_recommend_batch_from_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    fit_indptr: &[i64],
+    fit_indices: &[i32],
+    fit_data: &[f32],
+    user_ids: &[usize],
+    n: usize,
+    exclude_seen: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_gfcf_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        active_mask,
+    )?;
+    if fit_indices.len() != fit_data.len() {
+        return Err(Error::InvalidSparseMatrix(format!(
+            "fit_indices length ({}) != fit_data length ({})",
+            fit_indices.len(),
+            fit_data.len()
+        )));
+    }
+    let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        let (idx, val) = checked_csr_row(fit_indptr, fit_indices, fit_data, uid, n_items)?;
+        let excl = if exclude_seen { Some(idx) } else { None };
+        gfcf_recommend_from_slices(
+            user_norm,
+            item_norm,
+            v_k,
+            a_norm_indptr,
+            a_norm_indices,
+            a_norm_data,
+            a_norm_t_indptr,
+            a_norm_t_indices,
+            a_norm_t_data,
+            alpha,
+            n_users,
+            n_items,
+            n_factors,
+            idx,
+            val,
+            n,
+            excl,
+            active_mask,
+        )
+    };
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
+    out
+}
+
+/// Return the top-`n` most similar items to `item_id` from borrowed GF-CF slices.
+#[allow(clippy::too_many_arguments)]
+pub fn gfcf_similar_items_from_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    item_id: usize,
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<(Vec<i32>, Vec<f32>)> {
+    validate_gfcf_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        active_mask,
+    )?;
+    if item_id >= n_items {
+        return Err(Error::InvalidIndex(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let excl = [item_id as i32];
+    gfcf_recommend_from_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        &excl,
+        &[1.0],
+        n,
+        Some(&excl),
+        active_mask,
+    )
+}
+
+/// Return top-`n` similar items for a batch of `item_ids` from borrowed GF-CF slices.
+#[allow(clippy::too_many_arguments)]
+pub fn gfcf_similar_items_batch_from_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    item_ids: &[usize],
+    n: usize,
+    active_mask: Option<&[bool]>,
+) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
+    validate_gfcf_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        active_mask,
+    )?;
+    let work = |&item_id: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+        gfcf_similar_items_from_slices(
+            user_norm,
+            item_norm,
+            v_k,
+            a_norm_indptr,
+            a_norm_indices,
+            a_norm_data,
+            a_norm_t_indptr,
+            a_norm_t_indices,
+            a_norm_t_data,
+            alpha,
+            n_users,
+            n_items,
+            n_factors,
+            item_id,
+            n,
+            active_mask,
+        )
+    };
+    #[cfg(feature = "parallel")]
+    let out: Result<Vec<_>> = item_ids.par_iter().map(work).collect();
+    #[cfg(not(feature = "parallel"))]
+    let out: Result<Vec<_>> = item_ids.iter().map(work).collect();
+    out
+}
+
+/// Compute exact GF-CF scores only for `candidate_ids`, preserving order and duplicates.
+#[allow(clippy::too_many_arguments)]
+pub fn gfcf_score_candidates_from_slices(
+    user_norm: &[f32],
+    item_norm: &[f32],
+    v_k: &[f32],
+    a_norm_indptr: &[i64],
+    a_norm_indices: &[i32],
+    a_norm_data: &[f32],
+    a_norm_t_indptr: &[i64],
+    a_norm_t_indices: &[i32],
+    a_norm_t_data: &[f32],
+    alpha: f32,
+    n_users: usize,
+    n_items: usize,
+    n_factors: usize,
+    user_indices: &[i32],
+    user_data: &[f32],
+    candidate_ids: &[i32],
+) -> Result<Vec<f32>> {
+    validate_gfcf_slices(
+        user_norm,
+        item_norm,
+        v_k,
+        a_norm_indptr,
+        a_norm_indices,
+        a_norm_data,
+        a_norm_t_indptr,
+        a_norm_t_indices,
+        a_norm_t_data,
+        alpha,
+        n_users,
+        n_items,
+        n_factors,
+        None,
+    )?;
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices length {} != user_data length {}",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    let mut x_tilde: Vec<(usize, f32)> = Vec::with_capacity(user_indices.len());
+    for (&i_raw, &v) in user_indices.iter().zip(user_data.iter()) {
+        if i_raw < 0 || (i_raw as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "item index {i_raw} out of bounds for n_items={n_items}"
+            )));
+        }
+        let i = i_raw as usize;
+        x_tilde.push((i, v * item_norm[i]));
+    }
+    let mut cand_scores: ahash::AHashMap<i32, f32> = ahash::AHashMap::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        if cid < 0 || (cid as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "candidate item_id {cid} out of bounds for n_items={n_items}"
+            )));
+        }
+        cand_scores.entry(cid).or_insert(0.0);
+    }
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if alpha > 0.0 {
+        accumulate_two_hop(
+            a_norm_indptr,
+            a_norm_indices,
+            a_norm_data,
+            a_norm_t_indptr,
+            a_norm_t_indices,
+            a_norm_t_data,
+            alpha,
+            n_users,
+            n_items,
+            &x_tilde,
+            |j, delta| {
+                if let Some(acc) = cand_scores.get_mut(&j) {
+                    *acc += delta;
+                }
+            },
+        )?;
+    }
+
+    let beta = 1.0 - alpha;
+    let z = if beta > 0.0 && n_factors > 0 {
+        let mut z_vec = vec![0.0f32; n_factors];
+        for &(i, val) in &x_tilde {
+            simd::axpy(val, &v_k[i * n_factors..(i + 1) * n_factors], &mut z_vec);
+        }
+        Some(z_vec)
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(candidate_ids.len());
+    for &cid in candidate_ids {
+        let j = cid as usize;
+        let inv = item_norm[j];
+        let val = if inv > 0.0 {
+            let mut s = cand_scores[&cid];
+            if let Some(ref z_vec) = z {
+                s += beta * simd::dot(&v_k[j * n_factors..(j + 1) * n_factors], z_vec);
+            }
+            s / inv
+        } else {
+            0.0
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "gfcf_tests.rs"]
+mod tests;

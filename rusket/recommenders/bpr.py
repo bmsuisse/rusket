@@ -138,6 +138,8 @@ class BPR(ImplicitRecommender):
         user_id: int,
         n: int = 10,
         exclude_seen: bool = True,
+        *,
+        active_items: Any | None = None,
     ) -> tuple[Any, Any]:
         """Top-N items for a user."""
         import numpy as np
@@ -145,6 +147,11 @@ class BPR(ImplicitRecommender):
         self._check_fitted()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        active_mask = self._resolve_active_mask(active_items)
+        if n == 0 or (active_mask is not None and not np.any(active_mask)):
+            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -163,6 +170,8 @@ class BPR(ImplicitRecommender):
                     end = self._fit_indptr[user_id + 1]
                     seen = self._fit_indices[start:end]
                     scores[seen] = -np.inf
+                if active_mask is not None:
+                    scores[~active_mask] = -np.inf
                 from .._internal._validation import top_n_finite
 
                 return top_n_finite(scores, n, index_dtype=np.int32)
@@ -171,18 +180,22 @@ class BPR(ImplicitRecommender):
             exc_indptr = self._fit_indptr
             exc_indices = self._fit_indices
         else:
-            exc_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-            exc_indices = np.array([], dtype=np.int32)
+            exc_indptr = None
+            exc_indices = None
 
-        ids, scores = _rust.als_recommend_items(
+        ids, scores = _rust.als_recommend_items(  # type: ignore[call-arg]
             self._user_factors,
             self._item_factors,
             user_id,
             n,
             exc_indptr,
             exc_indices,
+            0.0,
+            None,
+            None,
+            active_mask,
         )
-        return np.asarray(ids), np.asarray(scores)
+        return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
     def _check_fitted(self) -> None:
         if not self.fitted:

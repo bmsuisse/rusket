@@ -2,11 +2,55 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from ..model._persistence import PersistenceMixin
+
+
+def to_prefix_tokens(
+    codes: np.ndarray,
+    *,
+    n_levels: int | None = None,
+    prefix: str = "sid",
+    include_suffix: bool = False,
+) -> list[list[str]]:
+    """Convert Semantic ID code tuples into cumulative hierarchical prefix tokens.
+
+    Each row emits ``["{prefix}_0_{c0}", "{prefix}_1_{c0}_{c1}", ...]`` across
+    ``n_levels``, and appends ``"{prefix}_s_{c0}_..._{c_{L-1}}_{suffix}"`` when
+    ``include_suffix=True``.
+
+    Parameters
+    ----------
+    codes : array-like of shape (n_samples, stride)
+        Integer Semantic ID matrix.
+    n_levels : int | None, default=None
+        Number of quantization levels to emit. When ``None``, defaults to
+        ``stride - 1`` if ``include_suffix=True`` else ``stride``.
+    prefix : str, default="sid"
+        Token namespace prefix.
+    include_suffix : bool, default=False
+        Whether to append a disambiguation token using column ``n_levels``.
+
+    Returns
+    -------
+    list[list[str]]
+        Hierarchical token list per row.
+    """
+    from .._rusket import to_prefix_tokens as _rs_to_prefix_tokens  # type: ignore[attr-defined]
+
+    arr = np.ascontiguousarray(codes, dtype=np.int32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D codes array, got shape {arr.shape}.")
+    return _rs_to_prefix_tokens(
+        arr,
+        n_levels=n_levels,
+        prefix=prefix,
+        include_suffix=bool(include_suffix),
+    )
 
 
 class SemanticIDTokenizer(PersistenceMixin):
@@ -92,10 +136,99 @@ class SemanticIDTokenizer(PersistenceMixin):
         arr = np.ascontiguousarray(embeddings, dtype=np.float32)
         return np.asarray(self._rust_model.encode_unique(arr), dtype=np.int32)
 
+    def assign_unique_codes(self, item_keys: Sequence[str], embeddings: np.ndarray) -> np.ndarray:
+        """Assign persistent, collision-free Semantic IDs ``(len(item_keys), n_levels + 1)``.
+
+        Known keys retain their previously assigned codes even if their embeddings
+        change, duplicate keys within a batch reuse the first assignment, and suffix
+        counters only increment.
+
+        Parameters
+        ----------
+        item_keys : Sequence[str]
+            Non-empty string keys identifying each row.
+        embeddings : array-like of shape (n_samples, dim)
+            Finite float32 embedding matrix.
+
+        Returns
+        -------
+        np.ndarray
+            Assigned ``int32`` code matrix of shape ``(n_samples, n_levels + 1)``.
+        """
+        self._check_fitted()
+        if isinstance(item_keys, (str, bytes)):
+            raise TypeError("item_keys must be a sequence of strings, not str or bytes.")
+        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2-D embeddings array, got shape {arr.shape}.")
+        return np.asarray(self._rust_model.assign_unique_codes(list(item_keys), arr), dtype=np.int32)
+
+    @property
+    def assigned_count(self) -> int:
+        """Number of item keys stored in the persistent collision registry."""
+        self._check_fitted()
+        return int(self._rust_model.assigned_count())
+
+    def get_assigned_code(self, item_key: str) -> np.ndarray | None:
+        """Return the persistently assigned code (including suffix) for ``item_key``.
+
+        Parameters
+        ----------
+        item_key : str
+            Item key previously passed to :meth:`assign_unique_codes`.
+
+        Returns
+        -------
+        np.ndarray | None
+            1-D ``int32`` array of length ``n_levels + 1``, or ``None`` if unassigned.
+        """
+        self._check_fitted()
+        code = self._rust_model.get_assigned_code(item_key)
+        if code is None:
+            return None
+        return np.asarray(code, dtype=np.int32)
+
+    def to_prefix_tokens(
+        self,
+        codes: np.ndarray,
+        *,
+        prefix: str = "sid",
+        include_suffix: bool = False,
+    ) -> list[list[str]]:
+        """Convert Semantic ID tuples into cumulative hierarchical prefix tokens.
+
+        Parameters
+        ----------
+        codes : array-like of shape (n_samples, n_levels) or (n_samples, n_levels + 1)
+            Integer Semantic ID matrix.
+        prefix : str, default="sid"
+            Token namespace prefix.
+        include_suffix : bool, default=False
+            Whether to append the collision-disambiguation suffix token.
+
+        Returns
+        -------
+        list[list[str]]
+            Hierarchical token list per row.
+        """
+        self._check_fitted()
+        return to_prefix_tokens(
+            codes,
+            n_levels=self.n_levels,
+            prefix=prefix,
+            include_suffix=include_suffix,
+        )
+
     def decode(self, codes: np.ndarray) -> np.ndarray:
-        """Decode Semantic ID tuples ``(n_samples, n_levels)`` back to dense vectors."""
+        """Decode Semantic ID tuples back to dense vectors.
+
+        Accepts both ``(n_samples, n_levels)`` and ``(n_samples, n_levels + 1)``
+        arrays (any trailing collision-disambiguation suffix column is ignored).
+        """
         self._check_fitted()
         arr = np.ascontiguousarray(codes, dtype=np.int32)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2-D codes array, got shape {arr.shape}.")
         return np.asarray(self._rust_model.decode(arr), dtype=np.float32)
 
     def reconstruction_error(self, embeddings: np.ndarray) -> float:

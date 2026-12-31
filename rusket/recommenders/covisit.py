@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..model import SequentialRecommender
+from .graph_prior import ScoreExplanation, SparsePrior, _build_active_mask, _score_explanation_from_rust
 
 
 class CoVisitation(SequentialRecommender):
@@ -77,6 +79,8 @@ class CoVisitation(SequentialRecommender):
         self._pending_sessions: list[list[Any]] | None = None
         self._pending_times: list[list[float]] | None = None
         self._pending_events: list[list[Any]] | None = None
+        self._prior: SparsePrior | None = None
+        self._prior_weight: float | None = None
         self._n_items: int = 0
         self.fitted: bool = False
 
@@ -222,6 +226,51 @@ class CoVisitation(SequentialRecommender):
         self.fitted = True
         return self
 
+    def apply_prior(
+        self,
+        prior: SparsePrior,
+        weight: float = 0.2,
+        row_norm: str | None = None,
+        *,
+        top_k: int | None = None,
+        preserve_empty_prior_rows: bool = True,
+    ) -> CoVisitation:
+        """Blend a directed :class:`SparsePrior` into this fitted model in place.
+
+        Parameters
+        ----------
+        prior : SparsePrior
+            Directed sparse prior graph aligned with this model's item universe.
+        weight : float, default=0.2
+            Blending coefficient in ``[0.0, 1.0]`` assigned to ``prior``.
+        row_norm : {"none", "l1", "l2"} | None, default=None
+            Optional assertion validated against ``prior.row_norm``. When ``None``,
+            the normalization baked into ``prior`` is used directly.
+        top_k : int | None, default=None
+            Optional per-row neighbor cap after blending.
+        preserve_empty_prior_rows : bool, default=True
+            If ``True``, keep CF rows unscaled where the prior has no outgoing edges.
+
+        Returns
+        -------
+        CoVisitation
+            ``self`` with the blended sparse matrix installed.
+        """
+        self._check_fitted()
+        if prior.n_items != self._n_items:
+            raise ValueError(f"prior.n_items ({prior.n_items}) must match model n_items ({self._n_items}).")
+        prior_inner = getattr(prior, "_inner", prior)
+        self._rust_model.blend_prior(
+            prior_inner,
+            weight=float(weight),
+            top_k=top_k,
+            preserve_empty_prior_rows=bool(preserve_empty_prior_rows),
+            row_norm=row_norm,
+        )
+        self._prior = prior
+        self._prior_weight = float(weight)
+        return self
+
     def recommend_items(  # type: ignore[override]
         self,
         history: Sequence[Any],
@@ -230,9 +279,462 @@ class CoVisitation(SequentialRecommender):
         history_times: Sequence[float] | None = None,
         history_events: Sequence[Any] | None = None,
         exclude_seen: bool = True,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Recommend top-N next items given a session history."""
+        """Recommend top-N next items given a session history.
+
+        Parameters
+        ----------
+        history : Sequence[Any]
+            Ordered session item labels.
+        n : int, default=10
+            Number of items to recommend.
+        history_times : Sequence[float] | None, default=None
+            Optional timestamps aligned with ``history``.
+        history_events : Sequence[Any] | None, default=None
+            Optional event labels aligned with ``history``.
+        exclude_seen : bool, default=True
+            Exclude items present in ``history`` from recommendations.
+        active_items : Sequence[Any] | set[Any] | frozenset[Any] | numpy.ndarray | None, default=None
+            Optional allowlist of eligible item labels or boolean mask of length ``n_items``.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, numpy.ndarray]
+            ``(items, scores)`` arrays sorted by descending score.
+        """
+        import numpy as np
+
         self._check_fitted()
+        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
+        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = self._rust_model.recommend_items(
+            enc_items,
+            n,
+            history_times=enc_times,
+            history_events=enc_events,
+            exclude_seen=exclude_seen,
+            active_mask=active_mask,
+        )
+        labels = np.array([self._rev_item_map[int(i)] for i in ids])
+        return labels, np.asarray(scores, dtype=np.float32)
+
+    def recommend_from_items(
+        self,
+        items: Sequence[Any],
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        weights: Sequence[float] | None = None,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+        positive_only: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Recommend top-N completion items from an unordered or weighted item basket.
+
+        Parameters
+        ----------
+        items : Sequence[Any]
+            Basket item labels. Unknown items are skipped.
+        n : int, default=10
+            Maximum number of items to return.
+        exclude_seen : bool, default=True
+            Exclude basket items from recommendations.
+        weights : Sequence[float] | None, default=None
+            Optional weights aligned with ``items``. When omitted, duplicate items are
+            deduplicated with unit weight; when supplied, duplicate weights are summed.
+        active_items : Sequence[Any] | set[Any] | frozenset[Any] | numpy.ndarray | None, default=None
+            Optional allowlist of eligible item labels or boolean mask of length ``n_items``.
+        positive_only : bool, default=True
+            When ``True``, return only strictly positive scores.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, numpy.ndarray]
+            ``(items, scores)`` arrays sorted by descending score.
+        """
+        import numpy as np
+
+        from .._rusket import recommend_from_items_csr  # type: ignore[attr-defined]
+
+        self._check_fitted()
+        if weights is not None and len(weights) != len(items):
+            raise ValueError(f"weights length ({len(weights)}) must match items length ({len(items)}).")
+        enc_items: list[int] = []
+        enc_weights: list[float] | None = [] if weights is not None else None
+        for idx, it in enumerate(items):
+            item_idx = self._item_map.get(it)
+            if item_idx is None:
+                continue
+            enc_items.append(item_idx)
+            if enc_weights is not None and weights is not None:
+                enc_weights.append(float(weights[idx]))
+        if not enc_items or n == 0:
+            return np.array([]), np.array([], dtype=np.float32)
+
+        indptr, indices, data, n_items = self._rust_model.csr()
+        hist_indices = np.ascontiguousarray(enc_items, dtype=np.int32)
+        hist_weights = np.ascontiguousarray(enc_weights, dtype=np.float32) if enc_weights is not None else None
+        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = recommend_from_items_csr(
+            indptr,
+            indices,
+            data,
+            int(n_items),
+            hist_indices,
+            hist_weights,
+            int(n),
+            exclude_seen=exclude_seen,
+            active_mask=active_mask,
+            positive_only=positive_only,
+        )
+        labels = np.array([self._rev_item_map[int(i)] for i in ids])
+        return labels, np.asarray(scores, dtype=np.float32)
+
+    def recommend_batch(
+        self,
+        histories: Sequence[Sequence[Any]],
+        n: int = 10,
+        exclude_seen: bool = True,
+        *,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+    ) -> tuple[list[list[Any]], np.ndarray]:
+        """Recommend top-N items for a batch of histories in parallel Rust."""
+        self._check_fitted()
+        enc = [[self._item_map[it] for it in h if it in self._item_map] for h in histories]
+        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = self._rust_model.recommend_batch(enc, n, exclude_seen=exclude_seen, active_mask=active_mask)
+        return self._unpack_batch_pairs(ids, scores)
+
+    def recommend_table(  # type: ignore[override]
+        self,
+        histories: Sequence[Sequence[Any]],
+        n: int = 10,
+        *,
+        users: Sequence[Any] | None = None,
+        exclude_seen: bool = True,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+    ) -> Any:
+        """Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`."""
+        from .. import _rusket as _rust  # type: ignore[attr-defined]
+
+        items_batch, scores_batch = self.recommend_batch(
+            histories,
+            n=n,
+            exclude_seen=exclude_seen,
+            active_items=active_items,
+        )
+        out_users: list[str] = []
+        out_items: list[str] = []
+        out_scores: list[float] = []
+        for idx, (row_items, row_scores) in enumerate(zip(items_batch, scores_batch, strict=False)):
+            u_str = str(users[idx]) if users is not None else str(idx)
+            for it, sc in zip(row_items, row_scores, strict=False):
+                out_users.append(u_str)
+                out_items.append(str(it))
+                out_scores.append(float(sc))
+        return _rust.make_recommendations_table(out_users, out_items, out_scores)
+
+    def similar_items(
+        self,
+        item_id: Any,
+        n: int = 5,
+        *,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return top-N co-visited neighbor items for ``item_id``."""
+        import numpy as np
+
+        self._check_fitted()
+        if item_id not in self._item_map:
+            return np.array([]), np.array([], dtype=np.float32)
+        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = self._rust_model.similar_items(self._item_map[item_id], n, active_mask=active_mask)
+        return np.array([self._rev_item_map[int(i)] for i in ids]), np.asarray(scores, dtype=np.float32)
+
+    def similar_items_batch(
+        self,
+        item_ids: Sequence[Any],
+        n: int = 5,
+        *,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+    ) -> tuple[list[list[Any]], np.ndarray]:
+        """Return top-N co-visited neighbors for a batch of items.
+
+        Parameters
+        ----------
+        item_ids : Sequence[Any]
+            Query item labels. Unknown labels produce empty rows.
+        n : int, default=5
+            Maximum neighbors per query item.
+        active_items : Sequence[Any] | set[Any] | frozenset[Any] | numpy.ndarray | None, default=None
+            Optional allowlist of eligible item labels or boolean mask of length ``n_items``.
+
+        Returns
+        -------
+        tuple[list[list[Any]], numpy.ndarray]
+            ``(neighbor_lists, scores)`` aligned with ``item_ids``.
+        """
+        import numpy as np
+
+        self._check_fitted()
+        n_queries = len(item_ids)
+        if n_queries == 0:
+            return [], np.empty((0, 0), dtype=np.float32)
+
+        known_positions: list[int] = []
+        known_enc: list[int] = []
+        for pos, it in enumerate(item_ids):
+            item_idx = self._item_map.get(it)
+            if item_idx is not None:
+                known_positions.append(pos)
+                known_enc.append(item_idx)
+
+        out_items: list[list[Any]] = [[] for _ in range(n_queries)]
+        out_scores: list[np.ndarray] = [np.empty(0, dtype=np.float32) for _ in range(n_queries)]
+        if known_enc:
+            active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+            ids, scores = self._rust_model.similar_items_batch(known_enc, n, active_mask=active_mask)
+            known_items, known_scores = self._unpack_batch_pairs(ids, scores)
+            for pos, row_items, row_scores in zip(known_positions, known_items, known_scores, strict=False):
+                out_items[pos] = row_items
+                out_scores[pos] = np.asarray(row_scores, dtype=np.float32)
+
+        packed = (
+            np.array(out_scores, dtype=object)
+            if len({len(s) for s in out_scores}) > 1
+            else np.asarray(out_scores, dtype=np.float32)
+        )
+        return out_items, packed
+
+    def export_neighbors(
+        self,
+        n: int = 10,
+        *,
+        active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
+        include_labels: bool = True,
+    ) -> Any:
+        """Export the top-N neighbors for every item as a pandas DataFrame.
+
+        Parameters
+        ----------
+        n : int, default=10
+            Maximum number of neighbors exported per item.
+        active_items : Sequence[Any] | set[Any] | frozenset[Any] | numpy.ndarray | None, default=None
+            Optional allowlist of eligible item labels or boolean mask of length ``n_items``.
+        include_labels : bool, default=True
+            Map integer indices through the fitted item vocabulary when ``True``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            DataFrame with columns ``["item_id", "neighbor_id", "score"]``.
+        """
+        import numpy as np
+
+        from .._internal._dependencies import import_optional_dependency
+
+        self._check_fitted()
+        if n < 0:
+            raise ValueError(f"n must be non-negative, got {n}.")
+        pd = import_optional_dependency("pandas")
+        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        all_items = np.arange(self._n_items, dtype=np.int32)
+        if n == 0 or self._n_items == 0:
+            return pd.DataFrame(
+                {
+                    "item_id": np.empty(0, dtype=object if include_labels else np.int32),
+                    "neighbor_id": np.empty(0, dtype=object if include_labels else np.int32),
+                    "score": np.empty(0, dtype=np.float32),
+                }
+            )
+        ids, scores = self._rust_model.similar_items_batch(list(range(self._n_items)), n, active_mask=active_mask)
+        ids_arr = np.asarray(ids, dtype=np.int32)
+        scores_arr = np.asarray(scores, dtype=np.float32)
+        valid_mask = ids_arr >= 0
+        src_col = np.repeat(all_items, n)[valid_mask.ravel()]
+        dst_col = ids_arr[valid_mask]
+        score_col = scores_arr[valid_mask].astype(np.float32, copy=False)
+        if include_labels and self._rev_item_map:
+            labels_arr = np.asarray(self._rev_item_map, dtype=object)
+            item_out: Any = labels_arr[src_col]
+            nbr_out: Any = labels_arr[dst_col]
+        else:
+            item_out = src_col.astype(np.int32, copy=False)
+            nbr_out = dst_col.astype(np.int32, copy=False)
+        return pd.DataFrame({"item_id": item_out, "neighbor_id": nbr_out, "score": score_col})
+
+    def score_candidates(
+        self,
+        history: Sequence[Any],
+        candidate_ids: Sequence[Any],
+        *,
+        history_times: Sequence[float] | None = None,
+        history_events: Sequence[Any] | None = None,
+    ) -> np.ndarray:
+        """Score an explicit sequence of candidate item labels for a session history.
+
+        Parameters
+        ----------
+        history : Sequence[Any]
+            Ordered session item labels.
+        candidate_ids : Sequence[Any]
+            Candidate item labels to score. Unknown items receive score ``0.0``.
+        history_times : Sequence[float] | None, default=None
+            Optional timestamps aligned with ``history``.
+        history_events : Sequence[Any] | None, default=None
+            Optional event labels aligned with ``history``.
+
+        Returns
+        -------
+        numpy.ndarray
+            1-D ``float32`` array aligned with ``candidate_ids``.
+        """
+        import numpy as np
+
+        self._check_fitted()
+        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
+        n_cands = len(candidate_ids)
+        if n_cands == 0:
+            return np.empty(0, dtype=np.float32)
+        out = np.zeros(n_cands, dtype=np.float32)
+        known_positions: list[int] = []
+        known_enc: list[int] = []
+        for pos, cand in enumerate(candidate_ids):
+            item_idx = self._item_map.get(cand)
+            if item_idx is not None:
+                known_positions.append(pos)
+                known_enc.append(item_idx)
+        if not known_enc or not enc_items:
+            return out
+        scores = np.asarray(
+            self._rust_model.score_candidates(
+                enc_items,
+                known_enc,
+                history_times=enc_times,
+                history_events=enc_events,
+            ),
+            dtype=np.float32,
+        )
+        out[np.asarray(known_positions, dtype=np.int64)] = scores
+        return out
+
+    def rank_candidates(
+        self,
+        history: Sequence[Any],
+        candidate_ids: Sequence[Any],
+        *,
+        history_times: Sequence[float] | None = None,
+        history_events: Sequence[Any] | None = None,
+        n: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Rank an explicit sequence of candidate items by descending co-visitation score.
+
+        Parameters
+        ----------
+        history : Sequence[Any]
+            Ordered session item labels.
+        candidate_ids : Sequence[Any]
+            Candidate item labels to score and rank.
+        history_times : Sequence[float] | None, default=None
+            Optional timestamps aligned with ``history``.
+        history_events : Sequence[Any] | None, default=None
+            Optional event labels aligned with ``history``.
+        n : int | None, default=None
+            Optional cap on returned candidates.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, numpy.ndarray]
+            ``(ranked_items, ranked_scores)`` sorted by descending score (stable tie breaking).
+        """
+        import numpy as np
+
+        if n is not None and n < 0:
+            raise ValueError(f"n must be >= 0, got {n}.")
+        scores = self.score_candidates(
+            history,
+            candidate_ids,
+            history_times=history_times,
+            history_events=history_events,
+        )
+        if scores.size == 0 or n == 0:
+            return np.array([]), np.array([], dtype=np.float32)
+        finite_indices = [i for i, s in enumerate(scores) if np.isfinite(s)]
+        if not finite_indices:
+            return np.array([]), np.array([], dtype=np.float32)
+        finite_indices.sort(key=lambda i: (-float(scores[i]), str(candidate_ids[i])))
+        if n is not None:
+            finite_indices = finite_indices[:n]
+        order = np.asarray(finite_indices, dtype=np.int64)
+        ranked_labels = np.array([candidate_ids[i] for i in finite_indices])
+        return ranked_labels, scores[order]
+
+    def explain(
+        self,
+        history: Sequence[Any],
+        item_id: Any,
+        *,
+        top_k: int = 5,
+        history_times: Sequence[float] | None = None,
+        history_events: Sequence[Any] | None = None,
+        sort_by_abs: bool = True,
+    ) -> ScoreExplanation:
+        """Explain the predicted score for ``item_id`` given ``history``.
+
+        When :meth:`apply_prior` has been called, relation provenance from the attached
+        :class:`SparsePrior` is automatically populated on each contribution.
+
+        Parameters
+        ----------
+        history : Sequence[Any]
+            Ordered session item labels.
+        item_id : Any
+            Target item label to explain.
+        top_k : int, default=5
+            Maximum number of contributing history items returned.
+        history_times : Sequence[float] | None, default=None
+            Optional timestamps aligned with ``history``.
+        history_events : Sequence[Any] | None, default=None
+            Optional event labels aligned with ``history``.
+        sort_by_abs : bool, default=True
+            Sort contributions by descending absolute value when ``True``, else signed value.
+
+        Returns
+        -------
+        ScoreExplanation
+            Exact additive score attribution with ``.to_dict()`` JSON serialization.
+        """
+        self._check_fitted()
+        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
+        target_idx = self._item_map.get(item_id)
+        if target_idx is None:
+            return ScoreExplanation(
+                item_id=-1,
+                item_label=item_id,
+                total_score=0.0,
+                bias=0.0,
+                residual=0.0,
+                contributions=(),
+            )
+        prior = getattr(self, "_prior", None)
+        prior_inner = getattr(prior, "_inner", prior) if prior is not None else None
+        raw = self._rust_model.explain_score(
+            enc_items,
+            target_idx,
+            top_k=int(top_k),
+            history_times=enc_times,
+            history_events=enc_events,
+            prior=prior_inner,
+            sort_by_abs=bool(sort_by_abs),
+        )
+        return _score_explanation_from_rust(raw, target_idx, item_labels=self._rev_item_map)
+
+    def _encode_history(
+        self,
+        history: Sequence[Any],
+        history_times: Sequence[float] | None = None,
+        history_events: Sequence[Any] | None = None,
+    ) -> tuple[list[int], list[float] | None, list[int] | None]:
         if history_times is not None and len(history_times) != len(history):
             raise ValueError(f"history_times length ({len(history_times)}) must match history length ({len(history)}).")
         if history_events is not None and len(history_events) != len(history):
@@ -251,66 +753,23 @@ class CoVisitation(SequentialRecommender):
                 enc_times.append(float(history_times[idx]))
             if enc_events is not None and history_events is not None:
                 enc_events.append(self._event_map.get(history_events[idx], 0))
-        ids, scores = self._rust_model.recommend_items(
-            enc_items,
-            n,
-            history_times=enc_times,
-            history_events=enc_events,
-            exclude_seen=exclude_seen,
-        )
-        labels = np.array([self._rev_item_map[int(i)] for i in ids])
-        return labels, np.asarray(scores, dtype=np.float32)
+        return enc_items, enc_times, enc_events
 
-    def recommend_batch(
-        self,
-        histories: Sequence[Sequence[Any]],
-        n: int = 10,
-        exclude_seen: bool = True,
-    ) -> tuple[list[list[Any]], np.ndarray]:
-        """Recommend top-N items for a batch of histories in parallel Rust."""
-        self._check_fitted()
-        enc = [[self._item_map[it] for it in h if it in self._item_map] for h in histories]
-        ids, scores = self._rust_model.recommend_batch(enc, n, exclude_seen=exclude_seen)
+    def _unpack_batch_pairs(self, ids: np.ndarray, scores: np.ndarray) -> tuple[list[list[Any]], np.ndarray]:
+        import numpy as np
+
         out_items: list[list[Any]] = []
         out_scores: list[np.ndarray] = []
         for row_ids, row_sc in zip(ids, scores, strict=False):
             valid = row_ids >= 0
             out_items.append([self._rev_item_map[int(i)] for i in row_ids[valid]])
             out_scores.append(row_sc[valid])
-        return out_items, np.array(out_scores, dtype=object) if len({len(s) for s in out_scores}) > 1 else np.asarray(
-            out_scores, dtype=np.float32
+        packed = (
+            np.array(out_scores, dtype=object)
+            if len({len(s) for s in out_scores}) > 1
+            else np.asarray(out_scores, dtype=np.float32)
         )
-
-    def recommend_table(  # type: ignore[override]
-        self,
-        histories: Sequence[Sequence[Any]],
-        n: int = 10,
-        *,
-        users: Sequence[Any] | None = None,
-        exclude_seen: bool = True,
-    ) -> Any:
-        """Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`."""
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
-
-        items_batch, scores_batch = self.recommend_batch(histories, n=n, exclude_seen=exclude_seen)
-        out_users: list[str] = []
-        out_items: list[str] = []
-        out_scores: list[float] = []
-        for idx, (row_items, row_scores) in enumerate(zip(items_batch, scores_batch, strict=False)):
-            u_str = str(users[idx]) if users is not None else str(idx)
-            for it, sc in zip(row_items, row_scores, strict=False):
-                out_users.append(u_str)
-                out_items.append(str(it))
-                out_scores.append(float(sc))
-        return _rust.make_recommendations_table(out_users, out_items, out_scores)
-
-    def similar_items(self, item_id: Any, n: int = 5) -> tuple[np.ndarray, np.ndarray]:
-        """Return top-N co-visited neighbor items for ``item_id``."""
-        self._check_fitted()
-        if item_id not in self._item_map:
-            return np.array([]), np.array([], dtype=np.float32)
-        ids, scores = self._rust_model.similar_items(self._item_map[item_id], n)
-        return np.array([self._rev_item_map[int(i)] for i in ids]), np.asarray(scores, dtype=np.float32)
+        return out_items, packed
 
     def _restore_lookup_maps(self) -> None:
         if self._rev_item_map:

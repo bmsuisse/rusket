@@ -35,10 +35,25 @@ if TYPE_CHECKING:
     )
     from .evaluation.pipeline import Pipeline
     from .export import mlflow
+    from .export.alignment import (
+        EmbeddingAligner,
+        align_embeddings,
+        blend_embeddings,
+        l2_normalize_rows,
+        mips_to_cosine_items,
+        mips_to_cosine_queries,
+        rrf_fuse,
+    )
     from .export.ann import ApproximateNearestNeighbors
     from .export.factors import export_item_factors, export_user_factors
     from .export.faiss_ann import FAISSIndex, build_faiss_index
     from .export.hybrid_embedding import HybridEmbeddingIndex, fuse_embeddings
+    from .export.meilisearch import (
+        MeilisearchRetriever,
+        export_meilisearch,
+        export_meilisearch_dual_cf,
+        export_meilisearch_multi,
+    )
     from .export.onnx import OnnxSession, export_onnx
     from .export.semantic_ids import RQKMeans, SemanticIDTokenizer
     from .export.vector_export import export_multi_vectors, export_vectors
@@ -72,6 +87,13 @@ if TYPE_CHECKING:
     from .recommenders.elsa import ELSA
     from .recommenders.fm import FM
     from .recommenders.gfcf import GFCF
+    from .recommenders.graph_prior import (
+        FactorContribution,
+        FactorExplanation,
+        ItemContribution,
+        ScoreExplanation,
+        SparsePrior,
+    )
     from .recommenders.hybrid import HybridRecommender
     from .recommenders.item_knn import ItemKNN
     from .recommenders.lightfm import LightFM
@@ -196,6 +218,22 @@ __all__ = [
     "build_faiss_index",
     "export_vectors",
     "export_multi_vectors",
+    "export_meilisearch",
+    "export_meilisearch_multi",
+    "export_meilisearch_dual_cf",
+    "MeilisearchRetriever",
+    "EmbeddingAligner",
+    "align_embeddings",
+    "blend_embeddings",
+    "mips_to_cosine_items",
+    "mips_to_cosine_queries",
+    "l2_normalize_rows",
+    "rrf_fuse",
+    "SparsePrior",
+    "ScoreExplanation",
+    "ItemContribution",
+    "FactorExplanation",
+    "FactorContribution",
     # CUDA API (primary)
     "check_cuda_available",
     "enable_cuda",
@@ -246,6 +284,17 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "build_faiss_index": (".export.faiss_ann", "build_faiss_index"),
     "export_vectors": (".export.vector_export", "export_vectors"),
     "export_multi_vectors": (".export.vector_export", "export_multi_vectors"),
+    "export_meilisearch": (".export.meilisearch", "export_meilisearch"),
+    "export_meilisearch_multi": (".export.meilisearch", "export_meilisearch_multi"),
+    "export_meilisearch_dual_cf": (".export.meilisearch", "export_meilisearch_dual_cf"),
+    "MeilisearchRetriever": (".export.meilisearch", "MeilisearchRetriever"),
+    "EmbeddingAligner": (".export.alignment", "EmbeddingAligner"),
+    "align_embeddings": (".export.alignment", "align_embeddings"),
+    "blend_embeddings": (".export.alignment", "blend_embeddings"),
+    "mips_to_cosine_items": (".export.alignment", "mips_to_cosine_items"),
+    "mips_to_cosine_queries": (".export.alignment", "mips_to_cosine_queries"),
+    "l2_normalize_rows": (".export.alignment", "l2_normalize_rows"),
+    "rrf_fuse": (".export.alignment", "rrf_fuse"),
     # Integrations
     "check_cuda_available": (".integrations.cuda", "check_cuda_available"),
     "check_gpu_available": (".integrations.cuda", "check_cuda_available"),
@@ -288,6 +337,11 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "ELSA": (".recommenders.elsa", "ELSA"),
     "FM": (".recommenders.fm", "FM"),
     "GFCF": (".recommenders.gfcf", "GFCF"),
+    "SparsePrior": (".recommenders.graph_prior", "SparsePrior"),
+    "ScoreExplanation": (".recommenders.graph_prior", "ScoreExplanation"),
+    "ItemContribution": (".recommenders.graph_prior", "ItemContribution"),
+    "FactorExplanation": (".recommenders.graph_prior", "FactorExplanation"),
+    "FactorContribution": (".recommenders.graph_prior", "FactorContribution"),
     "HybridRecommender": (".recommenders.hybrid", "HybridRecommender"),
     "ItemKNN": (".recommenders.item_knn", "ItemKNN"),
     "LightFM": (".recommenders.lightfm", "LightFM"),

@@ -227,6 +227,10 @@ class TestExportVectors:
         n = export_vectors(np.random.randn(5, 3).astype(np.float32), client=mock_client)
         assert n == 5
         mock_client.index.assert_called_once()
+        mock_client.delete_index.assert_not_called()
+        mock_index = mock_client.index.return_value
+        mock_index.update_documents.assert_called_once()
+        mock_index.add_documents.assert_not_called()
 
     def test_pgvector_auto_detected(self) -> None:
         """A mock psycopg2 connection should be auto-detected as pgvector."""

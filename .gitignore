@@ -51,6 +51,7 @@ benchmarks/data/
 
 # Temporary agent scratch files
 .temp/
+.nanolize/
 
 # Fix scripts
 fix_*

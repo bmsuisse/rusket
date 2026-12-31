@@ -191,7 +191,17 @@ def als_recommend_items(
     global_bias: float = 0.0,
     user_biases: npt.NDArray[np.float32] | None = None,
     item_biases: npt.NDArray[np.float32] | None = None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def factor_score_candidates(
+    user_vec: npt.NDArray[np.float32],
+    item_factors: npt.NDArray[np.float32],
+    candidate_ids: npt.NDArray[np.int32],
+    *,
+    global_bias: float = 0.0,
+    user_bias: float = 0.0,
+    item_biases: npt.NDArray[np.float32] | None = None,
+) -> npt.NDArray[np.float32]: ...
 def als_recommend_all(
     user_factors: npt.NDArray[np.float32],
     item_factors: npt.NDArray[np.float32],
@@ -241,8 +251,9 @@ def ease_recommend_items(
     user_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exclude_indptr: npt.NDArray[np.int64],
-    exclude_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def itemknn_top_k(
     indptr: npt.NDArray[np.int64],
@@ -273,7 +284,37 @@ def itemknn_recommend_items(
     exclude_indptr: npt.NDArray[np.int64] | None,
     exclude_indices: npt.NDArray[np.int32] | None,
     n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def itemknn_similar_items(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    item_id: int,
+    n: int,
+    n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def itemknn_similar_items_batch(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    item_ids: npt.NDArray[np.int64],
+    n: int,
+    n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def itemknn_score_candidates(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    user_indptr: npt.NDArray[np.int64],
+    user_indices: npt.NDArray[np.int32],
+    user_data: npt.NDArray[np.float32],
+    user_id: int,
+    candidate_ids: npt.NDArray[np.int32],
+    n_items: int,
+) -> npt.NDArray[np.float32]: ...
 def userknn_top_k(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -303,6 +344,7 @@ def userknn_recommend_items(
     exclude_indptr: npt.NDArray[np.int64] | None,
     exclude_indices: npt.NDArray[np.int32] | None,
     n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def svd_fit(
     indptr: npt.NDArray[np.int64],
@@ -331,8 +373,9 @@ def svd_recommend_items(
     global_mean: float,
     user_id: int,
     n: int,
-    exclude_indptr: npt.NDArray[np.int64],
-    exclude_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def svd_recommend_users(
     user_factors: npt.NDArray[np.float32],
@@ -382,10 +425,11 @@ def svdpp_recommend_items(
     global_mean: float,
     user_id: int,
     n: int,
-    exclude_indptr: npt.NDArray[np.int64],
-    exclude_indices: npt.NDArray[np.int32],
+    exclude_indptr: npt.NDArray[np.int64] | None,
+    exclude_indices: npt.NDArray[np.int32] | None,
     interact_indptr: npt.NDArray[np.int64],
     interact_indices: npt.NDArray[np.int32],
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def svdpp_recommend_users(
     user_factors: npt.NDArray[np.float32],
@@ -639,9 +683,10 @@ def rp3beta_recommend_items(
     fit_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
-    n_items: int,
+    exc_indptr: npt.NDArray[np.int64] | None = None,
+    exc_indices: npt.NDArray[np.int32] | None = None,
+    n_items: int | None = None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def rp3beta_recommend_batch(
     w_indptr: npt.NDArray[np.int64],
@@ -654,6 +699,7 @@ def rp3beta_recommend_batch(
     n: int,
     exclude_seen: bool,
     n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def rp3beta_similar_items(
     w_indptr: npt.NDArray[np.int64],
@@ -662,7 +708,28 @@ def rp3beta_similar_items(
     item_id: int,
     n: int,
     n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def rp3beta_similar_items_batch(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    item_ids: npt.NDArray[np.int64],
+    n: int,
+    n_items: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def rp3beta_score_candidates(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    fit_indptr: npt.NDArray[np.int64],
+    fit_indices: npt.NDArray[np.int32],
+    fit_data: npt.NDArray[np.float32],
+    user_id: int,
+    candidate_ids: npt.NDArray[np.int32],
+    n_items: int | None = None,
+) -> npt.NDArray[np.float32]: ...
 def elsa_fit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -682,8 +749,9 @@ def elsa_recommend_items(
     fit_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exc_indptr: npt.NDArray[np.int64] | None = None,
+    exc_indices: npt.NDArray[np.int32] | None = None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def elsa_recommend_batch(
     item_weights: npt.NDArray[np.float32],
@@ -693,12 +761,28 @@ def elsa_recommend_batch(
     user_ids: npt.NDArray[np.int64],
     n: int,
     exclude_seen: bool,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def elsa_similar_items(
     item_weights: npt.NDArray[np.float32],
     item_id: int,
     n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def elsa_similar_items_batch(
+    item_weights: npt.NDArray[np.float32],
+    item_ids: npt.NDArray[np.int64],
+    n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def elsa_score_candidates(
+    item_weights: npt.NDArray[np.float32],
+    fit_indptr: npt.NDArray[np.int64],
+    fit_indices: npt.NDArray[np.int32],
+    fit_data: npt.NDArray[np.float32],
+    user_id: int,
+    candidate_ids: npt.NDArray[np.int32],
+) -> npt.NDArray[np.float32]: ...
 def sansa_fit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -731,8 +815,9 @@ def sansa_recommend_items(
     fit_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exc_indptr: npt.NDArray[np.int64] | None = None,
+    exc_indices: npt.NDArray[np.int32] | None = None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def sansa_recommend_batch(
     w1_indptr: npt.NDArray[np.int64],
@@ -748,6 +833,7 @@ def sansa_recommend_batch(
     user_ids: npt.NDArray[np.int64],
     n: int,
     exclude_seen: bool,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def sansa_similar_items(
     w1_indptr: npt.NDArray[np.int64],
@@ -759,7 +845,34 @@ def sansa_similar_items(
     diag_inv: npt.NDArray[np.float32],
     item_id: int,
     n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def sansa_similar_items_batch(
+    w1_indptr: npt.NDArray[np.int64],
+    w1_indices: npt.NDArray[np.int32],
+    w1_data: npt.NDArray[np.float32],
+    w2_indptr: npt.NDArray[np.int64],
+    w2_indices: npt.NDArray[np.int32],
+    w2_data: npt.NDArray[np.float32],
+    diag_inv: npt.NDArray[np.float32],
+    item_ids: npt.NDArray[np.int64],
+    n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def sansa_score_candidates(
+    w1_indptr: npt.NDArray[np.int64],
+    w1_indices: npt.NDArray[np.int32],
+    w1_data: npt.NDArray[np.float32],
+    w2_indptr: npt.NDArray[np.int64],
+    w2_indices: npt.NDArray[np.int32],
+    w2_data: npt.NDArray[np.float32],
+    diag_inv: npt.NDArray[np.float32],
+    fit_indptr: npt.NDArray[np.int64],
+    fit_indices: npt.NDArray[np.int32],
+    fit_data: npt.NDArray[np.float32],
+    user_id: int,
+    candidate_ids: npt.NDArray[np.int32],
+) -> npt.NDArray[np.float32]: ...
 def gfcf_fit(
     indptr: npt.NDArray[np.int64],
     indices: npt.NDArray[np.int32],
@@ -797,8 +910,9 @@ def gfcf_recommend_items(
     fit_data: npt.NDArray[np.float32],
     user_id: int,
     n: int,
-    exc_indptr: npt.NDArray[np.int64],
-    exc_indices: npt.NDArray[np.int32],
+    exc_indptr: npt.NDArray[np.int64] | None = None,
+    exc_indices: npt.NDArray[np.int32] | None = None,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def gfcf_recommend_batch(
     user_norm: npt.NDArray[np.float32],
@@ -817,6 +931,7 @@ def gfcf_recommend_batch(
     user_ids: npt.NDArray[np.int64],
     n: int,
     exclude_seen: bool,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def gfcf_similar_items(
     user_norm: npt.NDArray[np.float32],
@@ -831,7 +946,40 @@ def gfcf_similar_items(
     alpha: float,
     item_id: int,
     n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def gfcf_similar_items_batch(
+    user_norm: npt.NDArray[np.float32],
+    item_norm: npt.NDArray[np.float32],
+    v_k: npt.NDArray[np.float32],
+    a_norm_indptr: npt.NDArray[np.int64],
+    a_norm_indices: npt.NDArray[np.int32],
+    a_norm_data: npt.NDArray[np.float32],
+    a_norm_t_indptr: npt.NDArray[np.int64],
+    a_norm_t_indices: npt.NDArray[np.int32],
+    a_norm_t_data: npt.NDArray[np.float32],
+    alpha: float,
+    item_ids: npt.NDArray[np.int64],
+    n: int,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def gfcf_score_candidates(
+    user_norm: npt.NDArray[np.float32],
+    item_norm: npt.NDArray[np.float32],
+    v_k: npt.NDArray[np.float32],
+    a_norm_indptr: npt.NDArray[np.int64],
+    a_norm_indices: npt.NDArray[np.int32],
+    a_norm_data: npt.NDArray[np.float32],
+    a_norm_t_indptr: npt.NDArray[np.int64],
+    a_norm_t_indices: npt.NDArray[np.int32],
+    a_norm_t_data: npt.NDArray[np.float32],
+    alpha: float,
+    fit_indptr: npt.NDArray[np.int64],
+    fit_indices: npt.NDArray[np.int32],
+    fit_data: npt.NDArray[np.float32],
+    user_id: int,
+    candidate_ids: npt.NDArray[np.int32],
+) -> npt.NDArray[np.float32]: ...
 
 # ── Evaluation ──────────────────────────────────────────────────────────────
 
@@ -878,6 +1026,12 @@ def pipeline_batch_recommend(
     k_rerank: int = 0,
     user_ids: npt.NDArray[np.uintp] | None = None,
     budget_bytes: int = 67_108_864,
+    retriever_global_biases: list[float] | None = None,
+    retriever_user_biases_list: list[npt.NDArray[np.float32] | None] | None = None,
+    retriever_item_biases_list: list[npt.NDArray[np.float32] | None] | None = None,
+    reranker_global_bias: float = 0.0,
+    reranker_user_biases: npt.NDArray[np.float32] | None = None,
+    reranker_item_biases: npt.NDArray[np.float32] | None = None,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 def cross_validate_als(
     users: list[int],
@@ -1003,6 +1157,69 @@ class RustIncrementalPCA:
     @property
     def n_samples_seen(self) -> int: ...
 
+class EmbeddingAlignerModel:
+    def transform(self, semantic_embeddings: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]: ...
+    def blend(
+        self,
+        observed_factors: npt.NDArray[np.float32],
+        semantic_embeddings: npt.NDArray[np.float32],
+        interaction_counts: npt.NDArray[np.float32],
+        prior_strength: float = 10.0,
+    ) -> npt.NDArray[np.float32]: ...
+    @property
+    def semantic_dim(self) -> int: ...
+    @property
+    def cf_dim(self) -> int: ...
+    @property
+    def regularization(self) -> float: ...
+    @property
+    def fit_intercept(self) -> bool: ...
+    @property
+    def n_effective(self) -> float: ...
+    @property
+    def weights(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def bias(self) -> npt.NDArray[np.float32]: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> EmbeddingAlignerModel: ...
+    def __getstate__(self) -> bytes: ...
+    def __setstate__(self, state: bytes) -> None: ...
+    @staticmethod
+    def _from_bytes(state: bytes) -> EmbeddingAlignerModel: ...
+
+def align_embeddings_fit(
+    semantic_embeddings: npt.NDArray[np.float32],
+    cf_factors: npt.NDArray[np.float32],
+    weights: npt.NDArray[np.float32] | None = None,
+    regularization: float = 1.0,
+    fit_intercept: bool = True,
+    normalize_weights: bool = True,
+) -> EmbeddingAlignerModel: ...
+def blend_embeddings(
+    observed_factors: npt.NDArray[np.float32],
+    aligned_factors: npt.NDArray[np.float32],
+    interaction_counts: npt.NDArray[np.float32],
+    prior_strength: float = 10.0,
+) -> npt.NDArray[np.float32]: ...
+def mips_to_cosine_items(
+    item_factors: npt.NDArray[np.float32],
+    item_biases: npt.NDArray[np.float32] | None = None,
+    max_norm: float | None = None,
+    headroom: float = 1.05,
+) -> tuple[npt.NDArray[np.float32], float]: ...
+def mips_to_cosine_queries(
+    user_factors: npt.NDArray[np.float32],
+    has_bias: bool = False,
+) -> npt.NDArray[np.float32]: ...
+def l2_normalize_rows(matrix: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]: ...
+def rrf_fuse(
+    rankings: list[list[int]],
+    weights: list[float] | None = None,
+    rrf_k: float = 60.0,
+    top_n: int = 10,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+
 # ── Next-Item Prediction (GRU4Rec & NextItemTransition) ─────────────────────
 
 class Gru4RecModel:
@@ -1122,11 +1339,105 @@ def transition_fit_model(
     profile_tiers: list[tuple[int, list[str | None]]] | None = None,
     boost_profiles: list[tuple[float, int, list[str | None]]] | None = None,
     active_items: list[int] | None = None,
+    user_purchase_weight: float = 0.0,
 ) -> NextItemTransitionModel: ...
 
-# ── SOTA v3 (CoVisitation, LightFM, RQ-KMeans) ──────────────────────────────
+# ── Sparse Priors, Explainability, CoVisitation, LightFM, RQ-KMeans ─────────
+
+class SparsePrior:
+    @staticmethod
+    def from_edges(
+        src: npt.NDArray[np.int32],
+        dst: npt.NDArray[np.int32],
+        weights: npt.NDArray[np.float32],
+        n_items: int,
+        relations: list[str] | None = None,
+        row_norm: str = "l1",
+        relation_weights: list[float] | None = None,
+        drop_self_edges: bool = True,
+    ) -> SparsePrior: ...
+    def relations_for_edge(self, src: int, dst: int) -> list[str]: ...
+    @property
+    def n_items(self) -> int: ...
+    @property
+    def nnz(self) -> int: ...
+    @property
+    def row_norm(self) -> str: ...
+    @property
+    def relation_names(self) -> list[str]: ...
+    def csr(self) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def to_json_str(self) -> str: ...
+    @staticmethod
+    def from_json_str(s: str) -> SparsePrior: ...
+    def __getstate__(self) -> bytes: ...
+    def __setstate__(self, state: bytes) -> None: ...
+    @staticmethod
+    def _from_bytes(state: bytes) -> SparsePrior: ...
+
+def blend_csr_graphs(
+    indptr: npt.NDArray[np.int64],
+    indices: npt.NDArray[np.int32],
+    data: npt.NDArray[np.float32],
+    n_items: int,
+    prior: SparsePrior,
+    weight: float = 0.2,
+    row_norm: str | None = None,
+    top_k: int | None = None,
+    preserve_empty_prior_rows: bool = True,
+    sort_by_score_desc: bool = False,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+def explain_csr_score(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    hist_indices: npt.NDArray[np.int32],
+    hist_weights: npt.NDArray[np.float32],
+    item_id: int,
+    top_k: int = 5,
+    prior: SparsePrior | None = None,
+    bias: float = 0.0,
+    sort_by_abs: bool = True,
+) -> tuple[float, float, float, list[tuple[int, float, float, float, list[str]]]]: ...
+def explain_dense_ease_score(
+    weights: npt.NDArray[np.float32],
+    n_items: int,
+    hist_indices: npt.NDArray[np.int32],
+    hist_weights: npt.NDArray[np.float32],
+    item_id: int,
+    top_k: int = 5,
+    bias: float = 0.0,
+    sort_by_abs: bool = True,
+) -> tuple[float, float, float, list[tuple[int, float, float, float, list[str]]]]: ...
+def explain_factor_score(
+    user_vec: npt.NDArray[np.float32],
+    item_vec: npt.NDArray[np.float32],
+    top_k: int = 5,
+    bias: float = 0.0,
+    item_id: int = 0,
+    sort_by_abs: bool = True,
+) -> tuple[float, float, float, list[tuple[int, float, float, float]]]: ...
+def recommend_from_items_csr(
+    w_indptr: npt.NDArray[np.int64],
+    w_indices: npt.NDArray[np.int32],
+    w_data: npt.NDArray[np.float32],
+    n_items: int,
+    hist_indices: npt.NDArray[np.int32],
+    hist_weights: npt.NDArray[np.float32] | None,
+    n: int,
+    exclude_seen: bool = True,
+    active_mask: npt.NDArray[np.bool_] | None = None,
+    positive_only: bool = True,
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
 
 class CoVisitationModel:
+    def blend_prior(
+        self,
+        prior: SparsePrior,
+        weight: float = 0.2,
+        top_k: int | None = None,
+        preserve_empty_prior_rows: bool = True,
+        row_norm: str | None = None,
+    ) -> None: ...
     def recommend_items(
         self,
         history_items: list[int],
@@ -1134,14 +1445,44 @@ class CoVisitationModel:
         history_times: list[float] | None = None,
         history_events: list[int] | None = None,
         exclude_seen: bool = True,
+        active_mask: npt.NDArray[np.bool_] | None = None,
     ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
     def recommend_batch(
         self,
         histories: list[list[int]],
         k: int,
         exclude_seen: bool = True,
+        active_mask: npt.NDArray[np.bool_] | None = None,
     ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
-    def similar_items(self, item_id: int, k: int) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def similar_items(
+        self,
+        item_id: int,
+        k: int,
+        active_mask: npt.NDArray[np.bool_] | None = None,
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def similar_items_batch(
+        self,
+        item_ids: list[int],
+        n: int,
+        active_mask: npt.NDArray[np.bool_] | None = None,
+    ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float32]]: ...
+    def score_candidates(
+        self,
+        history: list[int],
+        candidate_ids: list[int],
+        history_times: list[float] | None = None,
+        history_events: list[int] | None = None,
+    ) -> npt.NDArray[np.float32]: ...
+    def explain_score(
+        self,
+        history: list[int],
+        item_id: int,
+        top_k: int = 5,
+        history_times: list[float] | None = None,
+        history_events: list[int] | None = None,
+        prior: SparsePrior | None = None,
+        sort_by_abs: bool = True,
+    ) -> tuple[float, float, float, list[tuple[int, float, float, float, list[str]]]]: ...
     def csr(
         self,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int32], npt.NDArray[np.float32], int]: ...
@@ -1203,6 +1544,13 @@ def lightfm_fit(
 class RqKMeansModel:
     def encode(self, embeddings: npt.NDArray[np.float32]) -> npt.NDArray[np.int32]: ...
     def encode_unique(self, embeddings: npt.NDArray[np.float32]) -> npt.NDArray[np.int32]: ...
+    def assign_unique_codes(
+        self,
+        item_keys: list[str],
+        embeddings: npt.NDArray[np.float32],
+    ) -> npt.NDArray[np.int32]: ...
+    def assigned_count(self) -> int: ...
+    def get_assigned_code(self, item_key: str) -> list[int] | None: ...
     def decode(self, codes: npt.NDArray[np.int32]) -> npt.NDArray[np.float32]: ...
     def reconstruction_error(self, embeddings: npt.NDArray[np.float32]) -> float: ...
     def codebooks(self) -> list[npt.NDArray[np.float32]]: ...
@@ -1210,6 +1558,12 @@ class RqKMeansModel:
     @staticmethod
     def from_json_str(s: str) -> RqKMeansModel: ...
 
+def to_prefix_tokens(
+    codes: npt.NDArray[np.int32],
+    n_levels: int | None = None,
+    prefix: str = "sid",
+    include_suffix: bool = False,
+) -> list[list[str]]: ...
 def rq_kmeans_fit(
     embeddings: npt.NDArray[np.float32],
     n_levels: int = 3,

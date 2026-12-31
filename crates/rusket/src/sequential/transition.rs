@@ -23,88 +23,7 @@ use rayon::prelude::*;
 use crate::error::{Error, Result};
 
 #[cfg(feature = "serde")]
-mod serde_amap {
-    use ahash::AHashMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::hash::Hash;
-
-    pub fn serialize<S, K, V>(map: &AHashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        K: Serialize,
-        V: Serialize,
-    {
-        let entries: Vec<(&K, &V)> = map.iter().collect();
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<AHashMap<K, V>, D::Error>
-    where
-        D: Deserializer<'de>,
-        K: Deserialize<'de> + Eq + Hash,
-        V: Deserialize<'de>,
-    {
-        let entries: Vec<(K, V)> = Vec::deserialize(deserializer)?;
-        Ok(entries.into_iter().collect())
-    }
-}
-
-#[cfg(feature = "serde")]
-mod serde_opt_aset {
-    use ahash::AHashSet;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::hash::Hash;
-
-    pub fn serialize<S, T>(opt: &Option<AHashSet<T>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Serialize,
-    {
-        let vec_opt: Option<Vec<&T>> = opt.as_ref().map(|s| s.iter().collect());
-        vec_opt.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<AHashSet<T>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de> + Eq + Hash,
-    {
-        let vec_opt: Option<Vec<T>> = Option::deserialize(deserializer)?;
-        Ok(vec_opt.map(|v| v.into_iter().collect()))
-    }
-}
-
-#[cfg(feature = "serde")]
-mod serde_nested_amap {
-    use ahash::AHashMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::hash::Hash;
-
-    pub fn serialize<S, K, K2, V>(map: &AHashMap<K, AHashMap<K2, V>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        K: Serialize,
-        K2: Serialize,
-        V: Serialize,
-    {
-        let entries: Vec<(&K, Vec<(&K2, &V)>)> = map.iter().map(|(k, inner)| (k, inner.iter().collect())).collect();
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D, K, K2, V>(deserializer: D) -> Result<AHashMap<K, AHashMap<K2, V>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        K: Deserialize<'de> + Eq + Hash,
-        K2: Deserialize<'de> + Eq + Hash,
-        V: Deserialize<'de>,
-    {
-        let entries: Vec<(K, Vec<(K2, V)>)> = Vec::deserialize(deserializer)?;
-        Ok(entries
-            .into_iter()
-            .map(|(k, inner)| (k, inner.into_iter().collect()))
-            .collect())
-    }
-}
+use crate::math::serde_helpers::{serde_amap, serde_nested_amap, serde_opt_aset};
 
 /// A single recency-decayed cold-start backoff tier.
 #[derive(Debug, Clone)]
@@ -143,6 +62,10 @@ pub struct NextItemTransition {
     pub anchor_positions: usize,
     /// Weight on user start-item distribution prior (default `0.50`).
     pub user_weight: f32,
+    /// Weight on user full-history purchase-share lift over transition candidates (default `0.0`).
+    ///
+    /// Only populated in the fitted model when `user_purchase_weight > 0.0`.
+    pub user_purchase_weight: f32,
     /// Weight on context start-item distribution prior (default `0.20`).
     pub context_weight: f32,
     /// Weight on global start-item distribution prior (default `0.05`).
@@ -167,6 +90,7 @@ impl Default for NextItemTransition {
             first_item_weight: 0.0,
             anchor_positions: 3,
             user_weight: 0.50,
+            user_purchase_weight: 0.0,
             context_weight: 0.20,
             start_weight: 0.05,
             popularity_weight: 0.01,
@@ -211,6 +135,12 @@ impl NextItemTransition {
     /// Set the user start-item prior weight.
     pub fn with_user_weight(mut self, weight: f32) -> Self {
         self.user_weight = weight;
+        self
+    }
+
+    /// Set the user full-history purchase-share lift weight.
+    pub fn with_user_purchase_weight(mut self, weight: f32) -> Self {
+        self.user_purchase_weight = weight;
         self
     }
 
@@ -273,29 +203,30 @@ impl NextItemTransition {
         if self.window == 0 {
             return Err(Error::InvalidParameter("window must be > 0".into()));
         }
-        if let Some(u) = users
-            && u.len() != sequences.len()
-        {
-            return Err(Error::InvalidShape("users length must match sequences length".into()));
-        }
-        if let Some(c) = contexts
-            && c.len() != sequences.len()
-        {
-            return Err(Error::InvalidShape(
-                "contexts length must match sequences length".into(),
+        if !self.user_purchase_weight.is_finite() || self.user_purchase_weight < 0.0 {
+            return Err(Error::InvalidParameter(
+                "user_purchase_weight must be finite and >= 0".into(),
             ));
         }
-        if let Some(g) = groups
-            && g.len() != sequences.len()
-        {
-            return Err(Error::InvalidShape("groups length must match sequences length".into()));
+        let check_len = |len: usize, name: &str| -> Result<()> {
+            if len != sequences.len() {
+                return Err(Error::InvalidShape(format!(
+                    "{name} length must match sequences length"
+                )));
+            }
+            Ok(())
+        };
+        if let Some(u) = users {
+            check_len(u.len(), "users")?;
         }
-        if let Some(ts) = timestamps
-            && ts.len() != sequences.len()
-        {
-            return Err(Error::InvalidShape(
-                "timestamps length must match sequences length".into(),
-            ));
+        if let Some(c) = contexts {
+            check_len(c.len(), "contexts")?;
+        }
+        if let Some(g) = groups {
+            check_len(g.len(), "groups")?;
+        }
+        if let Some(ts) = timestamps {
+            check_len(ts.len(), "timestamps")?;
         }
 
         // Determine eligible items based on min_item_groups.
@@ -333,6 +264,7 @@ impl NextItemTransition {
         let mut starts: AHashMap<usize, f32> = AHashMap::new();
         let mut context_starts: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
         let mut user_starts: AHashMap<(usize, usize), AHashMap<usize, f32>> = AHashMap::new();
+        let mut user_purchases: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
         let mut popularity: AHashMap<usize, f32> = AHashMap::new();
         let mut trans_raw: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
         let mut first_raw: AHashMap<(usize, usize), AHashMap<usize, f32>> = AHashMap::new();
@@ -386,6 +318,9 @@ impl NextItemTransition {
                 if !eligible_set.contains(&target) {
                     continue;
                 }
+                if self.user_purchase_weight > 0.0 && user > 0 && eligible_users.contains(&user) {
+                    *user_purchases.entry(user).or_default().entry(target).or_insert(0.0) += 1.0;
+                }
                 *popularity.entry(target).or_insert(0.0) += 1.0;
                 let win_start = pos.saturating_sub(self.window);
                 for (dist_idx, &prev) in seq[win_start..pos].iter().rev().enumerate() {
@@ -426,25 +361,8 @@ impl NextItemTransition {
         }
 
         // Convert raw transition maps into sorted compact Vecs + totals.
-        let mut transitions: AHashMap<usize, Vec<(usize, f32)>> = AHashMap::with_capacity(trans_raw.len());
-        let mut transition_totals: AHashMap<usize, f32> = AHashMap::with_capacity(trans_raw.len());
-        for (src, targets) in trans_raw {
-            let total: f32 = targets.values().sum();
-            let mut vec: Vec<(usize, f32)> = targets.into_iter().collect();
-            vec.sort_unstable_by(cmp_pair_desc);
-            transition_totals.insert(src, total);
-            transitions.insert(src, vec);
-        }
-
-        let mut first_links: AHashMap<(usize, usize), Vec<(usize, f32)>> = AHashMap::with_capacity(first_raw.len());
-        let mut first_link_totals: AHashMap<(usize, usize), f32> = AHashMap::with_capacity(first_raw.len());
-        for (key, targets) in first_raw {
-            let total: f32 = targets.values().sum();
-            let mut vec: Vec<(usize, f32)> = targets.into_iter().collect();
-            vec.sort_unstable_by(cmp_pair_desc);
-            first_link_totals.insert(key, total);
-            first_links.insert(key, vec);
-        }
+        let (transitions, transition_totals) = sort_pairs_with_totals(trans_raw);
+        let (first_links, first_link_totals) = sort_pairs_with_totals(first_raw);
 
         // Precompute context priors (weighted start + context_start + popularity).
         let starts_total: f32 = starts.values().sum();
@@ -484,17 +402,9 @@ impl NextItemTransition {
             context_prior_top.insert(ctx, top);
         }
 
-        // Normalize user_starts to distributions.
-        let mut user_prior_dist: AHashMap<(usize, usize), Vec<(usize, f32)>> =
-            AHashMap::with_capacity(user_starts.len());
-        for (key, counts) in user_starts {
-            let tot: f32 = counts.values().sum();
-            if tot > 0.0 {
-                let mut vec: Vec<(usize, f32)> = counts.into_iter().map(|(i, c)| (i, c / tot)).collect();
-                vec.sort_unstable_by(cmp_pair_desc);
-                user_prior_dist.insert(key, vec);
-            }
-        }
+        // Normalize user start and full-history purchase counts into sorted distributions.
+        let user_prior_dist = normalize_dist(user_starts);
+        let user_purchase_dist = normalize_dist(user_purchases);
 
         // Build recency-decayed cold-start backoff tiers.
         let cutoff_ts = timestamps.and_then(|ts| {
@@ -568,6 +478,7 @@ impl NextItemTransition {
             first_item_weight: self.first_item_weight,
             anchor_positions: self.anchor_positions,
             user_weight: self.user_weight,
+            user_purchase_weight: self.user_purchase_weight,
             eligible_items,
             active_items: active_items.cloned(),
             transitions,
@@ -577,6 +488,7 @@ impl NextItemTransition {
             context_priors,
             context_prior_top,
             user_prior_dist,
+            user_purchase_dist,
             profile_tiers: built_tiers,
             boost_profiles: built_boosts,
             reached_by_len,
@@ -630,6 +542,36 @@ fn build_recency_rankings(
     out
 }
 
+type PairMap<K> = AHashMap<K, Vec<(usize, f32)>>;
+
+fn sort_pairs_with_totals<K: Eq + std::hash::Hash + Copy>(
+    raw: AHashMap<K, AHashMap<usize, f32>>,
+) -> (PairMap<K>, AHashMap<K, f32>) {
+    let mut entries = AHashMap::with_capacity(raw.len());
+    let mut totals = AHashMap::with_capacity(raw.len());
+    for (key, targets) in raw {
+        let total: f32 = targets.values().sum();
+        let mut vec: Vec<(usize, f32)> = targets.into_iter().collect();
+        vec.sort_unstable_by(cmp_pair_desc);
+        totals.insert(key, total);
+        entries.insert(key, vec);
+    }
+    (entries, totals)
+}
+
+fn normalize_dist<K: Eq + std::hash::Hash>(raw: AHashMap<K, AHashMap<usize, f32>>) -> AHashMap<K, Vec<(usize, f32)>> {
+    let mut out = AHashMap::with_capacity(raw.len());
+    for (key, counts) in raw {
+        let tot: f32 = counts.values().sum();
+        if tot > 0.0 {
+            let mut vec: Vec<(usize, f32)> = counts.into_iter().map(|(i, c)| (i, c / tot)).collect();
+            vec.sort_unstable_by(cmp_pair_desc);
+            out.insert(key, vec);
+        }
+    }
+    out
+}
+
 #[inline]
 fn cmp_pair_desc(a: &(usize, f32), b: &(usize, f32)) -> Ordering {
     b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -645,6 +587,8 @@ pub struct NextItemTransitionModel {
     first_item_weight: f32,
     anchor_positions: usize,
     user_weight: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    user_purchase_weight: f32,
     eligible_items: Vec<usize>,
     #[cfg_attr(feature = "serde", serde(with = "serde_opt_aset"))]
     active_items: Option<AHashSet<usize>>,
@@ -662,6 +606,8 @@ pub struct NextItemTransitionModel {
     context_prior_top: AHashMap<usize, Vec<(usize, f32)>>,
     #[cfg_attr(feature = "serde", serde(with = "serde_amap"))]
     user_prior_dist: AHashMap<(usize, usize), Vec<(usize, f32)>>,
+    #[cfg_attr(feature = "serde", serde(default, with = "serde_amap"))]
+    user_purchase_dist: AHashMap<usize, Vec<(usize, f32)>>,
     profile_tiers: Vec<ColdStartTier>,
     boost_profiles: Vec<BoostProfile>,
     reached_by_len: Vec<u64>,
@@ -679,99 +625,6 @@ pub struct NextItemTransitionModel {
 }
 
 impl NextItemTransitionModel {
-    /// Validate deserialized invariants before inference.
-    pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.window == 0 {
-            return Err("NextItemTransitionModel window must be > 0".into());
-        }
-        if self.reached_by_len.len() != self.ended_by_len.len() {
-            return Err("NextItemTransitionModel length hazard table mismatch".into());
-        }
-        if self.ctx_reached_by_len.len() != self.ctx_ended_by_len.len() {
-            return Err("NextItemTransitionModel context hazard map key count mismatch".into());
-        }
-        for (&ctx, reached) in &self.ctx_reached_by_len {
-            let Some(ended) = self.ctx_ended_by_len.get(&ctx) else {
-                return Err(format!(
-                    "NextItemTransitionModel missing ctx_ended_by_len for context {ctx}"
-                ));
-            };
-            if reached.len() != ended.len() {
-                return Err(format!("NextItemTransitionModel context {ctx} hazard length mismatch"));
-            }
-        }
-        if !self.distance_decay.is_finite() || !self.first_item_weight.is_finite() || !self.user_weight.is_finite() {
-            return Err("NextItemTransitionModel contains non-finite hyperparameters".into());
-        }
-        for &item in &self.eligible_items {
-            if item >= self.n_items {
-                return Err(format!(
-                    "NextItemTransitionModel eligible item {item} out of bounds for n_items={}",
-                    self.n_items
-                ));
-            }
-        }
-        for (&src, targets) in &self.transitions {
-            if src >= self.n_items {
-                return Err(format!("transition source item {src} out of bounds"));
-            }
-            for &(dst, w) in targets {
-                if dst >= self.n_items || !w.is_finite() {
-                    return Err(format!("invalid transition target ({dst}, {w})"));
-                }
-            }
-        }
-        for (&(first, last), targets) in &self.first_links {
-            if first >= self.n_items || last >= self.n_items {
-                return Err("first_links key item out of bounds".into());
-            }
-            for &(dst, w) in targets {
-                if dst >= self.n_items || !w.is_finite() {
-                    return Err(format!("invalid first_link target ({dst}, {w})"));
-                }
-            }
-        }
-        for (&ctx, entries) in &self.context_prior_top {
-            for &(dst, w) in entries {
-                if dst >= self.n_items || !w.is_finite() {
-                    return Err(format!("invalid context_prior_top entry for ctx={ctx}: ({dst}, {w})"));
-                }
-            }
-        }
-        for (&ctx, priors) in &self.context_priors {
-            for (&dst, &w) in priors {
-                if dst >= self.n_items || !w.is_finite() {
-                    return Err(format!("invalid context_priors entry for ctx={ctx}: ({dst}, {w})"));
-                }
-            }
-        }
-        for (&(u, ctx), entries) in &self.user_prior_dist {
-            for &(dst, w) in entries {
-                if dst >= self.n_items || !w.is_finite() {
-                    return Err(format!("invalid user_prior_dist entry for ({u}, {ctx}): ({dst}, {w})"));
-                }
-            }
-        }
-        for tier in &self.profile_tiers {
-            for (k, items) in &tier.rankings {
-                if items.iter().any(|&i| i >= self.n_items) {
-                    return Err(format!("profile tier key {k:?} contains out-of-bounds item"));
-                }
-            }
-        }
-        for bp in &self.boost_profiles {
-            if !bp.weight.is_finite() {
-                return Err(format!("boost profile has non-finite weight {}", bp.weight));
-            }
-            for (k, items) in &bp.rankings {
-                if items.iter().any(|&i| i >= self.n_items) {
-                    return Err(format!("boost profile key {k:?} contains out-of-bounds item"));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Recommend top-`k` `(item_id, score)` pairs for a single prefix.
     ///
     /// When `prefix` is empty and cold-start `profile_tiers` were fitted, uses hierarchical
@@ -852,8 +705,17 @@ impl NextItemTransitionModel {
             }
         }
 
-        // User start-item prior.
-        if user > 0
+        // User purchase-share lift on existing transition candidates (non-empty prefix only),
+        // skipping user_prior_dist on that path; otherwise fall back to user_prior_dist.
+        if !prefix.is_empty() && !scores.is_empty() && user > 0 && self.user_purchase_weight > 0.0 {
+            if let Some(dist) = self.user_purchase_dist.get(&user) {
+                for &(sku, share) in dist {
+                    if let Some(s) = scores.get_mut(&sku) {
+                        *s += self.user_purchase_weight * share;
+                    }
+                }
+            }
+        } else if user > 0
             && self.user_weight > 0.0
             && let Some(dist) = self.user_prior_dist.get(&(user, context))
         {
@@ -1080,101 +942,8 @@ impl NextItemTransitionModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "transition_tests.rs"]
+mod tests;
 
-    #[test]
-    fn distance_decayed_transitions_and_tie_breaking() {
-        let seqs = vec![vec![0, 1, 2], vec![0, 1, 2], vec![0, 3, 2], vec![0, 1, 4]];
-        let model = NextItemTransition::new()
-            .with_window(4)
-            .with_distance_decay(1.0)
-            .fit(&seqs, 5, None, None, None, None, None, None, None)
-            .unwrap();
-
-        let recs = model.recommend(&[0, 1], 0, 0, &[], &[], 3, false, None);
-        assert_eq!(recs[0].0, 2);
-        // Active filter removes item 2.
-        let active: AHashSet<usize> = [0, 1, 3, 4].into_iter().collect();
-        let filtered = model.recommend(&[0, 1], 0, 0, &[], &[], 2, true, Some(&active));
-        assert!(filtered.iter().all(|&(id, _)| id == 3 || id == 4));
-    }
-
-    #[test]
-    fn first_item_anchor_and_min_item_groups() {
-        let seqs = vec![vec![0, 1, 2], vec![0, 1, 2], vec![0, 5], vec![3, 1, 4], vec![3, 1, 4]];
-        let groups = vec![0, 1, 2, 3, 4];
-        let model = NextItemTransition::new()
-            .with_first_item_weight(2.0)
-            .with_min_item_groups(2)
-            .fit(&seqs, 6, None, None, Some(&groups), None, None, None, None)
-            .unwrap();
-
-        // Item 5 appears in only 1 group and must be filtered out.
-        assert!(!model.eligible_items().contains(&5));
-        assert_eq!(model.recommend(&[0, 1], 0, 0, &[], &[], 1, false, None)[0].0, 2);
-        assert_eq!(model.recommend(&[3, 1], 0, 0, &[], &[], 1, false, None)[0].0, 4);
-    }
-
-    #[test]
-    fn cold_start_recency_backoff_and_rrf_boost() {
-        let seqs = vec![vec![0], vec![1], vec![1], vec![2]];
-        let timestamps = vec![0.0, 100.0, 100.0, 100.0];
-        let tier_specific = vec![
-            Some("u1|north".to_string()),
-            Some("u1|north".to_string()),
-            Some("u1|north".to_string()),
-            None,
-        ];
-        let tier_fallback = vec![
-            Some("north".to_string()),
-            Some("north".to_string()),
-            Some("north".to_string()),
-            Some("north".to_string()),
-        ];
-        let boost = vec![Some("projA".to_string()), None, None, Some("projA".to_string())];
-        let model = NextItemTransition::new()
-            .with_recency_half_life(10.0)
-            .fit(
-                &seqs,
-                3,
-                None,
-                None,
-                None,
-                Some(&timestamps),
-                Some(&[(2, tier_specific), (1, tier_fallback)]),
-                Some(&[(5.0, 1, boost)]),
-                None,
-            )
-            .unwrap();
-
-        // With matching specific tier and no boost, item 1 leads over stale item 0.
-        let r1 = model.recommend(&[], 0, 0, &[Some("u1|north"), Some("north")], &[], 3, false, None);
-        assert_eq!(r1[0].0, 1);
-
-        // With strong project boost pointing to projA ({0, 2}), item 2 rises above unboosted item 1.
-        let r2 = model.recommend(
-            &[],
-            0,
-            0,
-            &[Some("u1|north"), Some("north")],
-            &[Some("projA")],
-            3,
-            false,
-            None,
-        );
-        assert!(r2[0].0 == 0 || r2[0].0 == 2);
-    }
-
-    #[test]
-    fn predict_end_probability_ranks_terminal_items_higher() {
-        let seqs = vec![vec![0, 1, 2]; 20];
-        let model = NextItemTransition::new()
-            .fit(&seqs, 3, None, None, None, None, None, None, None)
-            .unwrap();
-        let p_mid = model.predict_end_probability(&[0], 0);
-        let p_end = model.predict_end_probability(&[0, 1, 2], 0);
-        assert!(p_end > p_mid, "expected p_end={p_end} > p_mid={p_mid}");
-        assert!((0.0..=1.0).contains(&p_end));
-    }
-}
+#[path = "transition_validate.rs"]
+mod transition_validate;

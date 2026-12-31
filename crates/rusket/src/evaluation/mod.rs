@@ -141,6 +141,60 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_honors_retriever_and_reranker_biases() {
+        let uf = vec![0.0f32, 0.0, 0.0, 0.0];
+        let itf = vec![0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let ib = [0.1f32, 5.0, 2.0];
+        let ub = [0.5f32, 1.0];
+        let ret = RetrieverFactors {
+            user_factors: &uf,
+            item_factors: &itf,
+            n_items: 3,
+            k_factors: 2,
+            biases: ScoreBiases {
+                global: 0.25,
+                user: Some(&ub),
+                item: Some(&ib),
+            },
+        };
+        let res =
+            pipeline_batch_recommend(&[ret], 2, Some(&[0]), 2, 3, MergeStrategy::Max, None, None, None, 1024).unwrap();
+        assert_eq!(res.item_ids, vec![1, 2]);
+        assert!((res.scores[0] - 5.75).abs() < 1e-5);
+        assert!((res.scores[1] - 2.75).abs() < 1e-5);
+
+        let rerank_ib = [10.0f32, 0.0, 1.0];
+        let rr = RerankerFactors {
+            user_factors: &uf,
+            item_factors: &itf,
+            n_items: 3,
+            k_factors: 2,
+            biases: ScoreBiases {
+                global: 1.0,
+                user: Some(&ub),
+                item: Some(&rerank_ib),
+            },
+        };
+        let res_rr = pipeline_batch_recommend(
+            &[ret],
+            2,
+            Some(&[1]),
+            3,
+            3,
+            MergeStrategy::Max,
+            None,
+            None,
+            Some(rr),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(res_rr.item_ids, vec![0, 2, 1]);
+        assert!((res_rr.scores[0] - 12.0).abs() < 1e-5);
+        assert!((res_rr.scores[1] - 3.0).abs() < 1e-5);
+        assert!((res_rr.scores[2] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
     fn cross_validate_with_biases_and_pruning() {
         let users = vec![0, 0, 1, 1, 2, 2];
         let items = vec![0, 1, 1, 2, 0, 2];
