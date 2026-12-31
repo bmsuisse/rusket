@@ -21,7 +21,7 @@ jobs:
       - name: Run Criterion benchmarks
         run: |
           if [ -d crates/rusket/benches ]; then
-            cargo bench -p rusket --all-features -- --save-baseline ci
+            cargo bench -p rusket --all-features --bench mining --bench recommenders --bench embed_and_eval -- --save-baseline ci
           else
             echo "No crates/rusket/benches directory found -- skipping Criterion run"
           fi
