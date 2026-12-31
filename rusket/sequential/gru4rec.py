@@ -14,8 +14,12 @@ from ..model import SequentialRecommender
 
 
 def _is_missing(val: Any) -> bool:
-    """Return True for None or floating-point NaN."""
-    return val is None or (isinstance(val, (float, np.floating)) and math.isnan(float(val)))
+    """Return True for None, pandas NA, or floating-point NaN."""
+    return (
+        val is None
+        or type(val).__name__ == "NAType"
+        or (isinstance(val, (float, np.floating)) and math.isnan(float(val)))
+    )
 
 
 def _is_typed_pair(ev: Any) -> bool:
@@ -89,10 +93,11 @@ class GRU4Rec(SequentialRecommender):
         max_grad_norm: float = 5.0,
         min_item_groups: int = 1,
         min_user_groups: int = 1,
-        predict_end: bool = True,
-        target_event_type: Any = None,
         seed: int = 42,
         verbose: int = 0,
+        *,
+        predict_end: bool = True,
+        target_event_type: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -127,6 +132,8 @@ class GRU4Rec(SequentialRecommender):
         self._context_slot_names: list[str] = []
         self._context_slot_labels: list[list[Any]] = []
         self._context_slot_maps: list[dict[Any, int]] = []
+        self._context_slots_explicit: bool = False
+        self._external_id_recommend: bool = True
         self._pending_sequences: list[list[Any]] | None = None
         self._pending_users: list[Any] | None = None
         self._pending_contexts: Any = None
@@ -151,11 +158,12 @@ class GRU4Rec(SequentialRecommender):
         timestamp_col: str | None = None,
         user_col: str | None = None,
         context_col: str | None = None,
+        group_col: str | None = None,
+        verbose: int = 0,
+        *,
         context_cols: Sequence[str] | None = None,
         event_type_col: str | None = None,
         target_event_type: Any = None,
-        group_col: str | None = None,
-        verbose: int = 0,
         **kwargs: Any,
     ) -> GRU4Rec:
         """Prepare :class:`GRU4Rec` from a long-format DataFrame or DuckDB relation.
@@ -232,15 +240,17 @@ class GRU4Rec(SequentialRecommender):
 
     def _parse_fit_contexts(
         self, raw_contexts: Any, n_seqs: int
-    ) -> tuple[list[str], list[list[Any]], list[dict[Any, int]], list[list[int]] | None, list[int]]:
+    ) -> tuple[list[str], list[list[Any]], list[dict[Any, int]], list[list[int]] | None, list[int], bool]:
         """Parse scalar, column-dict, or row-dicts contexts into multi-slot encodings."""
         if raw_contexts is None:
-            return [], [], [], None, [0]
+            return [], [], [], None, [0], False
 
+        explicit_names = False
         if isinstance(raw_contexts, Mapping):
+            explicit_names = True
             slot_names = [str(k) for k in raw_contexts.keys()]
             if not slot_names:
-                return [], [], [], None, [0]
+                return [], [], [], None, [0], False
             col_lists: list[list[Any]] = []
             for k in raw_contexts:
                 vals = list(raw_contexts[k])
@@ -254,6 +264,7 @@ class GRU4Rec(SequentialRecommender):
             if n_seqs > 0 and any(isinstance(c, Mapping) for c in ctx_seq):
                 if not all(c is None or isinstance(c, Mapping) for c in ctx_seq):
                     raise ValueError("Row-oriented contexts must contain only mappings or None.")
+                explicit_names = True
                 if self._pending_context_cols:
                     slot_names = list(self._pending_context_cols)
                 else:
@@ -263,10 +274,15 @@ class GRU4Rec(SequentialRecommender):
                             seen_keys.update(str(k) for k in row.keys())
                     slot_names = sorted(seen_keys)
                 if not slot_names:
-                    return [], [], [], None, [0]
+                    return [], [], [], None, [0], False
                 col_lists = [[row.get(name) if row is not None else None for row in ctx_seq] for name in slot_names]
             else:
-                slot_name = self._pending_context_cols[0] if self._pending_context_cols else "context"
+                if self._pending_context_cols:
+                    slot_name = self._pending_context_cols[0]
+                    explicit_names = True
+                else:
+                    slot_name = "context"
+                    explicit_names = False
                 slot_names = [slot_name]
                 col_lists = [ctx_seq]
 
@@ -286,7 +302,7 @@ class GRU4Rec(SequentialRecommender):
             ]
             for row_i in range(n_seqs)
         ]
-        return slot_names, slot_labels, slot_maps, enc_multi, slot_sizes
+        return slot_names, slot_labels, slot_maps, enc_multi, slot_sizes, explicit_names
 
     def fit(
         self,
@@ -402,12 +418,13 @@ class GRU4Rec(SequentialRecommender):
             n_users = len(eligible_users)
             enc_users = [0 if _is_missing(u) else self._user_map.get(u, 0) for u in raw_users]
 
-        slot_names, slot_labels, slot_maps, enc_multi_contexts, slot_sizes = self._parse_fit_contexts(
-            raw_contexts, len(raw_seqs)
+        slot_names, slot_labels, slot_maps, enc_multi_contexts, slot_sizes, explicit_ctx_names = (
+            self._parse_fit_contexts(raw_contexts, len(raw_seqs))
         )
         self._context_slot_names = slot_names
         self._context_slot_labels = slot_labels
         self._context_slot_maps = slot_maps
+        self._context_slots_explicit = explicit_ctx_names
         self._context_labels = list(slot_labels[0]) if slot_labels else []
         self._context_map = dict(slot_maps[0]) if slot_maps else {}
 
@@ -456,6 +473,7 @@ class GRU4Rec(SequentialRecommender):
             ]
             ws_slot_names = list(getattr(warm_start, "_context_slot_names", []))
             ws_slot_maps = list(getattr(warm_start, "_context_slot_maps", []))
+            ws_explicit = bool(getattr(warm_start, "_context_slots_explicit", False))
             slot_name_to_idx = {name: idx for idx, name in enumerate(ws_slot_names)}
             context_slot_matches = []
             for new_slot, name in enumerate(self._context_slot_names):
@@ -467,6 +485,7 @@ class GRU4Rec(SequentialRecommender):
                     new_slot == 0
                     and len(self._context_slot_names) == 1
                     and len(ws_slot_names) <= 1
+                    and not (self._context_slots_explicit and ws_explicit)
                     and warm_start._context_map
                 ):
                     old_slot = 0
@@ -586,12 +605,16 @@ class GRU4Rec(SequentialRecommender):
         ctx_list = list(contexts)
         if len(ctx_list) != n_rows:
             raise ValueError(f"contexts length {len(ctx_list)} != batch size {n_rows}.")
+        if n_rows > 0 and all(_is_missing(c) for c in ctx_list):
+            return [[0] * n_slots for _ in range(n_rows)]
         if n_rows > 0 and any(isinstance(c, Mapping) for c in ctx_list):
-            if not all(c is None or isinstance(c, Mapping) for c in ctx_list):
+            if not all(_is_missing(c) or isinstance(c, Mapping) for c in ctx_list):
                 raise ValueError("Row-oriented contexts must contain only mappings or None.")
             return [
                 [
-                    0 if row is None or _is_missing(row.get(name)) else self._context_slot_maps[s].get(row.get(name), 0)
+                    0
+                    if _is_missing(row) or _is_missing(row.get(name))
+                    else self._context_slot_maps[s].get(row.get(name), 0)
                     for s, name in enumerate(self._context_slot_names)
                 ]
                 for row in ctx_list
@@ -844,6 +867,9 @@ class GRU4Rec(SequentialRecommender):
             self.target_event_type = self._target_event_type
         if not hasattr(self, "predict_end"):
             self.predict_end = bool(self._rust_model.has_eos_head()) if self._rust_model is not None else False
+        if not hasattr(self, "_context_slots_explicit"):
+            self._context_slots_explicit = False
+        self._external_id_recommend = True
 
         user_labels = getattr(self, "_user_labels", None)
         if user_labels:

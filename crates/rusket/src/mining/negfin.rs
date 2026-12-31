@@ -112,6 +112,9 @@ fn expand_pep_item(
     if aborted.load(Ordering::Relaxed) || count_a < min_count {
         return Ok(());
     }
+    if max_len.is_some_and(|ml| base_iset.len() >= ml) {
+        return emit_pep_combinations(base_iset, &[], count_a, max_len, aborted, results);
+    }
     let n_blocks = bs_a.blocks.len();
     let mut scratch = BitSet {
         blocks: vec![0u128; n_blocks],

@@ -5,11 +5,31 @@ use ahash::AHashSet;
 use super::{Gru4RecModel, SPECIAL_TOKENS};
 
 pub(super) struct GruCache {
-    pub(super) h_states: Vec<Vec<f32>>,
-    pub(super) r_gates: Vec<Vec<f32>>,
-    pub(super) z_gates: Vec<Vec<f32>>,
-    pub(super) n_gates: Vec<Vec<f32>>,
-    pub(super) pre_n_h: Vec<Vec<f32>>,
+    pub(super) h_states: Vec<f32>,
+    pub(super) r_gates: Vec<f32>,
+    pub(super) z_gates: Vec<f32>,
+    pub(super) n_gates: Vec<f32>,
+    pub(super) pre_n_h: Vec<f32>,
+}
+
+impl GruCache {
+    pub(super) fn new() -> Self {
+        Self {
+            h_states: Vec::new(),
+            r_gates: Vec::new(),
+            z_gates: Vec::new(),
+            n_gates: Vec::new(),
+            pre_n_h: Vec::new(),
+        }
+    }
+
+    pub(super) fn resize(&mut self, t_len: usize, d: usize) {
+        self.h_states.resize((t_len + 1) * d, 0.0);
+        self.r_gates.resize(t_len * d, 0.0);
+        self.z_gates.resize(t_len * d, 0.0);
+        self.n_gates.resize(t_len * d, 0.0);
+        self.pre_n_h.resize(t_len * d, 0.0);
+    }
 }
 
 pub(super) struct GruGrads {

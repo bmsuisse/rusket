@@ -293,6 +293,8 @@ class HybridEmbeddingIndex:
 
         scores = self._fused_normed @ vec
         n = min(n, self._n_items)
+        if n <= 0 or self._n_items == 0:
+            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
         top = np.argpartition(scores, -n)[-n:]
         top = top[np.argsort(-scores[top])]
         return top.astype(np.intp), scores[top].astype(np.float32)

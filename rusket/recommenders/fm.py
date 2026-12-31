@@ -95,14 +95,14 @@ class FM(BaseModel):
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
 
+        from .._internal._validation import canonicalize_csr
+
         if sp.issparse(X):
-            csr = sp.csr_matrix(X, dtype=np.float32)
+            csr = canonicalize_csr(X, dtype=np.float32)
         elif isinstance(X, np.ndarray):
-            csr = sp.csr_matrix(X.astype(np.float32))
+            csr = canonicalize_csr(sp.csr_matrix(X.astype(np.float32)), dtype=np.float32)
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array for X, got {type(X)}")
-
-        csr.eliminate_zeros()
 
         y_arr = np.asarray(y, dtype=np.float32)
         n_samples, n_features = typing.cast(tuple[int, int], csr.shape)
@@ -152,12 +152,13 @@ class FM(BaseModel):
         assert self.w_ is not None
         assert self.v_ is not None
 
-        if sp.issparse(X):
-            csr = sp.csr_matrix(X, dtype=np.float32)
-        else:
-            csr = sp.csr_matrix(X.astype(np.float32))
+        from .._internal._validation import canonicalize_csr
 
-        csr.eliminate_zeros()
+        if sp.issparse(X):
+            csr = canonicalize_csr(X, dtype=np.float32)
+        else:
+            csr = canonicalize_csr(sp.csr_matrix(X.astype(np.float32)), dtype=np.float32)
+
         n_samples, n_features = typing.cast(tuple[int, int], csr.shape)
 
         if n_features != self._n_features:

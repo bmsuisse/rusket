@@ -55,12 +55,30 @@ pub fn save_als_model(model: &AlsModel, dir: impl AsRef<Path>) -> Result<()> {
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| Error::InvalidModel(format!("failed to serialize manifest: {e}")))?;
-    fs::write(dir.join("manifest.json"), manifest_json)?;
 
-    let uf_bytes: &[u8] = bytemuck::cast_slice(&model.user_factors);
-    let if_bytes: &[u8] = bytemuck::cast_slice(&model.item_factors);
-    let ub_bytes: &[u8] = bytemuck::cast_slice(&model.user_biases);
-    let ib_bytes: &[u8] = bytemuck::cast_slice(&model.item_biases);
+    #[cfg(target_endian = "little")]
+    let (uf_buf, if_buf, ub_buf, ib_buf) = (
+        bytemuck::cast_slice::<f32, u8>(&model.user_factors),
+        bytemuck::cast_slice::<f32, u8>(&model.item_factors),
+        bytemuck::cast_slice::<f32, u8>(&model.user_biases),
+        bytemuck::cast_slice::<f32, u8>(&model.item_biases),
+    );
+    #[cfg(target_endian = "big")]
+    let uf_vec: Vec<u8> = model.user_factors.iter().flat_map(|x| x.to_le_bytes()).collect();
+    #[cfg(target_endian = "big")]
+    let if_vec: Vec<u8> = model.item_factors.iter().flat_map(|x| x.to_le_bytes()).collect();
+    #[cfg(target_endian = "big")]
+    let ub_vec: Vec<u8> = model.user_biases.iter().flat_map(|x| x.to_le_bytes()).collect();
+    #[cfg(target_endian = "big")]
+    let ib_vec: Vec<u8> = model.item_biases.iter().flat_map(|x| x.to_le_bytes()).collect();
+    #[cfg(target_endian = "big")]
+    let (uf_buf, if_buf, ub_buf, ib_buf) = (
+        uf_vec.as_slice(),
+        if_vec.as_slice(),
+        ub_vec.as_slice(),
+        ib_vec.as_slice(),
+    );
+    let (uf_bytes, if_bytes, ub_bytes, ib_bytes) = (uf_buf, if_buf, ub_buf, ib_buf);
 
     let tensors = vec![
         (
@@ -86,8 +104,20 @@ pub fn save_als_model(model: &AlsModel, dir: impl AsRef<Path>) -> Result<()> {
     ];
     let bytes = safetensors::serialize(tensors, &None)
         .map_err(|e| Error::InvalidModel(format!("failed to serialize safetensors: {e}")))?;
-    fs::write(dir.join("tensors.safetensors"), bytes)?;
-    Ok(())
+    let manifest_tmp = dir.join("manifest.json.tmp");
+    let tensors_tmp = dir.join("tensors.safetensors.tmp");
+    let write_res = (|| -> Result<()> {
+        fs::write(&tensors_tmp, bytes)?;
+        fs::write(&manifest_tmp, manifest_json)?;
+        fs::rename(&tensors_tmp, dir.join("tensors.safetensors"))?;
+        fs::rename(&manifest_tmp, dir.join("manifest.json"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tensors_tmp);
+        let _ = fs::remove_file(&manifest_tmp);
+    }
+    write_res
 }
 
 /// Load a fitted [`AlsModel`] from a portable `.rusket` directory.
@@ -112,37 +142,65 @@ pub fn load_als_model(dir: impl AsRef<Path>) -> Result<AlsModel> {
     let st = SafeTensors::deserialize(&tensor_bytes)
         .map_err(|e| Error::InvalidModel(format!("invalid tensors.safetensors: {e}")))?;
 
-    let read_f32 = |name: &str| -> Result<Vec<f32>> {
-        let view = st
-            .tensor(name)
-            .map_err(|e| Error::InvalidModel(format!("missing tensor '{name}': {e}")))?;
+    let read_f32_view = |name: &str, view: safetensors::tensor::TensorView<'_>| -> Result<Vec<f32>> {
         if view.dtype() != Dtype::F32 {
             return Err(Error::InvalidModel(format!(
                 "tensor '{name}' must have dtype F32, got {:?}",
                 view.dtype()
             )));
         }
-        Ok(bytemuck::cast_slice::<u8, f32>(view.data()).to_vec())
+        let data = view.data();
+        if data.len() % 4 != 0 {
+            return Err(Error::InvalidModel(format!(
+                "tensor '{name}' byte length {} is not a multiple of 4",
+                data.len()
+            )));
+        }
+        Ok(data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect())
+    };
+    let read_f32 = |name: &str| -> Result<Vec<f32>> {
+        let view = st
+            .tensor(name)
+            .map_err(|e| Error::InvalidModel(format!("missing tensor '{name}': {e}")))?;
+        read_f32_view(name, view)
     };
 
     let user_factors = read_f32("user_factors")?;
     let item_factors = read_f32("item_factors")?;
-    let user_biases = st
-        .tensor("user_biases")
-        .ok()
-        .map(|v| bytemuck::cast_slice::<u8, f32>(v.data()).to_vec())
-        .unwrap_or_else(|| vec![0.0; manifest.n_users]);
-    let item_biases = st
-        .tensor("item_biases")
-        .ok()
-        .map(|v| bytemuck::cast_slice::<u8, f32>(v.data()).to_vec())
-        .unwrap_or_else(|| vec![0.0; manifest.n_items]);
+    let user_biases = match st.tensor("user_biases") {
+        Ok(v) => read_f32_view("user_biases", v)?,
+        Err(_) => vec![0.0; manifest.n_users],
+    };
+    let item_biases = match st.tensor("item_biases") {
+        Ok(v) => read_f32_view("item_biases", v)?,
+        Err(_) => vec![0.0; manifest.n_items],
+    };
 
-    if user_factors.len() != manifest.n_users * manifest.factors {
+    let expected_uf = manifest
+        .n_users
+        .checked_mul(manifest.factors)
+        .ok_or_else(|| Error::InvalidModel("user_factors size overflow".into()))?;
+    let expected_if = manifest
+        .n_items
+        .checked_mul(manifest.factors)
+        .ok_or_else(|| Error::InvalidModel("item_factors size overflow".into()))?;
+    if user_factors.len() != expected_uf {
         return Err(Error::InvalidModel("user_factors shape mismatch".into()));
     }
-    if item_factors.len() != manifest.n_items * manifest.factors {
+    if item_factors.len() != expected_if {
         return Err(Error::InvalidModel("item_factors shape mismatch".into()));
+    }
+    if user_biases.len() != manifest.n_users {
+        return Err(Error::InvalidModel("user_biases shape mismatch".into()));
+    }
+    if item_biases.len() != manifest.n_items {
+        return Err(Error::InvalidModel("item_biases shape mismatch".into()));
     }
 
     Ok(AlsModel {

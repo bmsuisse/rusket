@@ -114,17 +114,48 @@ def leave_one_out_split(
         raise TypeError("df must be a pandas DataFrame.")
 
     try:
-        user_ids = df[user_col].values.astype(np.int32)
-        item_ids = df[item_col].values.astype(np.int32)
+        raw_users = np.asarray(df[user_col].values)
+        raw_items = np.asarray(df[item_col].values)
+        for col_name, arr in ((user_col, raw_users), (item_col, raw_items)):
+            if arr.size == 0:
+                continue
+            if np.issubdtype(arr.dtype, np.integer):
+                if int(arr.min()) < np.iinfo(np.int32).min or int(arr.max()) > np.iinfo(np.int32).max:
+                    raise ValueError(f"Column {col_name} values exceed int32 range.")
+            elif np.issubdtype(arr.dtype, np.floating):
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"Column {col_name} contains NaN or Inf values.")
+                if not np.all(arr == np.floor(arr)):
+                    raise ValueError(f"Column {col_name} must contain integer values.")
+                if float(arr.min()) < np.iinfo(np.int32).min or float(arr.max()) > np.iinfo(np.int32).max:
+                    raise ValueError(f"Column {col_name} values exceed int32 range.")
+            elif arr.dtype == object:
+                for v in arr.tolist():
+                    if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+                        raise ValueError(f"Column {col_name} must contain integer values.")
+                    iv = int(v)
+                    if iv < np.iinfo(np.int32).min or iv > np.iinfo(np.int32).max:
+                        raise ValueError(f"Column {col_name} values exceed int32 range.")
+            elif not np.issubdtype(arr.dtype, np.number):
+                raise ValueError(f"Column {col_name} must be numeric/integer.")
+        user_ids = raw_users.astype(np.int32)
+        item_ids = raw_items.astype(np.int32)
     except ValueError as e:
         raise ValueError(
             f"Columns {user_col} and {item_col} must be numeric/integer to use leave_one_out_split."
         ) from e
 
-    timestamps = None
+    timestamps: list[int] | list[float] | None = None
     if timestamp_col is not None:
         try:
-            timestamps = np.asarray(df[timestamp_col].values, dtype=np.float64).tolist()
+            raw_ts = df[timestamp_col].values
+            ts_arr = np.asarray(raw_ts)
+            if np.issubdtype(ts_arr.dtype, np.integer) or np.issubdtype(ts_arr.dtype, np.datetime64):
+                if ts_arr.dtype == np.uint64 and ts_arr.size > 0 and int(ts_arr.max()) > np.iinfo(np.int64).max:
+                    raise ValueError(f"Column {timestamp_col} uint64 timestamps exceed int64 range.")
+                timestamps = ts_arr.astype(np.int64).tolist()
+            else:
+                timestamps = np.asarray(raw_ts, dtype=np.float64).tolist()
         except ValueError as e:
             raise ValueError(f"Column {timestamp_col} must be numeric float to use leave_one_out_split.") from e
 

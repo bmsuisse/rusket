@@ -79,7 +79,7 @@ fn all_metrics_single_pass(actual: &[i32], predicted: &[i32], k: usize, discount
         }
     }
 
-    let idcg_len = k_actual.min(n_rel);
+    let idcg_len = k.min(n_rel);
     let mut idcg = 0.0f32;
     for i in 0..idcg_len {
         idcg += if i < discounts.len() {

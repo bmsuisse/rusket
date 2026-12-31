@@ -184,6 +184,15 @@ def _validate_dense_array(arr: np.ndarray, null_values: bool, label: str = "inpu
     raise TypeError(f"Unsupported dtype {arr.dtype} for {label}; expected bool, integer 0/1, or float 0.0/1.0.")
 
 
+def _min_support_to_count(min_support: float, n_rows: int) -> int:
+    if n_rows == 0 or min_support <= 0.0:
+        return 0
+    cand = math.ceil(min_support * n_rows)
+    while cand > 1 and (cand - 1) / n_rows >= min_support:
+        cand -= 1
+    return cand
+
+
 def _run_polars(
     df: pl.DataFrame,
     min_support: float,
@@ -195,7 +204,7 @@ def _run_polars(
     verbose: int = 0,
 ) -> pd.DataFrame:
     n_rows, n_cols = df.shape
-    min_count = math.ceil(min_support * n_rows)
+    min_count = _min_support_to_count(min_support, n_rows)
 
     t0 = 0.0
     if verbose:
@@ -264,7 +273,7 @@ def dispatch(
     if t in ("csr_matrix", "csr_array"):
         csr: Any = df
         n_rows, n_cols = csr.shape  # type: ignore[misc]
-        min_count = math.ceil(min_support * n_rows)
+        min_count = _min_support_to_count(min_support, n_rows)
         if verbose:
             print(f"[{time.strftime('%X')}] Extracting CSR arrays from SciPy matrix...")
             t0 = time.perf_counter()
@@ -291,7 +300,7 @@ def dispatch(
         if df_nd.ndim != 2:
             raise ValueError(f"Expected 2-D numpy array, got {df_nd.ndim}-D array with shape {df_nd.shape}.")
         n_rows, n_cols = df_nd.shape
-        min_count = math.ceil(min_support * n_rows)
+        min_count = _min_support_to_count(min_support, n_rows)
         col_names = column_names if column_names is not None else [str(i) for i in range(n_cols)]
 
         if verbose:
@@ -312,7 +321,7 @@ def dispatch(
 
     df_pd = df
     n_rows, n_cols = df_pd.shape
-    min_count = math.ceil(min_support * n_rows)
+    min_count = _min_support_to_count(min_support, n_rows)
     col_names = list(df_pd.columns)
 
     from ._dependencies import import_optional_dependency

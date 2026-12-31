@@ -301,7 +301,8 @@ class Miner(BaseModel):
         if is_polars and _pl is not None:
             frames: list[Any] = []
             for g in list(df[group_col].unique()):
-                sub_pd = df.filter(_pl.col(group_col) == g).drop(group_col).to_pandas().astype(bool)
+                g_filter = _pl.col(group_col).is_null() if g is None else (_pl.col(group_col) == g)
+                sub_pd = df.filter(g_filter).drop(group_col).to_pandas()
                 res_pd = _mine(
                     sub_pd,
                     min_support=min_support,
@@ -335,7 +336,7 @@ class Miner(BaseModel):
         frames_pd: list[Any] = []
         for g, sub in df.groupby(group_col, sort=False):
             res = _mine(
-                sub.drop(columns=[group_col]).astype(bool),
+                sub.drop(columns=[group_col]),
                 min_support=min_support,
                 null_values=null_values,
                 max_len=max_len,

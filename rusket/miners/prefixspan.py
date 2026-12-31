@@ -116,7 +116,10 @@ class PrefixSpan(Miner):
         if isinstance(min_supp, float):
             _validate_min_support(min_supp)
             n_seqs = len(self.data[0]) - 1 if is_csr_tuple else len(self.data)
-            min_supp = max(1, math.ceil(min_supp * n_seqs))
+            cand = max(1, math.ceil(min_supp * n_seqs))
+            while cand > 1 and (cand - 1) / n_seqs >= min_supp:
+                cand -= 1
+            min_supp = cand
         elif isinstance(min_supp, bool) or not isinstance(min_supp, int) or min_supp < 1:
             raise ValueError(f"`min_support` must be a positive int or a float in (0, 1]. Got {min_supp!r}.")
 

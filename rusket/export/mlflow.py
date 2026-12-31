@@ -6,7 +6,7 @@ import functools
 import importlib.util
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from rusket._internal._dependencies import import_optional_dependency
@@ -72,6 +72,36 @@ def _build_external_user_lookup(model: Any) -> dict[Any, Any] | None:
     return lookup
 
 
+def _uses_external_user_id(model: Any) -> bool:
+    return bool(getattr(model, "_external_id_recommend", False))
+
+
+def _returns_external_item_ids(model: Any) -> bool:
+    return _uses_external_user_id(model) or type(model).__name__ in {
+        "SASRec",
+        "BERT4Rec",
+        "GRU4Rec",
+        "CoVisitation",
+        "NextItemTransition",
+    }
+
+
+def _is_missing_value(val: Any) -> bool:
+    if val is None:
+        return True
+    if type(val).__name__ == "NAType":
+        return True
+    if isinstance(val, (Mapping, list, tuple, set, dict)):
+        return False
+    if hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
+        return False
+    try:
+        res = val != val  # NaN check without pandas overhead
+        return bool(res) if isinstance(res, bool) else False
+    except Exception:
+        return False
+
+
 def _get_rusket_wrapper_cls() -> type:
     """Lazily build and memoize the ``_RusketWrapper`` PyFunc class.
 
@@ -94,13 +124,69 @@ def _get_rusket_wrapper_cls() -> type:
             model_path = context.artifacts["model_path"]
             self.model = load_model(model_path)
             self._user_to_idx = _build_user_to_idx(self.model)
+            self._ext_user_lookup = (
+                _build_external_user_lookup(self.model) if _uses_external_user_id(self.model) else None
+            )
 
         def predict(self, context: Any, model_input: Any) -> Any:
-            """Predict recommendations for a dataframe of users.
-
-            Input dataframe should have a 'user' column (or user inputs directly).
-            """
+            """Predict recommendations for a dataframe of users or sequential prefixes."""
             pd = import_optional_dependency("pandas")
+            from .._internal._type_utils import to_python_scalar
+
+            cls_name = type(self.model).__name__
+            is_gru = cls_name == "GRU4Rec"
+            has_seq_cols = isinstance(model_input, pd.DataFrame) and (
+                "sequence" in model_input.columns or "prefix" in model_input.columns
+            )
+            if is_gru or (has_seq_cols and cls_name in {"SASRec", "BERT4Rec"}):
+                if isinstance(model_input, pd.DataFrame):
+                    if "sequence" in model_input.columns:
+                        seqs = model_input["sequence"].tolist()
+                    elif "prefix" in model_input.columns:
+                        seqs = model_input["prefix"].tolist()
+                    else:
+                        seqs = model_input.iloc[:, 0].tolist()
+                    users_col = model_input["user"].tolist() if "user" in model_input.columns else None
+                    ctx_col = model_input["contexts"].tolist() if "contexts" in model_input.columns else None
+                    single_ctx_col = model_input["context"].tolist() if "context" in model_input.columns else None
+                    n_col = model_input["n"].tolist() if "n" in model_input.columns else None
+                else:
+                    seqs = list(model_input)
+                    users_col = None
+                    ctx_col = None
+                    single_ctx_col = None
+                    n_col = None
+
+                results = []
+                for idx, seq in enumerate(seqs):
+                    raw_u = users_col[idx] if users_col is not None else None
+                    u_val = None if _is_missing_value(raw_u) else to_python_scalar(raw_u)
+                    row_n = 10
+                    if n_col is not None and not _is_missing_value(n_col[idx]):
+                        row_n = int(n_col[idx])
+                        if row_n < 0:
+                            raise ValueError(f"n must be >= 0, got {row_n}")
+                    kw: dict[str, Any] = {"n": row_n, "exclude_seen": True}
+                    if is_gru:
+                        if u_val is not None:
+                            kw["user"] = u_val
+                        if ctx_col is not None and not _is_missing_value(ctx_col[idx]):
+                            kw["contexts"] = ctx_col[idx]
+                        elif single_ctx_col is not None and not _is_missing_value(single_ctx_col[idx]):
+                            kw["context"] = to_python_scalar(single_ctx_col[idx])
+                    try:
+                        items, scores = self.model.recommend_items(seq, **kw)
+                    except (ValueError, TypeError):
+                        results.append({"user": u_val, "items": [], "scores": []})
+                        continue
+                    results.append(
+                        {
+                            "user": u_val,
+                            "items": [to_python_scalar(x) for x in items.tolist()],
+                            "scores": scores.tolist(),
+                        }
+                    )
+                return pd.DataFrame(results)
 
             if isinstance(model_input, pd.DataFrame):
                 if "user" in model_input.columns:
@@ -112,11 +198,12 @@ def _get_rusket_wrapper_cls() -> type:
             else:
                 users = list(model_input)
 
-            from .._internal._type_utils import to_python_scalar
-
             item_labels = getattr(self.model, "_item_labels", None)
-            external_id_rec = bool(getattr(self.model, "_external_id_recommend", False))
-            ext_user_lookup = _build_external_user_lookup(self.model) if external_id_rec else None
+            external_user_rec = _uses_external_user_id(self.model)
+            external_item_rec = _returns_external_item_ids(self.model)
+            ext_user_lookup = getattr(self, "_ext_user_lookup", None)
+            if ext_user_lookup is None and not hasattr(self, "_ext_user_lookup") and external_user_rec:
+                ext_user_lookup = _build_external_user_lookup(self.model)
             user_to_idx = getattr(self, "_user_to_idx", None)
             if user_to_idx is None and not hasattr(self, "_user_to_idx"):
                 user_to_idx = _build_user_to_idx(self.model)
@@ -124,24 +211,28 @@ def _get_rusket_wrapper_cls() -> type:
             results = []
             for u in users:
                 u_key = to_python_scalar(u)
-                if external_id_rec and ext_user_lookup is not None:
-                    ext_u = ext_user_lookup.get(u_key)
-                    if ext_u is None:
-                        ext_u = ext_user_lookup.get(str(u_key))
-                    if ext_u is None:
-                        results.append({"user": u, "items": [], "scores": []})
-                        continue
-                    rec_arg = ext_u
-                elif user_to_idx is not None:
-                    user_idx = user_to_idx.get(u_key)
-                    if user_idx is None:
-                        user_idx = user_to_idx.get(str(u_key))
-                    if user_idx is None:
-                        results.append({"user": u, "items": [], "scores": []})
-                        continue
-                    rec_arg = user_idx
-                else:
-                    rec_arg = u_key
+                try:
+                    if external_user_rec and ext_user_lookup is not None:
+                        ext_u = ext_user_lookup.get(u_key)
+                        if ext_u is None:
+                            ext_u = ext_user_lookup.get(str(u_key))
+                        if ext_u is None:
+                            results.append({"user": u, "items": [], "scores": []})
+                            continue
+                        rec_arg = ext_u
+                    elif user_to_idx is not None:
+                        user_idx = user_to_idx.get(u_key)
+                        if user_idx is None:
+                            user_idx = user_to_idx.get(str(u_key))
+                        if user_idx is None:
+                            results.append({"user": u, "items": [], "scores": []})
+                            continue
+                        rec_arg = user_idx
+                    else:
+                        rec_arg = u_key
+                except TypeError:
+                    results.append({"user": u, "items": [], "scores": []})
+                    continue
 
                 try:
                     items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)
@@ -151,7 +242,7 @@ def _get_rusket_wrapper_cls() -> type:
 
                 item_list: list[Any] = [to_python_scalar(x) for x in items.tolist()]
                 if (
-                    not external_id_rec
+                    not external_item_rec
                     and item_labels is not None
                     and len(item_labels) == getattr(self.model, "_n_items", -1)
                 ):
@@ -177,7 +268,7 @@ def save_model(model: Any, path: str, **kwargs: Any) -> None:
     wrapper_cls = _get_rusket_wrapper_cls()
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        local_model_path = os.path.join(tmpdir, "model.bin")
+        local_model_path = os.path.join(tmpdir, "model.rusket")
         model.save(local_model_path)
 
         artifacts = {"model_path": local_model_path}
@@ -196,7 +287,7 @@ def log_model(model: Any, artifact_path: str, **kwargs: Any) -> Any:
     wrapper_cls = _get_rusket_wrapper_cls()
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        local_model_path = os.path.join(tmpdir, "model.bin")
+        local_model_path = os.path.join(tmpdir, "model.rusket")
         model.save(local_model_path)
 
         artifacts = {"model_path": local_model_path}

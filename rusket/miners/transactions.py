@@ -554,14 +554,6 @@ def _from_dataframe(
     if itm_col not in df.columns:
         raise ValueError(f"Item column '{itm_col}' not found. Available columns: {cols}")
 
-    if min_item_count > 1:
-        if verbose:
-            print(f"[{time.strftime('%X')}] Pandas: Filtering items with < {min_item_count} occurrences...")
-        raw_counts = df[itm_col].value_counts()
-        counts: Any = raw_counts
-        valid_items_idx = counts[counts >= min_item_count].index
-        df = df.loc[df[itm_col].isin(list(valid_items_idx))]
-
     valid_mask = df[txn_col].notna() & df[itm_col].notna()
     if not bool(valid_mask.all()):
         df = df.loc[valid_mask]
@@ -569,10 +561,25 @@ def _from_dataframe(
     if df.empty:
         return pd.DataFrame()
 
+    # Factorize transactions before item filtering so transactions whose items
+    # are all filtered remain in the support denominator (matching list input).
     txn_codes, _txn_uniques = pd.factorize(df[txn_col], sort=False)
-    item_codes, item_uniques = pd.factorize(df[itm_col], sort=True)
-
     n_txn = int(txn_codes.max()) + 1 if len(txn_codes) > 0 else 0
+
+    if min_item_count > 1:
+        if verbose:
+            print(f"[{time.strftime('%X')}] Pandas: Filtering items with < {min_item_count} occurrences...")
+        raw_counts = df[itm_col].value_counts()
+        counts: Any = raw_counts
+        valid_items_idx = counts[counts >= min_item_count].index
+        keep_mask = df[itm_col].isin(list(valid_items_idx)).to_numpy()
+        df = df.loc[keep_mask]
+        txn_codes = txn_codes[keep_mask]
+
+    if df.empty:
+        return pd.DataFrame(index=range(n_txn))
+
+    item_codes, item_uniques = pd.factorize(df[itm_col], sort=True)
     n_items = len(item_uniques)
 
     data = np.ones(len(txn_codes), dtype=np.int32)

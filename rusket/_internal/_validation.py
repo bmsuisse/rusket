@@ -155,7 +155,10 @@ def valid_input_check(df: pd.DataFrame, null_values: bool = False) -> None:
             values = df.values
 
         if null_values:
-            idxs = np.where((values != 1) & (values != 0) & (~np.isnan(values)))
+            is_na = pd.isna(values)
+            arr = np.asarray(values, dtype=object) if hasattr(values, "dtype") and values.dtype == object else values
+            valid = is_na | (np.where(is_na, 0, arr) == 0) | (np.where(is_na, 0, arr) == 1)
+            idxs = np.where(~valid)
         else:
             idxs = np.where((values != 1) & (values != 0))
 

@@ -32,7 +32,7 @@ class Recommender:
 
     def recommend_for_user(
         self,
-        user_id: int,
+        user_id: int | Any,
         n: int = 5,
         alpha: float = 0.5,
         target_item_for_semantic: int | None = None,
@@ -69,8 +69,24 @@ class Recommender:
         if not hasattr(self.model, "user_factors") or not hasattr(self.model, "item_factors"):
             return cf_rec_tuple  # fallback if model cant do hybrid easily
 
+        # Resolve external user ID to internal row index (e.g. LightGCN uses external IDs).
+        user_idx: int = -1
+        external_id_rec = bool(getattr(self.model, "_external_id_recommend", False))
+        user_map = getattr(self.model, "_user_map", None)
+        if external_id_rec and isinstance(user_map, dict):
+            if user_id in user_map:
+                user_idx = int(user_map[user_id])
+            elif str(user_id) in user_map:
+                user_idx = int(user_map[str(user_id)])
+            else:
+                return cf_rec_tuple
+        else:
+            user_idx = int(user_id)
+        if user_idx < 0 or user_idx >= len(self.model.user_factors):
+            return cf_rec_tuple
+
         # Calculate full CF scores for all items
-        u_factors = self.model.user_factors[user_id]
+        u_factors = self.model.user_factors[user_idx]
         cf_raw_scores = np.dot(self.model.item_factors, u_factors)
 
         target_item = target_item_for_semantic
@@ -81,8 +97,8 @@ class Recommender:
                     getattr(self.model, "_fit_indptr", None) is not None
                     and getattr(self.model, "_fit_indices", None) is not None
                 ):
-                    start_idx = self.model._fit_indptr[user_id]
-                    end_idx = self.model._fit_indptr[user_id + 1]
+                    start_idx = self.model._fit_indptr[user_idx]
+                    end_idx = self.model._fit_indptr[user_idx + 1]
                     if end_idx > start_idx:
                         target_item = self.model._fit_indices[end_idx - 1]
             except (AttributeError, IndexError):
@@ -114,8 +130,8 @@ class Recommender:
                 getattr(self.model, "_fit_indptr", None) is not None
                 and getattr(self.model, "_fit_indices", None) is not None
             ):
-                start_idx = self.model._fit_indptr[user_id]
-                end_idx = self.model._fit_indptr[user_id + 1]
+                start_idx = self.model._fit_indptr[user_idx]
+                end_idx = self.model._fit_indptr[user_idx + 1]
                 seen = self.model._fit_indices[start_idx:end_idx]
                 hybrid_scores[seen] = -np.inf
         except (AttributeError, IndexError):
@@ -124,7 +140,12 @@ class Recommender:
         # Get top N finite scores safely (handles n == 0, n >= n_items, and all-seen users)
         from .._internal._validation import top_n_finite
 
-        return top_n_finite(hybrid_scores, n, index_dtype=np.intp)
+        ids, scores = top_n_finite(hybrid_scores, n, index_dtype=np.intp)
+        if external_id_rec:
+            item_labels = getattr(self.model, "_item_labels", None)
+            if item_labels is not None and len(ids) > 0:
+                ids = np.array([item_labels[int(i)] for i in ids])
+        return ids, scores
 
     def predict_next_chunk(self, user_history_df: pd.DataFrame, user_col: str = "user_id", k: int = 5) -> pd.DataFrame:
         """Batch-rank the next best products for every user in *user_history_df*."""

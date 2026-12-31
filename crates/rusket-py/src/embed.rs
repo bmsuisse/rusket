@@ -70,6 +70,18 @@ pub fn pca_transform<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let (n_samples, n_features) = (data.shape()[0], data.shape()[1]);
     let k = components.shape()[0];
+    if components.shape()[1] != n_features {
+        return Err(PyValueError::new_err(format!(
+            "components shape {:?} incompatible with n_features={n_features}",
+            components.shape()
+        )));
+    }
+    if mean.shape()[0] != n_features {
+        return Err(PyValueError::new_err(format!(
+            "mean length {} != n_features={n_features}",
+            mean.shape()[0]
+        )));
+    }
     let ds = slice2(&data, "data")?;
     let cs = slice2(&components, "components")?;
     let ms = crate::errors::slice1(&mean, "mean")?;
@@ -104,7 +116,7 @@ pub fn nn_descent_build<'py>(
     let (n, d) = (data.shape()[0], data.shape()[1]);
     let s = slice2(&data, "data")?;
     let res = py
-        .detach(|| core_nn_descent(s, n, d, k, n_candidates, delta, max_iters, seed))
+        .detach(|| core_nn_descent(s, n, d, k, max_iters, delta, n_candidates, seed))
         .into_py_result()?;
     let idx = res
         .indices

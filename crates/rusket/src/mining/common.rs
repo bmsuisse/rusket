@@ -86,7 +86,11 @@ pub(crate) fn resolve_min_count(n_transactions: usize, min_support: f64, min_cou
             "min_support must be in (0.0, 1.0], got {min_support}"
         )));
     }
-    Ok(((min_support * n_transactions as f64).ceil() as u64).max(1))
+    let mut cand = (min_support * n_transactions as f64).ceil() as u64;
+    while cand > 1 && ((cand - 1) as f64 / n_transactions as f64) >= min_support {
+        cand -= 1;
+    }
+    Ok(cand.max(1))
 }
 
 /// Validate `max_len` parameter when supplied.

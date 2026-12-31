@@ -34,11 +34,17 @@ class HybridRecommender:
 
         self.models_and_weights = models_and_weights
 
-        # Normalise weights to sum to 1
-        total_weight = sum(w for _, w in models_and_weights)
-        if total_weight <= 0:
+        import math
+
+        weights = [float(w) for _, w in models_and_weights]
+        if any(not math.isfinite(w) or w < 0.0 for w in weights):
+            raise ValueError("All ensemble weights must be finite and non-negative.")
+        max_w = max(weights)
+        if max_w <= 0.0:
             raise ValueError("Total weight must be positive.")
-        self._normalised_weights = [w / total_weight for _, w in models_and_weights]
+        scaled = [w / max_w for w in weights]
+        total_scaled = sum(scaled)
+        self._normalised_weights = [s / total_scaled for s in scaled]
 
     def __repr__(self) -> str:
         models = ", ".join(

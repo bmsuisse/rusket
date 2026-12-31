@@ -156,6 +156,11 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             if rating_col is not None
             else np.ones(len(user_codes), dtype=np.float32)
         )
+        valid_mask = (user_codes >= 0) & (item_codes >= 0)
+        if not np.all(valid_mask):
+            user_codes = user_codes[valid_mask]
+            item_codes = item_codes[valid_mask]
+            values = values[valid_mask]
 
         csr = sp.csr_matrix(
             (values, (user_codes.astype(np.int64), item_codes.astype(np.int64))),

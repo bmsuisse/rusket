@@ -146,20 +146,24 @@ impl Gru4RecInt8Weights {
     }
 }
 
-/// Run the GRU forward pass using INT8 weight/embedding matrices and dynamic INT8 hidden states.
-pub(super) fn forward_last_int8(
+/// Run the GRU forward pass using INT8 weights and dynamic INT8 hidden states into `h` (length `d`).
+#[allow(clippy::too_many_arguments)]
+fn forward_last_int8_into(
     model: &Gru4RecModel,
     q: &Gru4RecInt8Weights,
     prefix: &[usize],
     user: usize,
     contexts: &[usize],
-) -> Vec<f32> {
+    h: &mut [f32],
+    h_next: &mut [f32],
+    h_q: &mut [i8],
+) {
     let d = model.factors;
-    let mut h = model.initial_hidden(user, contexts);
+    model.fill_initial_hidden(user, contexts, h);
     let n_vocab = model.n_items + model.n_aux_tokens;
     let start = prefix.len().saturating_sub(model.max_seq);
-    let mut h_q = vec![0i8; d];
-    let mut h_next = vec![0.0f32; d];
+    let mut a = h;
+    let mut b = h_next;
 
     for step_idx in 0..=(prefix.len() - start) {
         let tok = if step_idx == 0 {
@@ -171,44 +175,55 @@ pub(super) fn forward_last_int8(
         let x_off = tok * d;
         let x_q = &q.item_emb.data[x_off..x_off + d];
         let x_scale = q.item_emb.scales[tok];
-        let h_scale = quantize_vec_i8(&h, &mut h_q);
+        let h_scale = quantize_vec_i8(a, h_q);
 
         for j in 0..d {
             let ar = q.w_ir.matvec_row_dot(j, x_q, x_scale)
                 + model.b_ir[j]
-                + q.w_hr.matvec_row_dot(j, &h_q, h_scale)
+                + q.w_hr.matvec_row_dot(j, h_q, h_scale)
                 + model.b_hr[j];
             let az = q.w_iz.matvec_row_dot(j, x_q, x_scale)
                 + model.b_iz[j]
-                + q.w_hz.matvec_row_dot(j, &h_q, h_scale)
+                + q.w_hz.matvec_row_dot(j, h_q, h_scale)
                 + model.b_hz[j];
             let r = sigmoid(ar);
             let z = sigmoid(az);
-            let pre_h = q.w_hn.matvec_row_dot(j, &h_q, h_scale) + model.b_hn[j];
+            let pre_h = q.w_hn.matvec_row_dot(j, h_q, h_scale) + model.b_hn[j];
             let n = (q.w_in.matvec_row_dot(j, x_q, x_scale) + model.b_in[j] + r * pre_h).tanh();
-            h_next[j] = (1.0 - z) * n + z * h[j];
+            b[j] = (1.0 - z) * n + z * a[j];
         }
-        std::mem::swap(&mut h, &mut h_next);
+        std::mem::swap(&mut a, &mut b);
     }
-    h
+    if (prefix.len() - start + 1) % 2 == 1 {
+        b.copy_from_slice(a);
+    }
 }
 
-/// Score only target catalog items `0..n_items` using INT8 quantized weights and embeddings.
-pub(super) fn score_prefix_int8(
+/// Score only target catalog items `0..n_items` using INT8 quantized weights and embeddings into `out`.
+pub(super) fn score_prefix_int8_into(
     model: &Gru4RecModel,
     q: &Gru4RecInt8Weights,
     prefix: &[usize],
     user: usize,
     contexts: &[usize],
-) -> Vec<f32> {
-    let h = forward_last_int8(model, q, prefix, user, contexts);
-    let mut h_q = vec![0i8; model.factors];
-    let h_scale = quantize_vec_i8(&h, &mut h_q);
-    let mut scores = Vec::with_capacity(model.n_items);
-    for item in 0..model.n_items {
-        scores.push(q.item_emb.matvec_row_dot(item + SPECIAL_TOKENS, &h_q, h_scale));
+    out: &mut [f32],
+) {
+    let d = model.factors;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<i8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
     }
-    scores
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let (h, h_next, h_q) = &mut *buf;
+        h.resize(d, 0.0);
+        h_next.resize(d, 0.0);
+        h_q.resize(d, 0);
+        forward_last_int8_into(model, q, prefix, user, contexts, h, h_next, h_q);
+        let h_scale = quantize_vec_i8(h, h_q);
+        for (item, score_out) in out.iter_mut().enumerate() {
+            *score_out = q.item_emb.matvec_row_dot(item + SPECIAL_TOKENS, h_q, h_scale);
+        }
+    });
 }
 
 /// Predict EOS termination probability using the INT8 GRU backbone and FP32 EOS head.
@@ -222,6 +237,17 @@ pub(super) fn predict_end_probability_int8(
     if !model.has_eos_head() {
         return 0.0;
     }
-    let h = forward_last_int8(model, q, prefix, user, contexts);
-    sigmoid(dot(&h, &model.w_eos) + model.b_eos)
+    let d = model.factors;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<i8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let (h, h_next, h_q) = &mut *buf;
+        h.resize(d, 0.0);
+        h_next.resize(d, 0.0);
+        h_q.resize(d, 0);
+        forward_last_int8_into(model, q, prefix, user, contexts, h, h_next, h_q);
+        sigmoid(dot(h, &model.w_eos) + model.b_eos)
+    })
 }

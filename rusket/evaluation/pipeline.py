@@ -167,6 +167,8 @@ class Pipeline:
         # ── Final: sort and top-N ──────────────────────────────────────────
         candidate_ids = np.asarray(candidate_ids, dtype=np.int64)
         candidate_scores = np.asarray(candidate_scores, dtype=np.float64)
+        if n <= 0 or len(candidate_ids) == 0:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
 
         if len(candidate_ids) <= n:
             order = np.argsort(-candidate_scores)
@@ -306,7 +308,28 @@ class Pipeline:
 
             # Request a wider pool before truncation when rules or filter_fn run
             # after Rust scoring so filtering doesn't unnecessarily starve top-n.
+            if n <= 0 or retrieve_k <= 0:
+                return [{"user_id": uid, "item_ids": [], "scores": []} for uid in user_ids]
             rust_top_k = max(n, retrieve_k) if (self.filter_fn is not None or self.rules) else n
+
+            import math
+
+            unique_uids: list[int] = []
+            seen_uids: set[int] = set()
+            for uid in user_ids:
+                if isinstance(uid, bool) or not isinstance(uid, (int, float, np.integer, np.floating)):
+                    return None
+                f_uid = float(uid)
+                if not math.isfinite(f_uid):
+                    return None
+                u_int = int(f_uid)
+                if u_int < 0 or u_int >= n_users or f_uid != u_int:
+                    return None
+                if u_int not in seen_uids:
+                    seen_uids.add(u_int)
+                    unique_uids.append(u_int)
+
+            uid_arr = np.asarray(unique_uids, dtype=np.uintp)
 
             from .. import _rusket as _rust  # type: ignore[attr-defined]
 
@@ -325,6 +348,7 @@ class Pipeline:
                 reranker_if,
                 n_reranker_items,
                 k_rerank,
+                uid_arr,
             )
 
             # Reshape flat arrays into per-user records
@@ -354,7 +378,8 @@ class Pipeline:
 
             # Apply filter if present (post Rust, per user)
             for uid in user_ids:
-                item_ids, scores = user_results.get(int(uid), ([], []))
+                raw_items, raw_scores = user_results.get(int(uid), ([], []))
+                item_ids, scores = list(raw_items), list(raw_scores)
 
                 # Apply Rules (per user fallback if Rust doesn't handle rules)
                 if self.rules and item_ids:
@@ -367,7 +392,9 @@ class Pipeline:
                     item_ids, scores = self.filter_fn(item_ids, scores)
 
                 # Re-sort and truncate to top-n if rules or filters modified the length
-                if len(item_ids) > n:
+                if n <= 0:
+                    item_ids, scores = [], []
+                elif len(item_ids) > n:
                     order = np.argsort(-np.array(scores))[:n]
                     item_ids = [item_ids[i] for i in order]
                     scores = [scores[i] for i in order]

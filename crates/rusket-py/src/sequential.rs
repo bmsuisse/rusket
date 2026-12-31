@@ -61,14 +61,18 @@ fn pool_and_topk(
         let mut query = vec![0.0f32; factors];
         let mut count = 0usize;
         let mut seen = AHashSet::new();
+        if exclude_seen {
+            for &item in seq {
+                if item > 0 && item <= max_item {
+                    seen.insert(item as i32);
+                }
+            }
+        }
         for &item in window {
             if item > 0 && item <= max_item {
                 let row = &item_emb[item * factors..(item + 1) * factors];
                 simd::axpy(1.0, row, &mut query);
                 count += 1;
-                if exclude_seen {
-                    seen.insert(item as i32);
-                }
             }
         }
         if let Some(tok) = extra_token
@@ -332,17 +336,29 @@ fn sequences_1based_to_0based(
     let mut ts_flat = timestamps.map(|_| Vec::new());
     indptr.push(0i64);
     for (u, seq) in seqs.iter().enumerate() {
+        let ts_u = match timestamps {
+            Some(ts_all) => {
+                let row = ts_all
+                    .get(u)
+                    .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
+                if row.len() != seq.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "timestamps[{u}] length {} must match sequences[{u}] length {}",
+                        row.len(),
+                        seq.len()
+                    )));
+                }
+                Some(row)
+            }
+            None => None,
+        };
         for (idx, &raw_item) in seq.iter().enumerate() {
             if raw_item == 0 || raw_item > n_items {
                 continue;
             }
             items.push((raw_item - 1) as i32);
-            if let (Some(ts_all), Some(flat)) = (timestamps, ts_flat.as_mut()) {
-                let ts_u = ts_all
-                    .get(u)
-                    .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
-                let val = ts_u.get(idx).copied().unwrap_or(0);
-                flat.push(val);
+            if let (Some(row), Some(flat)) = (ts_u, ts_flat.as_mut()) {
+                flat.push(row[idx]);
             }
         }
         indptr.push(items.len() as i64);

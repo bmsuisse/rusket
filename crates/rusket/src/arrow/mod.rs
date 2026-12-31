@@ -15,7 +15,11 @@ use crate::mining::FrequentItemsets;
 /// `(support: Float64, itemsets: List<UInt32>)`.
 pub fn frequent_itemsets_to_batch(fi: &FrequentItemsets) -> Result<RecordBatch> {
     let supports: Vec<f64> = fi.supports();
-    let offsets_i32: Vec<i32> = fi.offsets.iter().map(|&o| o as i32).collect();
+    let offsets_i32: Vec<i32> = fi
+        .offsets
+        .iter()
+        .map(|&o| i32::try_from(o).map_err(|_| Error::CapacityExceeded("Arrow ListArray offset overflows i32".into())))
+        .collect::<Result<Vec<_>>>()?;
     let offset_buf = OffsetBuffer::new(offsets_i32.into());
     let values = Arc::new(UInt32Array::from(fi.items.clone()));
     let item_field = Arc::new(Field::new("item", DataType::UInt32, false));
@@ -59,7 +63,12 @@ pub fn extract_triplets_from_batch(
         }
         match arr.data_type() {
             DataType::Int32 => Ok(Some(arr.as_primitive::<Int32Type>().value(i))),
-            DataType::Int64 => Ok(Some(arr.as_primitive::<Int64Type>().value(i) as i32)),
+            DataType::Int64 => {
+                let v = arr.as_primitive::<Int64Type>().value(i);
+                let idx =
+                    i32::try_from(v).map_err(|_| Error::InvalidIndex(format!("integer index {v} overflows i32")))?;
+                Ok(Some(idx))
+            }
             other => Err(Error::InvalidParameter(format!("unsupported integer dtype: {other}"))),
         }
     };

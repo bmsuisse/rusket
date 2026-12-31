@@ -17,8 +17,8 @@ fn single_example_loss_ext(
     y_end: Option<f32>,
 ) -> f32 {
     let cache = m.forward_cache(tokens, user_id, ctx_ids);
-    let h_last = &cache.h_states[tokens.len()];
     let d = m.factors;
+    let h_last = &cache.h_states[tokens.len() * d..(tokens.len() + 1) * d];
     let mut loss = 0.0f32;
     if let Some(tgt) = target {
         let mut logits: Vec<f32> = (0..m.n_items)
@@ -44,7 +44,7 @@ fn finite_difference_gradient_check_extended() {
     let d = 4;
     let n_items = 5;
     let n_aux = 2;
-    let mut m = Gru4RecModel::init_random(n_items, n_aux, 2, 2, &[2, 3], d, 8, true, 7);
+    let mut m = Gru4RecModel::init_random(n_items, n_aux, 2, 2, &[2, 3], d, 8, true, 7).unwrap();
     let aux0_tok = SPECIAL_TOKENS + n_items;
     let tokens = [BOS_TOKEN, aux0_tok, SPECIAL_TOKENS, SPECIAL_TOKENS + 2];
     let user_id = 1;
@@ -52,7 +52,7 @@ fn finite_difference_gradient_check_extended() {
 
     for (target, y_end) in [(Some(3usize), 0.0f32), (None, 1.0f32)] {
         let cache = m.forward_cache(&tokens, user_id, &ctx_ids);
-        let h_last = &cache.h_states[tokens.len()];
+        let h_last = &cache.h_states[tokens.len() * d..(tokens.len() + 1) * d];
         let mut grads = GruGrads::new(&m);
         let mut d_h = vec![0.0f32; d];
 
@@ -83,8 +83,21 @@ fn finite_difference_gradient_check_extended() {
         let mut tu = AHashSet::new();
         let mut tc = AHashSet::new();
         let mut te = vec![AHashSet::new(), AHashSet::new()];
-        m.backward_cache(
-            &tokens, user_id, &ctx_ids, &cache, &d_h, &mut grads, &mut ti, &mut tu, &mut tc, &mut te,
+        let mut d_h_prev = vec![0.0f32; d];
+        let mut d_x = vec![0.0f32; d];
+        m.backward_cache_with_scratch(
+            &tokens,
+            user_id,
+            &ctx_ids,
+            &cache,
+            &mut d_h,
+            &mut d_h_prev,
+            &mut d_x,
+            &mut grads,
+            &mut ti,
+            &mut tu,
+            &mut tc,
+            &mut te,
         );
 
         let eps = 1e-3f32;
@@ -177,7 +190,7 @@ fn aux_tokens_condition_predictions_and_never_leak() {
     let aux1 = n_items + 1;
     let seqs: Vec<Vec<usize>> = (0..10).flat_map(|_| [vec![aux0, 0, 1], vec![aux1, 2, 3]]).collect();
 
-    let init = Gru4RecModel::init_random(n_items, n_aux, 0, 0, &[], 12, 8, true, 13);
+    let init = Gru4RecModel::init_random(n_items, n_aux, 0, 0, &[], 12, 8, true, 13).unwrap();
     let model = Gru4Rec::new(12)
         .with_max_seq(8)
         .with_epochs(40)
@@ -285,7 +298,7 @@ fn multi_slot_contexts_converge_and_warm_start() {
     }
 
     // Reorder slots: new slot 0 <- prev slot 2, new slot 1 <- prev slot 0.
-    let mut next = Gru4RecModel::init_random(5, 2, 0, 2, &[3, 2], 12, 8, true, 99);
+    let mut next = Gru4RecModel::init_random(5, 2, 0, 2, &[3, 2], 12, 8, true, 99).unwrap();
     let slot_matches = vec![(0, 2, vec![(1, 2), (2, 1)]), (1, 0, vec![(3, 1)])];
     next.warm_start_from_full(&prev, &[(4, 0)], &[(1, 0)], &[], &slot_matches)
         .unwrap();
@@ -340,7 +353,7 @@ fn warm_start_transfers_matched_embeddings() {
         .fit(&seqs, 3, None, 0, None, 0, None)
         .unwrap();
 
-    let mut next = Gru4RecModel::init_random(5, 0, 1, 0, &[], 8, 32, true, 99);
+    let mut next = Gru4RecModel::init_random(5, 0, 1, 0, &[], 8, 32, true, 99).unwrap();
     next.warm_start_from(&prev, &[(2, 0), (4, 1)], &[], &[]).unwrap();
     let d = 8;
     assert_eq!(

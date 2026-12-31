@@ -172,16 +172,12 @@ impl Efim {
                 if item == cur_item {
                     cur_u += u;
                 } else {
-                    if cur_u > 0.0 {
-                        merged.push((cur_item, cur_u));
-                    }
+                    merged.push((cur_item, cur_u));
                     cur_item = item;
                     cur_u = u;
                 }
             }
-            if cur_u > 0.0 {
-                merged.push((cur_item, cur_u));
-            }
+            merged.push((cur_item, cur_u));
             if merged.is_empty() {
                 continue;
             }

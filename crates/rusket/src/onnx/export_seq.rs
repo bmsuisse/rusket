@@ -105,7 +105,7 @@ fn emit_gru4rec_eos_head(gb: &mut GraphBuilder, h_last: &str, model: &Gru4RecMod
 /// - Output projection uses only catalog rows `item_emb[SPECIAL_TOKENS..SPECIAL_TOKENS + n_items]`.
 ///
 /// Inputs:
-/// - `tokens: int64 [seq_len, batch]` (caller provides `[BOS=1, tok_0 + 3, ...]`)
+/// - `tokens: int64 [seq_len, batch]` (caller provides `[BOS=1, tok_0 + 3, ...]` truncated to the last `max_seq` items)
 /// - `sequence_lens: int32 [batch]`
 /// - `user_ids: int64 [batch]` (`0` for unknown)
 /// - `context_ids: int64 [batch]` when `n_context_slots == 1`, else `int64 [batch, n_context_slots]`
@@ -165,6 +165,7 @@ pub fn export_gru4rec_onnx(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8>)> {
     let n_items_s = n_items.to_string();
     let n_aux_s = n_aux.to_string();
     let d_s = d.to_string();
+    let max_seq_s = model.max_seq().to_string();
     let n_slots_s = n_slots.to_string();
     let has_eos_s = if model.has_eos_head() { "true" } else { "false" };
     Ok(gb.finish(&[
@@ -172,6 +173,7 @@ pub fn export_gru4rec_onnx(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8>)> {
         ("n_items", &n_items_s),
         ("n_aux_tokens", &n_aux_s),
         ("factors", &d_s),
+        ("max_seq", &max_seq_s),
         ("n_context_slots", &n_slots_s),
         ("has_eos_head", has_eos_s),
         ("quantization", "fp32"),
@@ -265,6 +267,7 @@ pub fn export_gru4rec_onnx_int8(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8
     let n_items_s = n_items.to_string();
     let n_aux_s = n_aux.to_string();
     let d_s = d.to_string();
+    let max_seq_s = model.max_seq().to_string();
     let n_slots_s = n_slots.to_string();
     let has_eos_s = if model.has_eos_head() { "true" } else { "false" };
     Ok(gb.finish(&[
@@ -272,6 +275,7 @@ pub fn export_gru4rec_onnx_int8(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8
         ("n_items", &n_items_s),
         ("n_aux_tokens", &n_aux_s),
         ("factors", &d_s),
+        ("max_seq", &max_seq_s),
         ("n_context_slots", &n_slots_s),
         ("has_eos_head", has_eos_s),
         ("quantization", "int8"),
@@ -422,6 +426,11 @@ fn emit_last_token_scores(
 /// Output: `scores: float32 [batch, n_items]`.
 #[cfg(feature = "sequential")]
 pub fn export_sasrec_onnx(model: &SasRecModel) -> Result<(Vec<u8>, Vec<u8>)> {
+    if model.max_time_steps() > 0 {
+        return Err(crate::error::Error::InvalidParameter(
+            "ONNX export does not yet support time_aware SASRec models (max_time_steps > 0).".into(),
+        ));
+    }
     let d = model.factors();
     let n_items = model.n_items();
     let max_seq = model.max_seq();

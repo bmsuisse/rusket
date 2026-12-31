@@ -1977,7 +1977,7 @@ Top-N recommendations for a user via Hybrid ALS + Semantic.
 ```python
 from rusket.recommenders.recommend import Recommender.recommend_for_user
 
-Recommender.recommend_for_user(user_id: 'int', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+Recommender.recommend_for_user(user_id: 'int | Any', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -2034,7 +2034,7 @@ Top-N recommendations for a user via Hybrid ALS + Semantic.
 ```python
 from rusket.recommenders.recommend import NextBestAction.recommend_for_user
 
-NextBestAction.recommend_for_user(user_id: 'int', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+NextBestAction.recommend_for_user(user_id: 'int | Any', n: 'int' = 5, alpha: 'float' = 0.5, target_item_for_semantic: 'int | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 **Parameters**
@@ -3093,7 +3093,7 @@ Supports:
 ```python
 from rusket.sequential.gru4rec import GRU4Rec
 
-GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, predict_end: 'bool' = True, target_event_type: 'Any' = None, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, seed: 'int' = 42, verbose: 'int' = 0, *, predict_end: 'bool' = True, target_event_type: 'Any' = None, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**

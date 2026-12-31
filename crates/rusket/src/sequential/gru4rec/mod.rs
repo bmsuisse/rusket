@@ -30,7 +30,7 @@ use crate::math::simd::{axpy, dot};
 use crate::progress::{NoopProgress, ProgressObserver};
 
 pub use model::Gru4RecModel;
-use optim::{GruGrads, GruOptState};
+use optim::{GruCache, GruGrads, GruOptState};
 pub use quantize::{Gru4RecInt8Weights, QuantizedMatrixI8};
 
 /// Padding token index (embedding row kept identically zero).
@@ -365,7 +365,7 @@ impl Gru4Rec {
             self.max_seq,
             self.predict_end,
             self.seed,
-        );
+        )?;
         if let Some(ws) = warm_start {
             model.warm_start_from_full(
                 ws.prev,
@@ -379,12 +379,11 @@ impl Gru4Rec {
         let n_vocab = n_items + n_aux_tokens;
         let mut examples: Vec<(usize, usize, TrainExampleKind)> = Vec::new();
         for (s_idx, seq) in sequences.iter().enumerate() {
-            if self.predict_end && !seq.is_empty() && seq[0] >= n_items {
-                examples.push((s_idx, 0, TrainExampleKind::EosOnly { is_end: false }));
-            }
             for (pos, &tok) in seq.iter().enumerate() {
                 if tok < n_items {
                     examples.push((s_idx, pos, TrainExampleKind::Target(tok)));
+                } else if self.predict_end {
+                    examples.push((s_idx, pos, TrainExampleKind::EosOnly { is_end: false }));
                 }
             }
             if self.predict_end && !seq.is_empty() {
@@ -405,7 +404,17 @@ impl Gru4Rec {
         let mut prev_users: Vec<usize> = Vec::new();
         let mut prev_contexts: Vec<usize> = Vec::new();
         let mut prev_extra: Vec<Vec<usize>> = (0..extra_slot_sizes.len()).map(|_| Vec::new()).collect();
+        let mut touched_items: AHashSet<usize> = AHashSet::new();
+        let mut touched_users: AHashSet<usize> = AHashSet::new();
+        let mut touched_contexts: AHashSet<usize> = AHashSet::new();
+        let mut touched_extra: Vec<AHashSet<usize>> = (0..extra_slot_sizes.len()).map(|_| AHashSet::new()).collect();
         let mut ctx_ids = vec![0usize; n_slots];
+        let mut cache = GruCache::new();
+        let mut tokens: Vec<usize> = Vec::with_capacity(self.max_seq + 1);
+        let mut d_h = vec![0.0f32; d];
+        let mut d_h_prev = vec![0.0f32; d];
+        let mut d_x = vec![0.0f32; d];
+        let mut logits: Vec<f32> = Vec::new();
 
         for epoch in 0..self.epochs {
             rng.shuffle(&mut examples);
@@ -419,12 +428,13 @@ impl Gru4Rec {
                 for pe in &mut prev_extra {
                     pe.clear();
                 }
-                let mut touched_items: AHashSet<usize> = AHashSet::new();
+                touched_items.clear();
                 let mut all_items_touched = false;
-                let mut touched_users: AHashSet<usize> = AHashSet::new();
-                let mut touched_contexts: AHashSet<usize> = AHashSet::new();
-                let mut touched_extra: Vec<AHashSet<usize>> =
-                    (0..extra_slot_sizes.len()).map(|_| AHashSet::new()).collect();
+                touched_users.clear();
+                touched_contexts.clear();
+                for te in &mut touched_extra {
+                    te.clear();
+                }
                 let mut batch_loss = 0.0f64;
 
                 let batch_candidates: Option<Vec<usize>> = if use_sampled {
@@ -456,7 +466,7 @@ impl Gru4Rec {
                     let start = pos.saturating_sub(self.max_seq);
 
                     // Build [BOS, tok_{start}, ..., tok_{pos-1}] with UNK dropout (covers target + aux tokens).
-                    let mut tokens: Vec<usize> = Vec::with_capacity(pos - start + 1);
+                    tokens.clear();
                     tokens.push(BOS_TOKEN);
                     for &it in &seq[start..pos] {
                         let tok =
@@ -495,13 +505,14 @@ impl Gru4Rec {
                         };
                     }
 
-                    let cache = model.forward_cache(&tokens, user_id, &ctx_ids);
-                    let h_last = &cache.h_states[tokens.len()];
+                    model.forward_cache_into(&tokens, user_id, &ctx_ids, &mut cache);
+                    let h_last_off = tokens.len() * d;
+                    let h_last = &cache.h_states[h_last_off..h_last_off + d];
 
-                    let mut d_h = vec![0.0f32; d];
+                    d_h.fill(0.0);
                     if let TrainExampleKind::Target(target_item) = kind {
                         if let Some(cands) = batch_candidates.as_ref() {
-                            let mut logits = Vec::with_capacity(cands.len());
+                            logits.clear();
                             let mut label_pos = 0usize;
                             for (ci, &item) in cands.iter().enumerate() {
                                 if item == target_item {
@@ -526,7 +537,7 @@ impl Gru4Rec {
                                 axpy(p, h_last, g_row);
                             }
                         } else {
-                            let mut logits = Vec::with_capacity(n_items);
+                            logits.clear();
                             for item in 0..n_items {
                                 let row = &model.item_emb[(item + SPECIAL_TOKENS) * d..(item + SPECIAL_TOKENS + 1) * d];
                                 logits.push(dot(h_last, row));
@@ -568,12 +579,14 @@ impl Gru4Rec {
                         axpy(dz, &model.w_eos, &mut d_h);
                     }
 
-                    model.backward_cache(
+                    model.backward_cache_with_scratch(
                         &tokens,
                         user_id,
                         &ctx_ids,
                         &cache,
-                        &d_h,
+                        &mut d_h,
+                        &mut d_h_prev,
+                        &mut d_x,
                         &mut grads,
                         &mut touched_items,
                         &mut touched_users,
@@ -623,11 +636,11 @@ impl Gru4Rec {
                     tbl[0..d].fill(0.0);
                 }
 
-                prev_items.extend(touched_items);
-                prev_users.extend(touched_users);
-                prev_contexts.extend(touched_contexts);
-                for (pe, te) in prev_extra.iter_mut().zip(touched_extra) {
-                    pe.extend(te);
+                prev_items.extend(touched_items.iter().copied());
+                prev_users.extend(touched_users.iter().copied());
+                prev_contexts.extend(touched_contexts.iter().copied());
+                for (pe, te) in prev_extra.iter_mut().zip(touched_extra.iter()) {
+                    pe.extend(te.iter().copied());
                 }
                 epoch_loss += batch_loss;
             }

@@ -106,13 +106,9 @@ class LightFM(ImplicitRecommender):
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
-        csr = (
-            sp.csr_matrix(interactions, dtype=np.float32)
-            if not sp.isspmatrix_csr(interactions)
-            else interactions.astype(np.float32)
-        )
-        csr.sum_duplicates()
-        csr.sort_indices()
+        from .._internal._validation import canonicalize_csr
+
+        csr = canonicalize_csr(interactions, dtype=np.float32)
         n_users, n_items = typing.cast(tuple[int, int], csr.shape)
 
         uf_ip = uf_ix = uf_dt = None
@@ -221,18 +217,38 @@ class LightFM(ImplicitRecommender):
         assert self._user_feature_embeddings is not None and self._user_feature_biases is not None
         assert self._item_factors is not None and self._item_biases is not None
 
-        idx = np.asarray(feature_indices, dtype=np.int64)
+        if n < 0:
+            raise ValueError(f"n must be >= 0, got {n}")
+        idx = np.asarray(feature_indices)
+        if idx.ndim != 1:
+            raise ValueError(f"feature_indices must be 1-D, got shape {idx.shape}")
+        if idx.size > 0 and not np.issubdtype(idx.dtype, np.integer):
+            raise ValueError("feature_indices must contain integer indices")
+        idx = idx.astype(np.int64, copy=False)
+        n_uf = self._user_feature_embeddings.shape[0]
+        if np.any(idx < 0) or np.any(idx >= n_uf):
+            raise ValueError(f"feature_indices out of bounds for n_user_features={n_uf}")
         vals = (
             np.ones(len(idx), dtype=np.float32)
             if feature_values is None
             else np.asarray(feature_values, dtype=np.float32)
         )
+        if vals.ndim != 1 or len(vals) != len(idx):
+            raise ValueError(f"feature_values shape {vals.shape} must match feature_indices length {len(idx)}")
+        if vals.size > 0 and not np.all(np.isfinite(vals)):
+            raise ValueError("feature_values must contain only finite values")
+        if n == 0 or self._n_items == 0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
         u_vec = (vals[:, None] * self._user_feature_embeddings[idx]).sum(axis=0)
         u_bias = float((vals * self._user_feature_biases[idx]).sum())
         scores = self._item_factors @ u_vec + self._item_biases + u_bias
-        k = min(n, self._n_items)
-        top = np.argpartition(scores, -k)[-k:]
-        top = top[np.argsort(-scores[top], kind="stable")]
+        finite = np.flatnonzero(np.isfinite(scores))
+        if finite.size == 0:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+        k = min(n, finite.size)
+        f_scores = scores[finite]
+        order = np.lexsort((finite, -f_scores))[:k]
+        top = finite[order]
         return top.astype(np.int32), scores[top].astype(np.float32)
 
     @property

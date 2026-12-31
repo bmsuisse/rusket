@@ -20,6 +20,7 @@ pub struct GraphBuilder {
     counter: usize,
     external_location: Option<String>,
     external_threshold: usize,
+    inline_bytes: usize,
     external_bytes: Vec<u8>,
 }
 
@@ -35,6 +36,7 @@ impl GraphBuilder {
             counter: 0,
             external_location: None,
             external_threshold: DEFAULT_EXTERNAL_THRESHOLD_BYTES,
+            inline_bytes: 0,
             external_bytes: Vec::new(),
         }
     }
@@ -90,7 +92,9 @@ impl GraphBuilder {
 
     fn add_raw_tensor(&mut self, name: &str, dtype: DataType, dims: &[i64], raw: &[u8]) {
         if let Some(ref loc) = self.external_location
-            && raw.len() >= self.external_threshold
+            && !raw.is_empty()
+            && (raw.len() >= self.external_threshold
+                || self.inline_bytes.saturating_add(raw.len()) > self.external_threshold)
         {
             let offset = self.external_bytes.len() as u64;
             let length = raw.len() as u64;
@@ -98,6 +102,7 @@ impl GraphBuilder {
             self.initializers
                 .push(encode_tensor_external(name, dtype, dims, loc, offset, length));
         } else {
+            self.inline_bytes = self.inline_bytes.saturating_add(raw.len());
             self.initializers.push(encode_tensor_inline(name, dtype, dims, raw));
         }
     }

@@ -141,7 +141,14 @@ pub fn read_int_column(col: &ArrayRef) -> PyResult<Vec<Option<i64>>> {
         DataType::UInt64 => {
             let a = col.as_primitive::<UInt64Type>();
             for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
+                if a.is_null(i) {
+                    out.push(None);
+                } else {
+                    let v = a.value(i);
+                    let iv = i64::try_from(v)
+                        .map_err(|_| PyValueError::new_err(format!("UInt64 value {v} exceeds i64::MAX")))?;
+                    out.push(Some(iv));
+                }
             }
         }
         DataType::UInt32 => {
@@ -187,6 +194,12 @@ fn read_float_column(col: &ArrayRef) -> PyResult<Vec<Option<f32>>> {
                 out.push(if a.is_null(i) { None } else { Some(a.value(i) as f32) });
             }
         }
+        DataType::UInt64 => {
+            let a = col.as_primitive::<UInt64Type>();
+            for i in 0..n {
+                out.push(if a.is_null(i) { None } else { Some(a.value(i) as f32) });
+            }
+        }
         _ => {
             for v in read_int_column(col)? {
                 out.push(v.map(|x| x as f32));
@@ -227,6 +240,16 @@ fn read_key_column(col: &ArrayRef) -> PyResult<Vec<Option<String>>> {
                     None
                 } else {
                     Some(a.value(i).to_owned())
+                });
+            }
+        }
+        DataType::UInt64 => {
+            let a = col.as_primitive::<UInt64Type>();
+            for i in 0..n {
+                out.push(if a.is_null(i) {
+                    None
+                } else {
+                    Some(a.value(i).to_string())
                 });
             }
         }

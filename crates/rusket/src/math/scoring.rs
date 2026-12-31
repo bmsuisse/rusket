@@ -174,6 +174,32 @@ pub fn score_users_tiled(
             item_factors.len()
         )));
     }
+    if let Some(ub) = biases.user
+        && ub.len() != n_users
+    {
+        return Err(Error::InvalidShape(format!(
+            "user_biases len {} != n_users ({n_users})",
+            ub.len()
+        )));
+    }
+    if let Some(ib) = biases.item
+        && ib.len() != n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "item_biases len {} != n_items ({n_items})",
+            ib.len()
+        )));
+    }
+    if let Some(indptr) = exclude_indptr
+        && exclude_indices.is_some()
+        && indptr.len() < n_users + 1
+    {
+        return Err(Error::InvalidShape(format!(
+            "exclude_indptr len {} < n_users + 1 ({})",
+            indptr.len(),
+            n_users + 1
+        )));
+    }
     if top_n == 0 || n_items == 0 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }

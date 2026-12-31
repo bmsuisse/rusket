@@ -12,7 +12,7 @@ use crate::math::scoring::cmp_score_desc;
 use crate::math::simd::dot;
 
 use super::optim::{GruCache, GruGrads};
-use super::quantize::{Gru4RecInt8Weights, predict_end_probability_int8, score_prefix_int8};
+use super::quantize::{Gru4RecInt8Weights, predict_end_probability_int8};
 use super::{BOS_TOKEN, ContextSlotMatch, SPECIAL_TOKENS, UNK_TOKEN};
 
 /// Fitted pure-Rust weight-tied GRU4Rec model.
@@ -75,28 +75,51 @@ impl Gru4RecModel {
         max_seq: usize,
         predict_end: bool,
         seed: u64,
-    ) -> Self {
-        let mut rng = XorShift64::new(seed);
+    ) -> Result<Self> {
         let d = factors;
+        let vocab_rows = n_items
+            .checked_add(n_aux_tokens)
+            .and_then(|v| v.checked_add(SPECIAL_TOKENS))
+            .ok_or_else(|| Error::InvalidParameter("item vocabulary size overflow".into()))?;
+        let item_len = vocab_rows
+            .checked_mul(d)
+            .ok_or_else(|| Error::InvalidParameter("item_emb size overflow".into()))?;
+        let user_len = n_users
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(d))
+            .ok_or_else(|| Error::InvalidParameter("user_emb size overflow".into()))?;
+        let ctx_len = n_contexts
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(d))
+            .ok_or_else(|| Error::InvalidParameter("context_emb size overflow".into()))?;
+        let d2 = d
+            .checked_mul(d)
+            .ok_or_else(|| Error::InvalidParameter("factors^2 overflow".into()))?;
+
+        let mut rng = XorShift64::new(seed);
         let emb_scale = 0.05f32;
         let gru_scale = (1.0 / (d as f32)).sqrt() * 0.5;
 
-        let mut item_emb = randn_vec((n_items + n_aux_tokens + SPECIAL_TOKENS) * d, emb_scale, rng.next_u64());
+        let mut item_emb = randn_vec(item_len, emb_scale, rng.next_u64());
         item_emb[0..d].fill(0.0); // PAD = 0
-        let mut user_emb = randn_vec((n_users + 1) * d, emb_scale, rng.next_u64());
+        let mut user_emb = randn_vec(user_len, emb_scale, rng.next_u64());
         user_emb[0..d].fill(0.0); // unknown user = 0
-        let context_emb = randn_vec((n_contexts + 1) * d, emb_scale, rng.next_u64());
+        let context_emb = randn_vec(ctx_len, emb_scale, rng.next_u64());
 
-        let w_ir = randn_vec(d * d, gru_scale, rng.next_u64());
-        let w_iz = randn_vec(d * d, gru_scale, rng.next_u64());
-        let w_in = randn_vec(d * d, gru_scale, rng.next_u64());
-        let w_hr = randn_vec(d * d, gru_scale, rng.next_u64());
-        let w_hz = randn_vec(d * d, gru_scale, rng.next_u64());
-        let w_hn = randn_vec(d * d, gru_scale, rng.next_u64());
+        let w_ir = randn_vec(d2, gru_scale, rng.next_u64());
+        let w_iz = randn_vec(d2, gru_scale, rng.next_u64());
+        let w_in = randn_vec(d2, gru_scale, rng.next_u64());
+        let w_hr = randn_vec(d2, gru_scale, rng.next_u64());
+        let w_hz = randn_vec(d2, gru_scale, rng.next_u64());
+        let w_hn = randn_vec(d2, gru_scale, rng.next_u64());
 
         let mut extra_context_embs = Vec::with_capacity(extra_n_contexts.len());
         for &nk in extra_n_contexts {
-            let mut tbl = randn_vec((nk + 1) * d, emb_scale, rng.next_u64());
+            let ek_len = nk
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(d))
+                .ok_or_else(|| Error::InvalidParameter("extra context_emb size overflow".into()))?;
+            let mut tbl = randn_vec(ek_len, emb_scale, rng.next_u64());
             tbl[0..d].fill(0.0);
             extra_context_embs.push(tbl);
         }
@@ -106,7 +129,7 @@ impl Gru4RecModel {
             Vec::new()
         };
 
-        Self {
+        Ok(Self {
             n_items,
             n_aux_tokens,
             n_users,
@@ -134,7 +157,7 @@ impl Gru4RecModel {
             w_eos,
             b_eos: 0.0,
             int8_weights: None,
-        }
+        })
     }
 
     /// Validate deserialized model dimensions and buffer lengths before inference.
@@ -336,7 +359,7 @@ impl Gru4RecModel {
         }
     }
 
-    pub(super) fn initial_hidden(&self, user: usize, contexts: &[usize]) -> Vec<f32> {
+    pub(super) fn fill_initial_hidden(&self, user: usize, contexts: &[usize], out: &mut [f32]) {
         let d = self.factors;
         let user_id = if user > 0 && user <= self.n_users { user } else { 0 };
         let c0_raw = contexts.first().copied().unwrap_or(0);
@@ -345,43 +368,39 @@ impl Gru4RecModel {
         } else {
             0
         };
-        let mut h0 = vec![0.0f32; d];
         let u_row = &self.user_emb[user_id * d..(user_id + 1) * d];
         let c0_row = &self.context_emb[c0_id * d..(c0_id + 1) * d];
         for j in 0..d {
-            h0[j] = u_row[j] + c0_row[j];
+            out[j] = u_row[j] + c0_row[j];
         }
         for (s, (&nk, tbl)) in self.extra_n_contexts.iter().zip(&self.extra_context_embs).enumerate() {
             let raw = contexts.get(s + 1).copied().unwrap_or(0);
             if raw > 0 && raw <= nk {
                 let row = &tbl[raw * d..(raw + 1) * d];
                 for j in 0..d {
-                    h0[j] += row[j];
+                    out[j] += row[j];
                 }
             }
         }
-        h0
     }
 
-    pub(super) fn forward_cache(&self, tokens: &[usize], user_id: usize, ctx_ids: &[usize]) -> GruCache {
+    pub(super) fn forward_cache_into(&self, tokens: &[usize], user_id: usize, ctx_ids: &[usize], cache: &mut GruCache) {
         let d = self.factors;
         let t_len = tokens.len();
-        let mut h_states = Vec::with_capacity(t_len + 1);
-        let mut r_gates = Vec::with_capacity(t_len);
-        let mut z_gates = Vec::with_capacity(t_len);
-        let mut n_gates = Vec::with_capacity(t_len);
-        let mut pre_n_h = Vec::with_capacity(t_len);
+        cache.resize(t_len, d);
+        self.fill_initial_hidden(user_id, ctx_ids, &mut cache.h_states[0..d]);
 
-        h_states.push(self.initial_hidden(user_id, ctx_ids));
-
-        for &tok in tokens {
+        for (t, &tok) in tokens.iter().enumerate() {
             let x = &self.item_emb[tok * d..(tok + 1) * d];
-            let h_prev = &h_states[h_states.len() - 1];
-            let mut r = vec![0.0f32; d];
-            let mut z = vec![0.0f32; d];
-            let mut n = vec![0.0f32; d];
-            let mut nh = vec![0.0f32; d];
-            let mut h_next = vec![0.0f32; d];
+            let h_off = t * d;
+            let h_next_off = (t + 1) * d;
+            let (h_prev_slice, h_tail) = cache.h_states.split_at_mut(h_next_off);
+            let h_prev = &h_prev_slice[h_off..h_next_off];
+            let h_next = &mut h_tail[0..d];
+            let r = &mut cache.r_gates[h_off..h_next_off];
+            let z = &mut cache.z_gates[h_off..h_next_off];
+            let n = &mut cache.n_gates[h_off..h_next_off];
+            let nh = &mut cache.pre_n_h[h_off..h_next_off];
 
             for j in 0..d {
                 let off = j * d;
@@ -401,31 +420,26 @@ impl Gru4RecModel {
                 n[j] = an.tanh();
                 h_next[j] = (1.0 - z[j]) * n[j] + z[j] * h_prev[j];
             }
-
-            r_gates.push(r);
-            z_gates.push(z);
-            n_gates.push(n);
-            pre_n_h.push(nh);
-            h_states.push(h_next);
-        }
-
-        GruCache {
-            h_states,
-            r_gates,
-            z_gates,
-            n_gates,
-            pre_n_h,
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn forward_cache(&self, tokens: &[usize], user_id: usize, ctx_ids: &[usize]) -> GruCache {
+        let mut cache = GruCache::new();
+        self.forward_cache_into(tokens, user_id, ctx_ids, &mut cache);
+        cache
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn backward_cache(
+    pub(super) fn backward_cache_with_scratch(
         &self,
         tokens: &[usize],
         user_id: usize,
         ctx_ids: &[usize],
         cache: &GruCache,
-        d_h_last: &[f32],
+        d_h: &mut [f32],
+        d_h_prev: &mut [f32],
+        d_x: &mut [f32],
         grads: &mut GruGrads,
         touched_items: &mut AHashSet<usize>,
         touched_users: &mut AHashSet<usize>,
@@ -433,20 +447,20 @@ impl Gru4RecModel {
         touched_extra_contexts: &mut [AHashSet<usize>],
     ) {
         let d = self.factors;
-        let mut d_h = d_h_last.to_vec();
 
         for t in (0..tokens.len()).rev() {
             let tok = tokens[t];
             touched_items.insert(tok);
             let x = &self.item_emb[tok * d..(tok + 1) * d];
-            let h_prev = &cache.h_states[t];
-            let r = &cache.r_gates[t];
-            let z = &cache.z_gates[t];
-            let n = &cache.n_gates[t];
-            let nh = &cache.pre_n_h[t];
+            let off_t = t * d;
+            let h_prev = &cache.h_states[off_t..off_t + d];
+            let r = &cache.r_gates[off_t..off_t + d];
+            let z = &cache.z_gates[off_t..off_t + d];
+            let n = &cache.n_gates[off_t..off_t + d];
+            let nh = &cache.pre_n_h[off_t..off_t + d];
 
-            let mut d_h_prev = vec![0.0f32; d];
-            let mut d_x = vec![0.0f32; d];
+            d_h_prev.fill(0.0);
+            d_x.fill(0.0);
 
             for j in 0..d {
                 let dh = d_h[j];
@@ -488,7 +502,7 @@ impl Gru4RecModel {
             for i in 0..d {
                 g_row[i] += d_x[i];
             }
-            d_h = d_h_prev;
+            d_h.copy_from_slice(d_h_prev);
         }
 
         if user_id > 0 && user_id <= self.n_users {
@@ -521,12 +535,20 @@ impl Gru4RecModel {
         }
     }
 
-    fn forward_last_multi(&self, prefix: &[usize], user: usize, contexts: &[usize]) -> Vec<f32> {
+    fn forward_last_multi_into(
+        &self,
+        prefix: &[usize],
+        user: usize,
+        contexts: &[usize],
+        h: &mut [f32],
+        h_next: &mut [f32],
+    ) {
         let d = self.factors;
-        let mut h = self.initial_hidden(user, contexts);
+        self.fill_initial_hidden(user, contexts, h);
         let n_vocab = self.n_items + self.n_aux_tokens;
         let start = prefix.len().saturating_sub(self.max_seq);
-        let mut h_next = vec![0.0f32; d];
+        let mut a = h;
+        let mut b = h_next;
         for step_idx in 0..=(prefix.len() - start) {
             let tok = if step_idx == 0 {
                 BOS_TOKEN
@@ -538,18 +560,24 @@ impl Gru4RecModel {
             for j in 0..d {
                 let off = j * d;
                 let r = sigmoid(
-                    dot(&self.w_ir[off..off + d], x) + self.b_ir[j] + dot(&self.w_hr[off..off + d], &h) + self.b_hr[j],
+                    dot(&self.w_ir[off..off + d], x) + self.b_ir[j] + dot(&self.w_hr[off..off + d], a) + self.b_hr[j],
                 );
                 let z = sigmoid(
-                    dot(&self.w_iz[off..off + d], x) + self.b_iz[j] + dot(&self.w_hz[off..off + d], &h) + self.b_hz[j],
+                    dot(&self.w_iz[off..off + d], x) + self.b_iz[j] + dot(&self.w_hz[off..off + d], a) + self.b_hz[j],
                 );
-                let pre_h = dot(&self.w_hn[off..off + d], &h) + self.b_hn[j];
+                let pre_h = dot(&self.w_hn[off..off + d], a) + self.b_hn[j];
                 let n = (dot(&self.w_in[off..off + d], x) + self.b_in[j] + r * pre_h).tanh();
-                h_next[j] = (1.0 - z) * n + z * h[j];
+                b[j] = (1.0 - z) * n + z * a[j];
             }
-            std::mem::swap(&mut h, &mut h_next);
+            std::mem::swap(&mut a, &mut b);
         }
-        h
+        // `a` holds the final state; if swapped an odd number of times, copy back into original `h`?
+        // Actually callers pass `h` and `h_next` via thread_local; let's just copy when needed via return flag.
+        let steps = prefix.len() - start + 1;
+        if steps % 2 == 1 {
+            // After odd swaps, `a` points to original `h_next` and `b` points to original `h`.
+            b.copy_from_slice(a);
+        }
     }
 
     /// Compute raw dot-product logits for all target items `0..n_items` with a single context slot.
@@ -559,21 +587,38 @@ impl Gru4RecModel {
         self.score_prefix_multi(prefix, user, &[context])
     }
 
+    /// Compute raw dot-product logits for all target items `0..n_items` with multi-slot contexts
+    /// into caller-provided `out` (length `n_items`).
+    pub fn score_prefix_multi_into(&self, prefix: &[usize], user: usize, contexts: &[usize], out: &mut [f32]) {
+        assert_eq!(out.len(), self.n_items, "score_prefix_multi_into: output len mismatch");
+        if let Some(ref q) = self.int8_weights {
+            super::quantize::score_prefix_int8_into(self, q, prefix, user, contexts, out);
+            return;
+        }
+        let d = self.factors;
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let (h, h_next) = &mut *buf;
+            h.resize(d, 0.0);
+            h_next.resize(d, 0.0);
+            self.forward_last_multi_into(prefix, user, contexts, h, h_next);
+            for (item, score_out) in out.iter_mut().enumerate() {
+                let row = &self.item_emb[(item + SPECIAL_TOKENS) * d..(item + SPECIAL_TOKENS + 1) * d];
+                *score_out = dot(h, row);
+            }
+        });
+    }
+
     /// Compute raw dot-product logits for all target items `0..n_items` with multi-slot contexts.
     ///
     /// Auxiliary tokens (`>= n_items`) condition the hidden state but are never scored.
     pub fn score_prefix_multi(&self, prefix: &[usize], user: usize, contexts: &[usize]) -> Vec<f32> {
-        if let Some(ref q) = self.int8_weights {
-            return score_prefix_int8(self, q, prefix, user, contexts);
-        }
-        let h = self.forward_last_multi(prefix, user, contexts);
-        let d = self.factors;
-        let mut scores = Vec::with_capacity(self.n_items);
-        for item in 0..self.n_items {
-            let row = &self.item_emb[(item + SPECIAL_TOKENS) * d..(item + SPECIAL_TOKENS + 1) * d];
-            scores.push(dot(&h, row));
-        }
-        scores
+        let mut out = vec![0.0f32; self.n_items];
+        self.score_prefix_multi_into(prefix, user, contexts, &mut out);
+        out
     }
 
     /// Recommend top-`k` `(item_id, score)` pairs for a single prefix and context slot.
@@ -693,8 +738,18 @@ impl Gru4RecModel {
         if let Some(ref q) = self.int8_weights {
             return predict_end_probability_int8(self, q, prefix, user, contexts);
         }
-        let h = self.forward_last_multi(prefix, user, contexts);
-        sigmoid(dot(&h, &self.w_eos) + self.b_eos)
+        let d = self.factors;
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let (h, h_next) = &mut *buf;
+            h.resize(d, 0.0);
+            h_next.resize(d, 0.0);
+            self.forward_last_multi_into(prefix, user, contexts, h, h_next);
+            sigmoid(dot(h, &self.w_eos) + self.b_eos)
+        })
     }
 
     /// Predict sequence termination probabilities in `[0.0, 1.0]` for a batch of prefixes.

@@ -127,6 +127,12 @@ pub fn onnx_export_sansa(
     diag_inv: PyReadonlyArray1<'_, f32>,
 ) -> PyResult<()> {
     let n_items = diag_inv.shape()[0];
+    if w1.shape() != [n_items, n_items] {
+        return Err(PyValueError::new_err("w1 must have shape (n_items, n_items)"));
+    }
+    if w2.shape() != [n_items, n_items] {
+        return Err(PyValueError::new_err("w2 must have shape (n_items, n_items)"));
+    }
     let w1_s = slice2(&w1, "w1")?;
     let w2_s = slice2(&w2, "w2")?;
     let d_s = slice1(&diag_inv, "diag_inv")?;
@@ -151,11 +157,21 @@ pub fn onnx_export_gfcf(
     let n_items = item_norm.shape()[0];
     let d_s = slice1(&item_norm, "item_norm")?;
     let (a_s, n_users) = match a_norm_dense.as_ref() {
-        Some(a) => (Some(slice2(a, "a_norm_dense")?), a.shape()[0]),
+        Some(a) => {
+            if a.shape()[1] != n_items {
+                return Err(PyValueError::new_err("a_norm_dense must have shape (n_users, n_items)"));
+            }
+            (Some(slice2(a, "a_norm_dense")?), a.shape()[0])
+        }
         None => (None, 0),
     };
     let (vk_s, n_factors) = match v_k.as_ref() {
-        Some(vk) => (Some(slice2(vk, "v_k")?), vk.shape()[1]),
+        Some(vk) => {
+            if vk.shape()[0] != n_items {
+                return Err(PyValueError::new_err("v_k must have shape (n_items, n_factors)"));
+            }
+            (Some(slice2(vk, "v_k")?), vk.shape()[1])
+        }
         None => (None, 0),
     };
     let ext_loc = external_name(path);
@@ -175,6 +191,9 @@ pub fn onnx_export_fm(
     v: PyReadonlyArray2<'_, f32>,
 ) -> PyResult<()> {
     let n_features = w.shape()[0];
+    if v.shape()[0] != n_features {
+        return Err(PyValueError::new_err("v must have shape (n_features, k)"));
+    }
     let k = v.shape()[1];
     let w_s = slice1(&w, "w")?;
     let v_s = slice2(&v, "v")?;
@@ -197,6 +216,15 @@ pub fn onnx_export_fpmc(
     let n_users = v_ui.shape()[0];
     let factors = v_ui.shape()[1];
     let n_items = v_iu.shape()[0];
+    if v_iu.shape() != [n_items, factors] {
+        return Err(PyValueError::new_err("v_iu must have shape (n_items, factors)"));
+    }
+    if v_il.shape() != [n_items, factors] {
+        return Err(PyValueError::new_err("v_il must have shape (n_items, factors)"));
+    }
+    if v_li.shape() != [n_items, factors] {
+        return Err(PyValueError::new_err("v_li must have shape (n_items, factors)"));
+    }
     let vui_s = slice2(&v_ui, "v_ui")?;
     let viu_s = slice2(&v_iu, "v_iu")?;
     let vil_s = slice2(&v_il, "v_il")?;

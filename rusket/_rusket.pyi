@@ -853,7 +853,7 @@ def metrics_batch(
 def leave_one_out(
     user_ids: list[int],
     item_ids: list[int],
-    timestamps: list[float] | None = None,
+    timestamps: list[int] | list[float] | None = None,
     seed: int = 42,
 ) -> tuple[list[int], list[int]]: ...
 def train_test_split(
@@ -1012,9 +1012,9 @@ class Gru4RecModel:
         k: int,
         users: list[int] | None = None,
         contexts: list[int] | None = None,
-        multi_contexts: list[list[int]] | None = None,
         exclude_seen: bool = False,
         active_items: list[int] | None = None,
+        multi_contexts: list[list[int]] | None = None,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]: ...
     def score_batch(
         self,

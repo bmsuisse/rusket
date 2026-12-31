@@ -194,11 +194,13 @@ impl LightFm {
         let inter_view = owned_canon.as_ref().map(|m| m.as_view()).unwrap_or(*interactions);
 
         let mut positives: Vec<(usize, usize)> = Vec::with_capacity(inter_view.nnz());
-        for u in 0..n_users {
+        let mut pos_by_user: Vec<Vec<i32>> = vec![Vec::new(); n_users];
+        for (u, u_pos) in pos_by_user.iter_mut().enumerate() {
             let (cols, vals) = inter_view.row(u)?;
             for (&i, &v) in cols.iter().zip(vals.iter()) {
                 if v > 0.0 {
                     positives.push((u, i as usize));
+                    u_pos.push(i);
                 }
             }
         }
@@ -224,7 +226,7 @@ impl LightFm {
                 rng.shuffle(&mut positives);
 
                 for &(u, pos_item) in &positives {
-                    let (pos_cols, _) = inter_view.row(u)?;
+                    let pos_cols = pos_by_user[u].as_slice();
                     if pos_cols.len() >= n_items {
                         continue;
                     }
@@ -651,12 +653,40 @@ fn apply_pairwise_step(
     adagrad_update(
         uf_idx, uf_val, grad_u, 0.0, user_emb, user_bias, grad_sq_u, grad_sq_ub, k, lr, u_alpha,
     );
-    adagrad_update(
-        pi_idx, pi_val, grad_i, -coeff, item_emb, item_bias, grad_sq_i, grad_sq_ib, k, lr, i_alpha,
-    );
-    adagrad_update(
-        ni_idx, ni_val, grad_j, coeff, item_emb, item_bias, grad_sq_i, grad_sq_ib, k, lr, i_alpha,
-    );
+    // Aggregate positive (-coeff * u_rep) and negative (+coeff * u_rep) item-feature weights
+    // per feature ID using thread-local scratch so shared features receive a single exact AdaGrad update.
+    thread_local! {
+        static AGG_FEATS: std::cell::RefCell<ahash::AHashMap<i32, f32>> =
+            std::cell::RefCell::new(ahash::AHashMap::new());
+    }
+    AGG_FEATS.with(|cell| {
+        let mut agg_item_feats = cell.borrow_mut();
+        agg_item_feats.clear();
+        for (&f, &v) in pi_idx.iter().zip(pi_val.iter()) {
+            *agg_item_feats.entry(f).or_insert(0.0) -= v;
+        }
+        for (&f, &v) in ni_idx.iter().zip(ni_val.iter()) {
+            *agg_item_feats.entry(f).or_insert(0.0) += v;
+        }
+        for (&f, &net_v) in agg_item_feats.iter() {
+            if net_v == 0.0 && i_alpha == 0.0 {
+                continue;
+            }
+            let fi = f as usize;
+            let base = fi * k;
+            for (d, &gr) in grad_j.iter().enumerate().take(k) {
+                let idx = base + d;
+                let g = gr * net_v + i_alpha * item_emb[idx];
+                grad_sq_i[idx] += g * g;
+                item_emb[idx] -= (lr / grad_sq_i[idx].sqrt()) * g;
+            }
+            if coeff != 0.0 || i_alpha != 0.0 {
+                let gb = coeff * net_v + i_alpha * item_bias[fi];
+                grad_sq_ib[fi] += gb * gb;
+                item_bias[fi] -= (lr / grad_sq_ib[fi].sqrt()) * gb;
+            }
+        }
+    });
 }
 
 /// Apply an L2-regularized AdaGrad update to all features active in a sparse row.

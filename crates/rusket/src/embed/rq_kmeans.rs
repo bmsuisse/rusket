@@ -134,7 +134,7 @@ impl RqKMeans {
 
             for _ in 0..self.max_iter.max(1) {
                 let c_norms = compute_row_norms_sq(&centroids, eff_k, dim);
-                let next = assign_all(&residuals, n_samples, dim, &centroids, &c_norms);
+                let next = assign_all(&residuals, n_samples, dim, &centroids, &c_norms, !self.projected);
                 let changed = next != assignments;
                 assignments = next;
                 update_centroids(
@@ -152,7 +152,7 @@ impl RqKMeans {
             }
 
             let c_norms = compute_row_norms_sq(&centroids, eff_k, dim);
-            assignments = assign_all(&residuals, n_samples, dim, &centroids, &c_norms);
+            assignments = assign_all(&residuals, n_samples, dim, &centroids, &c_norms, !self.projected);
 
             if self.projected {
                 let (mut num, mut den) = (0.0f64, 0.0f64);
@@ -209,6 +209,7 @@ impl RqKMeans {
 /// Fitted RQ-KMeans / PRQ-KMeans model for encoding and decoding Semantic IDs.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RqKMeansModelRaw"))]
 pub struct RqKMeansModel {
     n_levels: usize,
     codebook_size: usize,
@@ -220,7 +221,79 @@ pub struct RqKMeansModel {
     codebooks: Vec<Vec<f32>>,
 }
 
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RqKMeansModelRaw {
+    n_levels: usize,
+    codebook_size: usize,
+    dim: usize,
+    projected: bool,
+    global_mean: Vec<f32>,
+    #[serde(default)]
+    level_scales: Vec<f32>,
+    codebooks: Vec<Vec<f32>>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RqKMeansModelRaw> for RqKMeansModel {
+    type Error = String;
+
+    fn try_from(raw: RqKMeansModelRaw) -> std::result::Result<Self, Self::Error> {
+        let model = Self {
+            n_levels: raw.n_levels,
+            codebook_size: raw.codebook_size,
+            dim: raw.dim,
+            projected: raw.projected,
+            global_mean: raw.global_mean,
+            level_scales: raw.level_scales,
+            codebooks: raw.codebooks,
+        };
+        model.validate()?;
+        Ok(model)
+    }
+}
+
 impl RqKMeansModel {
+    /// Validate deserialized dimensions and codebook buffers.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.n_levels == 0 || self.codebook_size == 0 || self.dim == 0 {
+            return Err("RqKMeansModel n_levels, codebook_size, and dim must be > 0".into());
+        }
+        if self.global_mean.len() != self.dim {
+            return Err(format!(
+                "RqKMeansModel global_mean len {} != dim ({})",
+                self.global_mean.len(),
+                self.dim
+            ));
+        }
+        if self.codebooks.len() != self.n_levels {
+            return Err(format!(
+                "RqKMeansModel codebooks len {} != n_levels ({})",
+                self.codebooks.len(),
+                self.n_levels
+            ));
+        }
+        let cb_len = self
+            .codebook_size
+            .checked_mul(self.dim)
+            .ok_or("RqKMeansModel codebook size overflow")?;
+        for (l, cb) in self.codebooks.iter().enumerate() {
+            if cb.len() != cb_len {
+                return Err(format!(
+                    "RqKMeansModel codebooks[{l}] len {} != expected {cb_len}",
+                    cb.len()
+                ));
+            }
+        }
+        if !self.level_scales.is_empty() && self.level_scales.len() != self.n_levels {
+            return Err(format!(
+                "RqKMeansModel level_scales len {} != n_levels ({})",
+                self.level_scales.len(),
+                self.n_levels
+            ));
+        }
+        Ok(())
+    }
     /// Encode row-major `embeddings` `(n_samples, dim)` into codes `(n_samples, n_levels)`.
     pub fn encode(&self, embeddings: &[f32], n_samples: usize) -> Result<Vec<i32>> {
         check_len(embeddings.len(), n_samples, self.dim, "embeddings")?;
@@ -243,7 +316,7 @@ impl RqKMeansModel {
         for level in 0..self.n_levels {
             let cb = &self.codebooks[level];
             let cb_norms = compute_row_norms_sq(cb, self.codebook_size, self.dim);
-            let assigns = assign_all(&residuals, n_samples, self.dim, cb, &cb_norms);
+            let assigns = assign_all(&residuals, n_samples, self.dim, cb, &cb_norms, !self.projected);
             for (i, &c_idx) in assigns.iter().enumerate() {
                 codes[i * self.n_levels + level] = c_idx as i32;
                 let c = &cb[c_idx * self.dim..(c_idx + 1) * self.dim];
@@ -400,10 +473,15 @@ fn compute_row_norms_sq(mat: &[f32], rows: usize, dim: usize) -> Vec<f32> {
 }
 
 #[inline]
-fn nearest_centroid(x: &[f32], centroids: &[f32], centroid_norms: &[f32], dim: usize) -> usize {
+fn nearest_centroid(x: &[f32], centroids: &[f32], centroid_norms: &[f32], dim: usize, exact: bool) -> usize {
     let (mut best_idx, mut best_score) = (0usize, f32::INFINITY);
     for (c_idx, &c_norm) in centroid_norms.iter().enumerate() {
-        let score = c_norm - 2.0 * dot(x, &centroids[c_idx * dim..(c_idx + 1) * dim]);
+        let c = &centroids[c_idx * dim..(c_idx + 1) * dim];
+        let score = if exact {
+            sq_euclidean(x, c)
+        } else {
+            c_norm - 2.0 * dot(x, c)
+        };
         if score < best_score {
             best_score = score;
             best_idx = c_idx;
@@ -412,18 +490,18 @@ fn nearest_centroid(x: &[f32], centroids: &[f32], centroid_norms: &[f32], dim: u
     best_idx
 }
 
-fn assign_all(data: &[f32], n: usize, dim: usize, centroids: &[f32], c_norms: &[f32]) -> Vec<usize> {
+fn assign_all(data: &[f32], n: usize, dim: usize, centroids: &[f32], c_norms: &[f32], exact: bool) -> Vec<usize> {
     #[cfg(feature = "parallel")]
     {
         (0..n)
             .into_par_iter()
-            .map(|i| nearest_centroid(&data[i * dim..(i + 1) * dim], centroids, c_norms, dim))
+            .map(|i| nearest_centroid(&data[i * dim..(i + 1) * dim], centroids, c_norms, dim, exact))
             .collect()
     }
     #[cfg(not(feature = "parallel"))]
     {
         (0..n)
-            .map(|i| nearest_centroid(&data[i * dim..(i + 1) * dim], centroids, c_norms, dim))
+            .map(|i| nearest_centroid(&data[i * dim..(i + 1) * dim], centroids, c_norms, dim, exact))
             .collect()
     }
 }

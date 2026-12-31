@@ -394,6 +394,7 @@ impl CoVisitation {
 /// Fitted sparse top-`K` Co-Visitation Matrix recommender.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "CoVisitationModelRaw"))]
 pub struct CoVisitationModel {
     n_items: usize,
     indptr: Vec<i64>,
@@ -407,6 +408,45 @@ pub struct CoVisitationModel {
     recency_half_life: f64,
     #[cfg_attr(feature = "serde", serde(default))]
     event_weights: Vec<(u8, u8, f32)>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct CoVisitationModelRaw {
+    n_items: usize,
+    indptr: Vec<i64>,
+    indices: Vec<i32>,
+    data: Vec<f32>,
+    #[serde(default)]
+    time_decay: TimeDecay,
+    #[serde(default = "default_tau")]
+    time_decay_tau: f64,
+    #[serde(default)]
+    recency_half_life: f64,
+    #[serde(default)]
+    event_weights: Vec<(u8, u8, f32)>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<CoVisitationModelRaw> for CoVisitationModel {
+    type Error = String;
+
+    fn try_from(raw: CoVisitationModelRaw) -> std::result::Result<Self, Self::Error> {
+        let model = Self {
+            n_items: raw.n_items,
+            indptr: raw.indptr,
+            indices: raw.indices,
+            data: raw.data,
+            time_decay: raw.time_decay,
+            time_decay_tau: raw.time_decay_tau,
+            recency_half_life: raw.recency_half_life,
+            event_weights: raw.event_weights,
+        };
+        model
+            .validate()
+            .map_err(|e| format!("invalid CoVisitationModel state: {e}"))?;
+        Ok(model)
+    }
 }
 
 #[cfg(feature = "serde")]

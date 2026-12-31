@@ -307,6 +307,13 @@ pub fn association_rules_inner(
     return_metrics: Vec<String>,
 ) -> PyResult<(Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<Vec<f64>>)> {
     let _ = num_itemsets;
+    if itemsets.len() != supports.len() {
+        return Err(PyValueError::new_err(format!(
+            "itemsets length {} != supports length {}",
+            itemsets.len(),
+            supports.len()
+        )));
+    }
     let rule_set = py
         .detach(|| {
             let pairs: Vec<(&[u32], f64)> = itemsets
@@ -394,22 +401,25 @@ pub fn prefixspan_mine_py<'py>(
 pub fn hupm_mine_py(
     py: Python<'_>,
     items_list: Vec<Vec<u32>>,
-    utils_list: Vec<Vec<f32>>,
-    min_utility: f32,
+    utils_list: Vec<Vec<f64>>,
+    min_utility: f64,
     max_len: Option<usize>,
-) -> PyResult<(Vec<f32>, Vec<Vec<u32>>)> {
+) -> PyResult<(Vec<f64>, Vec<Vec<u32>>)> {
+    if items_list.len() != utils_list.len() {
+        return Err(PyValueError::new_err(format!(
+            "items_list length {} != utils_list length {}",
+            items_list.len(),
+            utils_list.len()
+        )));
+    }
     let res = py
         .detach(|| {
-            let utils_f64: Vec<Vec<f64>> = utils_list
-                .into_iter()
-                .map(|row| row.into_iter().map(|v| v as f64).collect())
-                .collect();
             let txns: Vec<(&[u32], &[f64])> = items_list
                 .iter()
-                .zip(utils_f64.iter())
+                .zip(utils_list.iter())
                 .map(|(it, ut)| (it.as_slice(), ut.as_slice()))
                 .collect();
-            Efim::new(min_utility as f64).max_len(max_len).mine(&txns)
+            Efim::new(min_utility).max_len(max_len).mine(&txns)
         })
         .map_err(|e| {
             let msg = e.to_string();
@@ -423,7 +433,7 @@ pub fn hupm_mine_py(
     let mut utilities = Vec::with_capacity(res.len());
     let mut itemsets = Vec::with_capacity(res.len());
     for (u, s) in res.iter() {
-        utilities.push(u as f32);
+        utilities.push(u);
         itemsets.push(s.to_vec());
     }
     Ok((utilities, itemsets))

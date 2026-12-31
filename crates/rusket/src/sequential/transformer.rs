@@ -223,6 +223,20 @@ impl SparseEmbAdam {
         }
     }
 
+    /// Materialize any pending lazy decoupled weight decay on `row` before a forward read.
+    #[inline]
+    pub fn materialize_row(&mut self, param: &mut [f32], row: usize) {
+        let prev = self.row_decay[row];
+        if prev != self.cum_decay && prev > 0.0 {
+            let decay = (self.cum_decay / prev) as f32;
+            self.row_decay[row] = self.cum_decay;
+            let off = row * self.d;
+            for v in &mut param[off..off + self.d] {
+                *v *= decay;
+            }
+        }
+    }
+
     /// Apply lazy decoupled weight decay and Adam update to all touched rows, then zero their grads.
     pub fn step_touched(&mut self, param: &mut [f32], grads: &mut [f32], opt: &AdamW, lr: f32) {
         let d = self.d;

@@ -68,19 +68,70 @@ pub fn metrics_batch<'py>(
     ))
 }
 
+#[derive(FromPyObject)]
+pub enum Timestamps {
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+}
+
+fn leave_one_out_f64(user_ids: &[i32], timestamps: &[f64]) -> rusket::Result<Vec<bool>> {
+    let n = user_ids.len();
+    if timestamps.len() != n {
+        return Err(rusket::Error::InvalidShape(format!(
+            "timestamps length {} does not match user_ids length {n}",
+            timestamps.len()
+        )));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut user_interactions: ahash::AHashMap<i32, Vec<usize>> = ahash::AHashMap::new();
+    let mut user_order: Vec<i32> = Vec::new();
+    for (i, &u) in user_ids.iter().enumerate() {
+        let entry = user_interactions.entry(u).or_insert_with(|| {
+            user_order.push(u);
+            Vec::new()
+        });
+        entry.push(i);
+    }
+    let mut is_test = vec![false; n];
+    for uid in user_order {
+        let Some(indices) = user_interactions.get(&uid) else {
+            continue;
+        };
+        if indices.len() <= 1 {
+            continue;
+        }
+        let mut max_idx = indices[0];
+        let mut max_t = timestamps[max_idx];
+        for &idx in &indices[1..] {
+            let t = timestamps[idx];
+            if t.is_finite() && (!max_t.is_finite() || t > max_t) {
+                max_t = t;
+                max_idx = idx;
+            }
+        }
+        is_test[max_idx] = true;
+    }
+    Ok(is_test)
+}
+
 #[pyfunction]
 #[pyo3(signature = (user_ids, item_ids, timestamps=None, seed=42))]
 pub fn leave_one_out(
     py: Python<'_>,
     user_ids: Vec<i32>,
     item_ids: Vec<i32>,
-    timestamps: Option<Vec<f64>>,
+    timestamps: Option<Timestamps>,
     seed: u64,
 ) -> PyResult<(Vec<usize>, Vec<usize>)> {
     let _ = item_ids;
-    let ts_i64: Option<Vec<i64>> = timestamps.map(|v| v.into_iter().map(|x| x as i64).collect());
     let mask = py
-        .detach(|| core_loo(&user_ids, ts_i64.as_deref(), seed))
+        .detach(|| match timestamps.as_ref() {
+            Some(Timestamps::Int(v)) => core_loo(&user_ids, Some(v.as_slice()), seed),
+            Some(Timestamps::Float(v)) => leave_one_out_f64(&user_ids, v.as_slice()),
+            None => core_loo(&user_ids, None, seed),
+        })
         .into_py_result()?;
     let mut train_idx = Vec::new();
     let mut test_idx = Vec::new();
@@ -215,8 +266,8 @@ pub fn pipeline_batch_recommend<'py>(
                 &retrievers,
                 n_users,
                 uids,
-                retrieve_k,
                 top_k,
+                retrieve_k,
                 strategy,
                 Some(excl_ip),
                 Some(excl_ix),
@@ -238,6 +289,48 @@ struct ExtraParams {
     eals_iters: usize,
     anderson_m: usize,
     k_layers: usize,
+    popularity_weighting: String,
+}
+
+fn compute_item_pop_weights(train: &CsrView<'_>, mode: &str) -> rusket::Result<Option<Vec<f32>>> {
+    if mode == "none" || mode.is_empty() {
+        return Ok(None);
+    }
+    let n_items = train.n_cols();
+    let mut col_sums = vec![0.0f64; n_items];
+    for &idx in train.indices() {
+        if idx >= 0 && (idx as usize) < n_items {
+            col_sums[idx as usize] += 1.0;
+        }
+    }
+    let total = col_sums.iter().sum::<f64>().max(1.0);
+    for c in &mut col_sums {
+        *c /= total;
+    }
+    let mut weights: Vec<f32> = match mode {
+        "sqrt" => col_sums.into_iter().map(|c| c.sqrt() as f32).collect(),
+        "log" => {
+            let n_f = n_items as f64;
+            let mut w: Vec<f32> = col_sums.into_iter().map(|c| (c * n_f).ln_1p() as f32).collect();
+            let max_w = w.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+            for v in &mut w {
+                *v /= max_w;
+            }
+            w
+        }
+        "linear" => col_sums.into_iter().map(|c| c as f32).collect(),
+        other => {
+            return Err(rusket::Error::InvalidParameter(format!(
+                "Unknown popularity_weighting: '{other}'. Must be one of: 'none', 'sqrt', 'log', 'linear'."
+            )));
+        }
+    };
+    for v in &mut weights {
+        if *v < 1e-6 {
+            *v = 1e-6;
+        }
+    }
+    Ok(Some(weights))
 }
 
 fn fit_cv_model(
@@ -249,7 +342,7 @@ fn fit_cv_model(
 ) -> rusket::Result<FittedFactors> {
     match kind {
         "als" => {
-            let m = Als::new()
+            let mut builder = Als::new()
                 .factors(cfg.factors)
                 .regularization(cfg.regularization)
                 .alpha(cfg.alpha)
@@ -259,8 +352,13 @@ fn fit_cv_model(
                 .eals_iters(extra.eals_iters)
                 .anderson_m(extra.anderson_m)
                 .use_biases(cfg.use_biases)
-                .seed(seed)
-                .fit(train)?;
+                .seed(seed);
+            if extra.solver == AlsSolver::Eals
+                && let Some(ipw) = compute_item_pop_weights(train, &extra.popularity_weighting)?
+            {
+                builder = builder.item_pop_weights(ipw);
+            }
+            let m = builder.fit(train)?;
             Ok(FittedFactors {
                 user_factors: m.user_factors,
                 item_factors: m.item_factors,
@@ -422,7 +520,7 @@ pub fn cross_validate_generic(
     fold_seed: u64,
     verbose: bool,
 ) -> PyResult<CvPyOutput> {
-    let _ = (popularity_weighting_list, verbose);
+    let _ = verbose;
     let primary = CvMetric::parse(&metric).into_py_result()?;
     let n_cfg = factors_list.len();
     let mut configs = Vec::with_capacity(n_cfg);
@@ -451,6 +549,10 @@ pub fn cross_validate_generic(
             eals_iters: *eals_iters_list.get(idx).unwrap_or(&1),
             anderson_m: *anderson_m_list.get(idx).unwrap_or(&0),
             k_layers: *k_layers_list.get(idx).unwrap_or(&3),
+            popularity_weighting: popularity_weighting_list
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| "none".to_owned()),
         });
     }
     let res = py

@@ -29,9 +29,25 @@ fn als_model_from_slices(
     global_bias: f32,
     user_biases: Option<&[f32]>,
     item_biases: Option<&[f32]>,
-) -> AlsModel {
+) -> PyResult<AlsModel> {
+    if let Some(ub) = user_biases
+        && ub.len() != n_users
+    {
+        return Err(PyValueError::new_err(format!(
+            "user_biases length {} != n_users ({n_users})",
+            ub.len()
+        )));
+    }
+    if let Some(ib) = item_biases
+        && ib.len() != n_items
+    {
+        return Err(PyValueError::new_err(format!(
+            "item_biases length {} != n_items ({n_items})",
+            ib.len()
+        )));
+    }
     let use_biases = user_biases.is_some() || item_biases.is_some() || global_bias != 0.0;
-    AlsModel {
+    Ok(AlsModel {
         user_factors: uf.to_vec(),
         item_factors: itf.to_vec(),
         n_users,
@@ -41,7 +57,7 @@ fn als_model_from_slices(
         user_biases: user_biases.map(|b| b.to_vec()).unwrap_or_else(|| vec![0.0; n_users]),
         item_biases: item_biases.map(|b| b.to_vec()).unwrap_or_else(|| vec![0.0; n_items]),
         use_biases,
-    }
+    })
 }
 
 fn sorted_exclude_row(
@@ -161,7 +177,7 @@ pub fn als_recommend_items<'py>(
     let itf = slice2(&item_factors, "item_factors")?;
     let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
     let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib);
+    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib)?;
     let excl = sorted_exclude_row(exclude_indptr.as_ref(), exclude_indices.as_ref(), user_id)?;
     let (ids, scores) = py
         .detach(|| model.recommend_items(user_id, n, excl.as_deref()))
@@ -187,7 +203,7 @@ pub fn als_recommend_users<'py>(
     let itf = slice2(&item_factors, "item_factors")?;
     let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
     let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib);
+    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib)?;
     let (ids, scores) = py.detach(|| model.recommend_users(item_id, n)).into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
@@ -222,7 +238,7 @@ pub fn als_recalculate_user<'py>(
         .as_ref()
         .map(|w| slice1(w, "item_pop_weights").map(|s| s.to_vec()))
         .transpose()?;
-    let model = als_model_from_slices(&[], itf, 0, n_items, k, 0.0, None, None);
+    let model = als_model_from_slices(&[], itf, 0, n_items, k, 0.0, None, None)?;
     let cfg = AlsConfig {
         factors: k,
         regularization,
@@ -276,7 +292,7 @@ pub fn als_recommend_all<'py>(
         }
         _ => None,
     };
-    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib);
+    let model = als_model_from_slices(uf, itf, n_users, n_items, k, global_bias, ub, ib)?;
     let (u, i, s) = py
         .detach(|| model.recommend_all(n, excl_view.as_ref()))
         .into_py_result()?;
@@ -352,7 +368,18 @@ pub fn ease_fit<'py>(
         n_items,
     )
     .into_py_result()?;
-    let prior_slice = content_prior.as_ref().map(|p| slice2(p, "content_prior")).transpose()?;
+    let prior_slice = match content_prior.as_ref() {
+        Some(p) => {
+            if p.shape() != [n_items, n_items] {
+                return Err(PyValueError::new_err(format!(
+                    "content_prior shape {:?} != ({n_items}, {n_items})",
+                    p.shape()
+                )));
+            }
+            Some(slice2(p, "content_prior")?)
+        }
+        None => None,
+    };
     let model = py
         .detach(|| {
             let builder = Ease::new().regularization(regularization).diag_max(diag_max);
@@ -392,12 +419,8 @@ pub fn ease_recommend_items<'py>(
     .into_py_result()?;
     let (u_ix, u_d) = view.row(user_id).into_py_result()?;
     let excl = sorted_exclude_row(Some(&exclude_indptr), Some(&exclude_indices), user_id)?;
-    let model = EaseModel {
-        weights: w.to_vec(),
-        n_items,
-    };
     let (ids, scores) = py
-        .detach(|| model.recommend_items(u_ix, u_d, n, excl.as_deref()))
+        .detach(|| EaseModel::recommend_items_slice(w, n_items, u_ix, u_d, n, excl.as_deref()))
         .into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
@@ -936,7 +959,8 @@ pub fn svdpp_recommend_users<'py>(
     interact_indptr: PyReadonlyArray1<'py, i64>,
     interact_indices: PyReadonlyArray1<'py, i32>,
 ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
-    let _ = (interact_indptr, interact_indices);
+    let ip = slice1(&interact_indptr, "interact_indptr")?;
+    let ix = slice1(&interact_indices, "interact_indices")?;
     let ub = slice1(&user_biases, "user_biases")?;
     let ib = slice1(&item_biases, "item_biases")?;
     let uf = slice1(&user_factors, "user_factors")?;
@@ -944,28 +968,58 @@ pub fn svdpp_recommend_users<'py>(
     let yf = slice1(&y_factors, "y_factors")?;
     let n_users = ub.len();
     let n_items = ib.len();
-    let k = if n_users > 0 { uf.len() / n_users } else { 0 };
-    let model = SvdPpModel {
-        global_mean,
-        user_biases: ub.to_vec(),
-        item_biases: ib.to_vec(),
-        user_factors: uf.to_vec(),
-        item_factors: itf.to_vec(),
-        y_factors: yf.to_vec(),
-        n_users,
-        n_items,
-        factors: k,
-    };
+    if item_id >= n_items {
+        return Err(PyValueError::new_err(format!(
+            "item_id {item_id} out of bounds for n_items={n_items}"
+        )));
+    }
+    if ip.len() < n_users + 1 {
+        return Err(PyValueError::new_err("interact_indptr length must be >= n_users + 1"));
+    }
+    if n_users == 0 {
+        return Ok((Vec::<i32>::new().into_pyarray(py), Vec::<f32>::new().into_pyarray(py)));
+    }
+    let k = uf.len() / n_users;
+    if uf.len() != n_users * k || itf.len() != n_items * k || yf.len() != n_items * k {
+        return Err(PyValueError::new_err("SVD++ factor buffer length mismatch"));
+    }
     let (ids, scores) = py
-        .detach(|| {
+        .detach(|| -> rusket::Result<(Vec<i32>, Vec<f32>)> {
+            let mut eff_users = uf.to_vec();
+            for u in 0..n_users {
+                let s = usize::try_from(ip[u])
+                    .map_err(|_| rusket::Error::InvalidIndex(format!("negative interact_indptr[{u}]")))?;
+                let e = usize::try_from(ip[u + 1])
+                    .map_err(|_| rusket::Error::InvalidIndex(format!("negative interact_indptr[{}]", u + 1)))?;
+                if s > e || e > ix.len() {
+                    return Err(rusket::Error::InvalidShape(format!(
+                        "invalid interact_indptr slice [{s}..{e}] for indices len {}",
+                        ix.len()
+                    )));
+                }
+                if s < e {
+                    let hist = &ix[s..e];
+                    let norm = 1.0 / (hist.len() as f32).sqrt();
+                    let u_row = &mut eff_users[u * k..(u + 1) * k];
+                    for &j_raw in hist {
+                        if j_raw < 0 || (j_raw as usize) >= n_items {
+                            return Err(rusket::Error::InvalidIndex(format!(
+                                "interaction item index {j_raw} out of bounds for n_items={n_items}"
+                            )));
+                        }
+                        let j = j_raw as usize;
+                        rusket::math::simd::axpy(norm, &yf[j * k..(j + 1) * k], u_row);
+                    }
+                }
+            }
             top_k_for_vector(
-                &model.item_factors[item_id * k..(item_id + 1) * k],
-                &model.user_factors,
+                &itf[item_id * k..(item_id + 1) * k],
+                &eff_users,
                 n_users,
                 k,
-                model.global_mean,
-                model.item_biases[item_id],
-                Some(&model.user_biases),
+                global_mean,
+                ib[item_id],
+                Some(ub),
                 None,
                 n,
             )
@@ -1131,7 +1185,7 @@ pub fn lightgcn_fit<'py>(
     seed: u64,
     verbose: bool,
 ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f32>>)> {
-    let _ = (i_indptr, i_indices, ssl_weight, verbose);
+    let _ = (i_indptr, i_indices, verbose);
     let ip = slice1(&u_indptr, "u_indptr")?;
     let ix = slice1(&u_indices, "u_indices")?;
     let ones = vec![1.0f32; ix.len()];
@@ -1147,6 +1201,7 @@ pub fn lightgcn_fit<'py>(
                 .seed(seed)
                 .ssl_ratio(ssl_ratio)
                 .ssl_temp(ssl_temp)
+                .ssl_weight(ssl_weight)
                 .fit(&view)
         })
         .into_py_result()?;

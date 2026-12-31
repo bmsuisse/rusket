@@ -387,7 +387,11 @@ def _export_weaviate_multi(
             client.collections.delete(collection_name)
         except Exception:
             pass
-    col = client.collections.create(name=collection_name)
+        col = client.collections.create(name=collection_name)
+    elif client.collections.exists(collection_name):
+        col = client.collections.get(collection_name)
+    else:
+        col = client.collections.create(name=collection_name)
     with col.batch.dynamic() as batch:
         for i in range(n):
             props = payloads[i] if payloads and i < len(payloads) else {}
@@ -673,7 +677,11 @@ def _export_weaviate(
                 client.collections.delete(collection_name)
             except Exception:
                 pass
-        col = client.collections.create(name=collection_name)
+            col = client.collections.create(name=collection_name)
+        elif client.collections.exists(collection_name):
+            col = client.collections.get(collection_name)
+        else:
+            col = client.collections.create(name=collection_name)
         with col.batch.dynamic() as batch:
             for i in range(n):
                 props = payloads[i] if payloads and i < len(payloads) else {}

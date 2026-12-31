@@ -184,15 +184,17 @@ fn spmm(csr: &CsrView<'_>, mat: &Mat<f64>) -> Mat<f64> {
     let ix = csr.indices();
     let dt = csr.data();
 
-    for r in 0..n_rows {
-        let s = ip[r] as usize;
-        let e = ip[r + 1] as usize;
-        for pos in s..e {
-            let c = ix[pos] as usize;
-            let v = dt[pos] as f64;
-            for j in 0..n_cols {
-                out[(r, j)] += v * mat[(c, j)];
+    for j in 0..n_cols {
+        let out_col = out.col_as_slice_mut(j);
+        let mat_col = mat.col_as_slice(j);
+        for (r, out_cell) in out_col.iter_mut().enumerate() {
+            let s = ip[r] as usize;
+            let e = ip[r + 1] as usize;
+            let mut acc = 0.0f64;
+            for pos in s..e {
+                acc += (dt[pos] as f64) * mat_col[ix[pos] as usize];
             }
+            *out_cell = acc;
         }
     }
     out
@@ -316,30 +318,68 @@ impl GfcfModel {
         if self.alpha > 0.0 {
             let a_v = self.a_norm.as_view();
             let at_v = self.a_norm_t.as_view();
-            let mut h = vec![0.0f32; self.n_users];
-            let mut touched_u: Vec<usize> = Vec::new();
-            let mut seen_u = vec![false; self.n_users];
-
-            for &(i, val) in &x_tilde {
-                let (users, weights) = at_v.row(i)?;
-                for (&u_raw, &w) in users.iter().zip(weights.iter()) {
-                    let u = u_raw as usize;
-                    if !seen_u[u] {
-                        seen_u[u] = true;
-                        touched_u.push(u);
-                    }
-                    h[u] += val * w;
-                }
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<bool>, Vec<usize>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
             }
-
             let alpha = self.alpha;
-            for u in touched_u {
-                let hu = h[u] * alpha;
-                let (items, weights) = a_v.row(u)?;
-                for (&j_raw, &w) in items.iter().zip(weights.iter()) {
-                    scores[j_raw as usize] += hu * w;
+            SCRATCH.with(|cell| -> Result<()> {
+                struct ScratchGuard<'a>(&'a mut (Vec<f32>, Vec<bool>, Vec<usize>));
+                impl Drop for ScratchGuard<'_> {
+                    fn drop(&mut self) {
+                        let (h, seen_u, touched_u) = &mut *self.0;
+                        for u in touched_u.drain(..) {
+                            h[u] = 0.0;
+                            seen_u[u] = false;
+                        }
+                    }
                 }
-            }
+
+                let mut buf = cell.borrow_mut();
+                let guard = ScratchGuard(&mut buf);
+                let (h, seen_u, touched_u) = &mut *guard.0;
+                if h.len() < self.n_users {
+                    h.resize(self.n_users, 0.0);
+                    seen_u.resize(self.n_users, false);
+                }
+                touched_u.clear();
+
+                for &(i, val) in &x_tilde {
+                    let (users, weights) = at_v.row(i)?;
+                    for (&u_raw, &w) in users.iter().zip(weights.iter()) {
+                        let u = u_raw as usize;
+                        if u >= self.n_users {
+                            return Err(Error::InvalidIndex(format!(
+                                "user index {u} out of bounds for n_users={}",
+                                self.n_users
+                            )));
+                        }
+                        if !seen_u[u] {
+                            seen_u[u] = true;
+                            touched_u.push(u);
+                        }
+                        h[u] += val * w;
+                    }
+                }
+
+                for u in touched_u.drain(..) {
+                    let hu = h[u] * alpha;
+                    h[u] = 0.0;
+                    seen_u[u] = false;
+                    let (items, weights) = a_v.row(u)?;
+                    for (&j_raw, &w) in items.iter().zip(weights.iter()) {
+                        let j = j_raw as usize;
+                        if j >= self.n_items {
+                            return Err(Error::InvalidIndex(format!(
+                                "item index {j} out of bounds for n_items={}",
+                                self.n_items
+                            )));
+                        }
+                        scores[j] += hu * w;
+                    }
+                }
+                Ok(())
+            })?;
         }
 
         // 2. Ideal low-pass filter: (1 - alpha) * (x_tilde * V_k * V_k^T).

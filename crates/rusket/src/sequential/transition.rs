@@ -687,6 +687,19 @@ impl NextItemTransitionModel {
         if self.reached_by_len.len() != self.ended_by_len.len() {
             return Err("NextItemTransitionModel length hazard table mismatch".into());
         }
+        if self.ctx_reached_by_len.len() != self.ctx_ended_by_len.len() {
+            return Err("NextItemTransitionModel context hazard map key count mismatch".into());
+        }
+        for (&ctx, reached) in &self.ctx_reached_by_len {
+            let Some(ended) = self.ctx_ended_by_len.get(&ctx) else {
+                return Err(format!(
+                    "NextItemTransitionModel missing ctx_ended_by_len for context {ctx}"
+                ));
+            };
+            if reached.len() != ended.len() {
+                return Err(format!("NextItemTransitionModel context {ctx} hazard length mismatch"));
+            }
+        }
         if !self.distance_decay.is_finite() || !self.first_item_weight.is_finite() || !self.user_weight.is_finite() {
             return Err("NextItemTransitionModel contains non-finite hyperparameters".into());
         }
@@ -705,6 +718,54 @@ impl NextItemTransitionModel {
             for &(dst, w) in targets {
                 if dst >= self.n_items || !w.is_finite() {
                     return Err(format!("invalid transition target ({dst}, {w})"));
+                }
+            }
+        }
+        for (&(first, last), targets) in &self.first_links {
+            if first >= self.n_items || last >= self.n_items {
+                return Err("first_links key item out of bounds".into());
+            }
+            for &(dst, w) in targets {
+                if dst >= self.n_items || !w.is_finite() {
+                    return Err(format!("invalid first_link target ({dst}, {w})"));
+                }
+            }
+        }
+        for (&ctx, entries) in &self.context_prior_top {
+            for &(dst, w) in entries {
+                if dst >= self.n_items || !w.is_finite() {
+                    return Err(format!("invalid context_prior_top entry for ctx={ctx}: ({dst}, {w})"));
+                }
+            }
+        }
+        for (&ctx, priors) in &self.context_priors {
+            for (&dst, &w) in priors {
+                if dst >= self.n_items || !w.is_finite() {
+                    return Err(format!("invalid context_priors entry for ctx={ctx}: ({dst}, {w})"));
+                }
+            }
+        }
+        for (&(u, ctx), entries) in &self.user_prior_dist {
+            for &(dst, w) in entries {
+                if dst >= self.n_items || !w.is_finite() {
+                    return Err(format!("invalid user_prior_dist entry for ({u}, {ctx}): ({dst}, {w})"));
+                }
+            }
+        }
+        for tier in &self.profile_tiers {
+            for (k, items) in &tier.rankings {
+                if items.iter().any(|&i| i >= self.n_items) {
+                    return Err(format!("profile tier key {k:?} contains out-of-bounds item"));
+                }
+            }
+        }
+        for bp in &self.boost_profiles {
+            if !bp.weight.is_finite() {
+                return Err(format!("boost profile has non-finite weight {}", bp.weight));
+            }
+            for (k, items) in &bp.rankings {
+                if items.iter().any(|&i| i >= self.n_items) {
+                    return Err(format!("boost profile key {k:?} contains out-of-bounds item"));
                 }
             }
         }

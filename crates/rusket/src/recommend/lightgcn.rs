@@ -405,6 +405,12 @@ impl LightGcn {
         if !(0.0..1.0).contains(&self.ssl_ratio) {
             return Err(Error::InvalidParameter("ssl_ratio must be in [0.0, 1.0)".into()));
         }
+        if !self.ssl_weight.is_finite() || self.ssl_weight < 0.0 {
+            return Err(Error::InvalidParameter("ssl_weight must be finite and >= 0".into()));
+        }
+        if !self.ssl_temp.is_finite() || self.ssl_temp <= 0.0 {
+            return Err(Error::InvalidParameter("ssl_temp must be finite and > 0".into()));
+        }
 
         // Ensure canonical sorted rows for exact binary_search negative checks.
         let canon_owned: Option<CsrMatrix> = if interactions.is_canonical() {
@@ -630,6 +636,11 @@ impl LightGcn {
 
         // Run final propagation and return propagated embeddings!
         let (final_u, final_i) = propagate(&e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
+        if final_u.iter().any(|v| !v.is_finite()) || final_i.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NumericalFailure(
+                "LightGcn produced non-finite final embeddings".into(),
+            ));
+        }
 
         Ok(LightGcnModel {
             user_embeddings: final_u,

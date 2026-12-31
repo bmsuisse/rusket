@@ -158,7 +158,7 @@ fn build_sparse_gram_lower(
     let xtv = xt.as_view();
 
     let build_row = |i: usize| -> Vec<(usize, f64)> {
-        let mut acc: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+        let mut acc: ahash::AHashMap<usize, f64> = ahash::AHashMap::new();
         acc.insert(i, lam);
 
         let rs = xtv.indptr()[i] as usize;
@@ -304,7 +304,7 @@ fn refine_inverse_lower(
 
     for _ in 0..steps {
         let compute_row = |i: usize| -> Vec<(usize, f64)> {
-            let mut acc: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+            let mut acc: ahash::AHashMap<usize, f64> = ahash::AHashMap::new();
             // Compute row i of (I - L * M).
             acc.insert(i, 1.0);
 
@@ -320,22 +320,21 @@ fn refine_inverse_lower(
                 }
             }
 
-            // Multiply residual by D^{-1}[i] and add M[i, :].
+            // Multiply residual by D^{-1}[i] and fold M[i, :] directly into acc (single map).
             let scale = d_inv[i];
-            let mut next_map: std::collections::HashMap<usize, f64> =
-                std::collections::HashMap::with_capacity(acc.len() + m_rows[i].len());
-            for &(j, m_ij) in &m_rows[i] {
-                next_map.insert(j, m_ij);
+            acc.retain(|&j, _| j <= i);
+            for v in acc.values_mut() {
+                *v *= scale;
             }
-            for (j, r_ij) in acc {
+            for &(j, m_ij) in &m_rows[i] {
                 if j <= i {
-                    *next_map.entry(j).or_insert(0.0) += scale * r_ij;
+                    *acc.entry(j).or_insert(0.0) += m_ij;
                 }
             }
 
             // Always preserve diagonal entry and cap off-diagonals.
-            let diag_val = *next_map.get(&i).unwrap_or(&scale);
-            let mut off: Vec<(usize, f64)> = next_map
+            let diag_val = *acc.get(&i).unwrap_or(&scale);
+            let mut off: Vec<(usize, f64)> = acc
                 .into_iter()
                 .filter(|&(j, v)| j < i && v != 0.0 && v.is_finite())
                 .collect();

@@ -195,6 +195,23 @@ pub fn pipeline_batch_recommend(
                 rr.k_factors
             )));
         }
+        if let Some(ub) = rr.biases.user
+            && ub.len() != n_users
+        {
+            return Err(Error::InvalidShape(format!(
+                "reranker user_biases len {} != n_users ({n_users})",
+                ub.len()
+            )));
+        }
+        if let Some(ib) = rr.biases.item
+            && ib.len() != rr.n_items
+        {
+            return Err(Error::InvalidShape(format!(
+                "reranker item_biases len {} != n_items ({})",
+                ib.len(),
+                rr.n_items
+            )));
+        }
     }
 
     if top_k == 0 || retrieve_k == 0 || n_users == 0 {
@@ -230,13 +247,22 @@ pub fn pipeline_batch_recommend(
         });
     }
 
-    // Build position lookup: user_id -> index in target_users (supports duplicate-free slice).
+    // Deduplicate target users while preserving requested positions so score_users_tiled
+    // runs once per unique user and duplicate requests still receive their results.
     let mut user_pos: AHashMap<usize, usize> = AHashMap::with_capacity(target_users.len());
-    for (pos, &u) in target_users.iter().enumerate() {
-        user_pos.insert(u, pos);
+    let mut unique_users: Vec<usize> = Vec::with_capacity(target_users.len());
+    let mut target_to_unique: Vec<usize> = Vec::with_capacity(target_users.len());
+    for &u in target_users {
+        let upos = *user_pos.entry(u).or_insert_with(|| {
+            let idx = unique_users.len();
+            unique_users.push(u);
+            idx
+        });
+        target_to_unique.push(upos);
     }
 
-    // Stage 1: Tiled top-k retrieval per retriever, grouped by target user position.
+    // Stage 1: Tiled top-k retrieval per retriever, grouped by unique target user position.
+    let n_unique = unique_users.len();
     let n_targets = target_users.len();
     let n_retrievers = retrievers.len();
     let mut per_retriever: Vec<Vec<Vec<(i32, f32)>>> = Vec::with_capacity(n_retrievers);
@@ -250,11 +276,11 @@ pub fn pipeline_batch_recommend(
             ret.biases,
             exclude_indptr,
             exclude_indices,
-            Some(target_users),
+            Some(&unique_users),
             retrieve_k,
             budget_bytes,
         )?;
-        let mut grouped: Vec<Vec<(i32, f32)>> = vec![Vec::new(); n_targets];
+        let mut grouped: Vec<Vec<(i32, f32)>> = vec![Vec::new(); n_unique];
         for ((u, i), s) in u_out.into_iter().zip(i_out).zip(s_out) {
             if let Some(&pos) = user_pos.get(&(u as usize)) {
                 grouped[pos].push((i, s));
@@ -266,11 +292,12 @@ pub fn pipeline_batch_recommend(
     // Stage 2 + 3: Merge (borrowing slices — zero redundant clones) + optional rerank.
     let finish_user = |pos: usize| -> Vec<(i32, i32, f32)> {
         let uid = target_users[pos];
+        let upos = target_to_unique[pos];
         let merged_buf: Vec<(i32, f32)>;
         let merged_slice: &[(i32, f32)] = if n_retrievers == 1 {
-            &per_retriever[0][pos]
+            &per_retriever[0][upos]
         } else {
-            let refs: Vec<&[(i32, f32)]> = per_retriever.iter().map(|r| r[pos].as_slice()).collect();
+            let refs: Vec<&[(i32, f32)]> = per_retriever.iter().map(|r| r[upos].as_slice()).collect();
             merged_buf = merge_candidates(&refs, merge_strategy);
             &merged_buf
         };

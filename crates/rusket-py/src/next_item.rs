@@ -23,8 +23,18 @@ fn pack_batch<'py>(
     k: usize,
 ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
     let n = batch.len();
-    let mut ids = vec![-1i64; n * k];
-    let mut scores = vec![f32::NEG_INFINITY; n * k];
+    let total = n
+        .checked_mul(k)
+        .ok_or_else(|| PyValueError::new_err(format!("output shape ({n}, {k}) overflows usize")))?;
+    let mut ids: Vec<i64> = Vec::new();
+    let mut scores: Vec<f32> = Vec::new();
+    ids.try_reserve_exact(total)
+        .map_err(|_| PyValueError::new_err(format!("cannot allocate output buffer of shape ({n}, {k})")))?;
+    scores
+        .try_reserve_exact(total)
+        .map_err(|_| PyValueError::new_err(format!("cannot allocate output buffer of shape ({n}, {k})")))?;
+    ids.resize(total, -1i64);
+    scores.resize(total, f32::NEG_INFINITY);
     for (row_idx, row) in batch.into_iter().enumerate() {
         for (rank, (id, s)) in row.into_iter().take(k).enumerate() {
             ids[row_idx * k + rank] = id as i64;
@@ -51,7 +61,7 @@ pub struct PyGru4RecModel {
 #[pymethods]
 impl PyGru4RecModel {
     /// Recommend top-`k` 0-based target item IDs and scores for each prefix sequence.
-    #[pyo3(signature = (prefixes, k, users = None, contexts = None, multi_contexts = None, exclude_seen = false, active_items = None))]
+    #[pyo3(signature = (prefixes, k, users = None, contexts = None, exclude_seen = false, active_items = None, multi_contexts = None))]
     pub fn recommend_batch<'py>(
         &self,
         py: Python<'py>,
@@ -59,9 +69,9 @@ impl PyGru4RecModel {
         k: usize,
         users: Option<Vec<usize>>,
         contexts: Option<Vec<usize>>,
-        multi_contexts: Option<Vec<Vec<usize>>>,
         exclude_seen: bool,
         active_items: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
     ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
         let active_set: Option<AHashSet<usize>> = active_items.map(|v| v.into_iter().collect());
         let batch = py.detach(|| {
@@ -101,15 +111,16 @@ impl PyGru4RecModel {
         let n = prefixes.len();
         let n_items = self.inner.n_items();
         let flat = py.detach(|| {
-            let mut out = Vec::with_capacity(n * n_items);
+            let mut out = vec![0.0f32; n * n_items];
             for (idx, p) in prefixes.iter().enumerate() {
                 let u = users.as_deref().and_then(|us| us.get(idx).copied()).unwrap_or(0);
+                let row_out = &mut out[idx * n_items..(idx + 1) * n_items];
                 if let Some(ref mc) = multi_contexts {
                     let c = mc.get(idx).map(Vec::as_slice).unwrap_or(&[]);
-                    out.extend_from_slice(&self.inner.score_prefix_multi(p, u, c));
+                    self.inner.score_prefix_multi_into(p, u, c, row_out);
                 } else {
                     let c = contexts.as_deref().and_then(|cs| cs.get(idx).copied()).unwrap_or(0);
-                    out.extend_from_slice(&self.inner.score_prefix(p, u, c));
+                    self.inner.score_prefix_multi_into(p, u, &[c], row_out);
                 }
             }
             out

@@ -153,6 +153,8 @@ def export_onnx(
 
     # 9. FPMC (MF + 1-step Markov chain)
     if cls_name == "FPMC":
+        if getattr(model, "time_aware", False) and getattr(model, "_vtime", None) is not None:
+            raise ValueError("ONNX export does not yet support time_aware=True FPMC models.")
         _rust.onnx_export_fpmc(
             out_str,
             np.ascontiguousarray(model._vu, dtype=np.float32),
@@ -282,6 +284,7 @@ class OnnxSession:
             else:
                 elig = np.arange(n_items, dtype=np.int64)
 
+            elig = elig[np.isfinite(row[elig])]
             take = min(k, len(elig))
             if take == 0:
                 row_ids_list.append(np.empty(0, dtype=np.int64))
@@ -289,16 +292,9 @@ class OnnxSession:
                 continue
 
             elig_scores = row[elig]
-            if take < len(elig):
-                part = np.argpartition(elig_scores, -take)[-take:]
-                cand_ids = np.sort(elig[part])
-                cand_scores = row[cand_ids]
-            else:
-                cand_ids = elig
-                cand_scores = elig_scores
-            order = np.argsort(-cand_scores, kind="stable")
-            row_ids_list.append(cand_ids[order])
-            row_scores_list.append(cand_scores[order])
+            order = np.lexsort((elig, -elig_scores))[:take]
+            row_ids_list.append(elig[order])
+            row_scores_list.append(elig_scores[order])
 
         max_take = max((len(ids) for ids in row_ids_list), default=0)
         out_ids = np.full((n_rows, max_take), -1, dtype=np.int64)

@@ -302,6 +302,7 @@ impl Bert4Rec {
                 // Build input embeddings for masked sequence.
                 let mut h = vec![0.0_f32; seq_len * d];
                 for (pos, &tok) in masked_seq.iter().enumerate() {
+                    item_state.materialize_row(&mut model.item_emb, tok);
                     let rev_pos = seq_len - 1 - pos;
                     for f in 0..d {
                         h[pos * d + f] = model.item_emb[tok * d + f] + model.pos_emb[rev_pos * d + f];
@@ -344,9 +345,11 @@ impl Bert4Rec {
 
                     let repr = &out_h[pos * d..(pos + 1) * d];
                     let pos_off = target_pos * d;
+                    item_state.materialize_row(&mut model.item_emb, target_pos);
                     let s_pos = dot(repr, &model.item_emb[pos_off..pos_off + d]);
                     for &neg in &neg_ids {
                         let neg_off = neg * d;
+                        item_state.materialize_row(&mut model.item_emb, neg);
                         neg_logits.push(dot(repr, &model.item_emb[neg_off..neg_off + d]));
                     }
 
@@ -390,6 +393,7 @@ impl Bert4Rec {
 
                 // Scatter gradients into item_emb (including [MASK] row) and pos_emb.
                 for (pos, &tok) in masked_seq.iter().enumerate() {
+                    item_state.materialize_row(&mut model.item_emb, tok);
                     let rev_pos = seq_len - 1 - pos;
                     let dh_row = &d_h[pos * d..(pos + 1) * d];
                     item_state.mark_touched(tok);
@@ -601,6 +605,9 @@ impl Bert4RecModel {
 
         let mut h = vec![0.0_f32; seq_len * d];
         for (pos, &token) in cut.iter().enumerate() {
+            if token > self.n_items {
+                continue;
+            }
             let rev_pos = seq_len - 1 - pos;
             for f in 0..d {
                 h[pos * d + f] = self.item_emb[token * d + f] + self.pos_emb[rev_pos * d + f];
@@ -620,7 +627,11 @@ impl Bert4RecModel {
     pub fn predict_next_sequence(&self, seq: &[i32]) -> Vec<f32> {
         let keep = self.max_seq.saturating_sub(1);
         let start = seq.len().saturating_sub(keep);
-        let mut tokens: Vec<usize> = seq[start..].iter().map(|&id| id as usize).collect();
+        let mut tokens: Vec<usize> = seq[start..]
+            .iter()
+            .filter(|&&id| id >= 0 && (id as usize) < self.n_items)
+            .map(|&id| id as usize)
+            .collect();
         tokens.push(self.mask_token_id());
 
         let hidden = self.forward_all(&tokens);

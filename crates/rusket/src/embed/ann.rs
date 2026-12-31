@@ -474,11 +474,17 @@ impl AnnIndex {
 
         let mut visited = VisitedSet::new(n_samples);
 
-        // Node 0 seeds the graph.
-        let mut max_level = levels[0] as usize;
-        let mut entry_point = 0u32;
+        // Seed the graph at the first finite row (fallback to 0 if all rows are non-finite).
+        let entry_idx = (0..n_samples)
+            .find(|&i| vector_at(&stored, n_features, i as u32).iter().all(|x| x.is_finite()))
+            .unwrap_or(0);
+        let mut max_level = levels[entry_idx] as usize;
+        let mut entry_point = entry_idx as u32;
 
-        for node_idx in 1..n_samples {
+        for node_idx in 0..n_samples {
+            if node_idx == entry_idx {
+                continue;
+            }
             let node_id = node_idx as u32;
             let node_lvl = levels[node_idx] as usize;
             let q = vector_at(&stored, n_features, node_id);
@@ -548,9 +554,13 @@ impl AnnIndex {
         // so searches start near strong inner-product regions regardless of query angle.
         let extra_entries = if metric == DistanceMetric::InnerProduct {
             let mut norms: Vec<(f32, u32)> = (0..n_samples)
-                .map(|i| {
+                .filter_map(|i| {
                     let v = vector_at(&stored, n_features, i as u32);
-                    (simd::dot(v, v), i as u32)
+                    if !v.iter().all(|x| x.is_finite()) {
+                        return None;
+                    }
+                    let norm_sq = simd::dot(v, v);
+                    norm_sq.is_finite().then_some((norm_sq, i as u32))
                 })
                 .collect();
             norms.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

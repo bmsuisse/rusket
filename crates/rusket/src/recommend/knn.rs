@@ -262,7 +262,15 @@ impl Knn {
 
     /// Fit the KNN cosine similarity graph on `interactions`.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<KnnModel> {
-        let normed = normalize_for_cosine(interactions, self.mode);
+        let canon_owned = if interactions.is_canonical() {
+            None
+        } else {
+            let mut m = interactions.to_owned();
+            m.sort_and_sum_duplicates();
+            Some(m)
+        };
+        let canon_view = canon_owned.as_ref().map(CsrMatrix::as_view).unwrap_or(*interactions);
+        let normed = normalize_for_cosine(&canon_view, self.mode);
         let nv = normed.as_view();
         let similarity = fused_gram_top_k(&nv, &nv, self.mode, self.k, self.shrinkage)?;
         Ok(KnnModel {

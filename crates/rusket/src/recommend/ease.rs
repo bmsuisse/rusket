@@ -162,6 +162,11 @@ impl Ease {
                 n_items * n_items
             )));
         }
+        if content_prior.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidParameter(
+                "content_prior must contain only finite values".into(),
+            ));
+        }
         if delta == 0.0 || n_items == 0 {
             return self.fit(interactions);
         }
@@ -457,14 +462,24 @@ pub struct EaseModel {
 }
 
 impl EaseModel {
-    /// Score all items for a user interaction vector `s = u * B` and return the top-`n`.
-    pub fn recommend_items(
-        &self,
+    /// Score all items using a borrowed row-major `(n_items, n_items)` weight slice without cloning.
+    pub fn recommend_items_slice(
+        weights: &[f32],
+        n_items: usize,
         user_indices: &[i32],
         user_data: &[f32],
         n: usize,
         exclude_sorted: Option<&[i32]>,
     ) -> Result<(Vec<i32>, Vec<f32>)> {
+        let expected = n_items
+            .checked_mul(n_items)
+            .ok_or_else(|| Error::InvalidShape("n_items*n_items overflow".into()))?;
+        if weights.len() != expected {
+            return Err(Error::InvalidShape(format!(
+                "weights length {} != n_items*n_items ({expected})",
+                weights.len()
+            )));
+        }
         if user_indices.len() != user_data.len() {
             return Err(Error::InvalidShape(format!(
                 "user_indices length {} != user_data length {}",
@@ -472,7 +487,6 @@ impl EaseModel {
                 user_data.len()
             )));
         }
-        let n_items = self.n_items;
         let mut scores = vec![0.0f32; n_items];
         for (&j_raw, &u_j) in user_indices.iter().zip(user_data.iter()) {
             if j_raw < 0 || j_raw as usize >= n_items {
@@ -481,10 +495,21 @@ impl EaseModel {
                 )));
             }
             let j = j_raw as usize;
-            let row = &self.weights[j * n_items..(j + 1) * n_items];
+            let row = &weights[j * n_items..(j + 1) * n_items];
             simd::axpy(u_j, row, &mut scores);
         }
         Ok(top_k_from_scores(&scores, n, exclude_sorted))
+    }
+
+    /// Score all items for a user interaction vector `s = u * B` and return the top-`n`.
+    pub fn recommend_items(
+        &self,
+        user_indices: &[i32],
+        user_data: &[f32],
+        n: usize,
+        exclude_sorted: Option<&[i32]>,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        Self::recommend_items_slice(&self.weights, self.n_items, user_indices, user_data, n, exclude_sorted)
     }
 
     /// Recommend top-`n` items for `user_id` from a CSR interaction matrix.

@@ -219,6 +219,15 @@ impl Bpr {
                 // Split user_factors into disjoint mutable slices (zero unsafe).
                 let mut user_slices: Vec<&mut [f32]> = user_factors.chunks_mut(users_per_chunk * k).collect();
                 let actual_chunks = user_slices.len();
+                let mut chunk_bufs: Vec<(Vec<f32>, Vec<u8>, Vec<u32>)> = (0..actual_chunks)
+                    .map(|cid| {
+                        if chunk_inters[cid].is_empty() {
+                            (Vec::new(), Vec::new(), Vec::new())
+                        } else {
+                            (vec![0.0f32; n_items * k], vec![0u8; n_items], Vec::new())
+                        }
+                    })
+                    .collect();
 
                 for iter in 0..self.iterations {
                     for round in 0..n_rounds {
@@ -228,18 +237,16 @@ impl Bpr {
                             .wrapping_add((round as u64).wrapping_mul(100_003));
                         let item_ro: &[f32] = &item_factors;
 
-                        let chunk_updates: Vec<(Vec<f32>, Vec<u32>)> = user_slices
+                        user_slices
                             .par_iter_mut()
+                            .zip(chunk_bufs.par_iter_mut())
                             .enumerate()
-                            .map(|(cid, u_slice)| {
+                            .for_each(|(cid, (u_slice, (delta, seen, touched)))| {
                                 let u_base = cid * users_per_chunk;
                                 let local_inters = &chunk_inters[cid];
                                 let n_local = local_inters.len();
-                                let mut delta = vec![0.0f32; n_items * k];
-                                let mut seen = vec![0u8; n_items];
-                                let mut touched: Vec<u32> = Vec::new();
                                 if n_local == 0 {
-                                    return (delta, touched);
+                                    return;
                                 }
 
                                 let mut rng =
@@ -288,26 +295,25 @@ impl Bpr {
                                     simd::axpy(lr_d, &u_snap, &mut delta[i * k..(i + 1) * k]);
                                     simd::axpy(-lr_d, &u_snap, &mut delta[j * k..(j + 1) * k]);
                                 }
-                                (delta, touched)
-                            })
-                            .collect();
+                            });
 
-                        // Deterministic merge in chunk order.
-                        let _ = actual_chunks;
+                        // Deterministic merge in chunk order and sparse buffer reset.
                         let item_decay = 1.0 - (lr_reg / n_rounds as f32).min(0.5);
                         if item_decay != 1.0 {
                             for v in &mut item_factors {
                                 *v *= item_decay;
                             }
                         }
-                        for (delta, touched) in &chunk_updates {
-                            for &it_u32 in touched {
+                        for (delta, seen, touched) in &mut chunk_bufs {
+                            for it_u32 in touched.drain(..) {
                                 let it = it_u32 as usize;
                                 simd::axpy(
                                     1.0,
                                     &delta[it * k..(it + 1) * k],
                                     &mut item_factors[it * k..(it + 1) * k],
                                 );
+                                delta[it * k..(it + 1) * k].fill(0.0);
+                                seen[it] = 0;
                             }
                         }
                     }

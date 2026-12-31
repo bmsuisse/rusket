@@ -29,13 +29,19 @@ const IDX_CONFIDENCE: usize = 3;
 
 #[inline]
 pub(crate) fn compute_metrics(s_ac: f64, s_a: f64, s_c: f64) -> [f64; 12] {
-    let confidence = if s_a == 0.0 { f64::INFINITY } else { s_ac / s_a };
-    let conf_ca = if s_c == 0.0 { f64::INFINITY } else { s_ac / s_c };
+    let confidence = if s_a <= 0.0 { f64::NAN } else { s_ac / s_a };
+    let conf_ca = if s_c <= 0.0 { f64::NAN } else { s_ac / s_c };
     let support = s_ac;
-    let lift = if s_c == 0.0 { f64::INFINITY } else { confidence / s_c };
+    let lift = if s_c <= 0.0 || !confidence.is_finite() {
+        f64::NAN
+    } else {
+        confidence / s_c
+    };
     let representativity = 1.0;
     let leverage = support - s_a * s_c;
-    let conviction = if confidence >= 1.0 {
+    let conviction = if !confidence.is_finite() {
+        f64::NAN
+    } else if confidence >= 1.0 {
         f64::INFINITY
     } else {
         (1.0 - s_c) / (1.0 - confidence)
@@ -45,7 +51,13 @@ pub(crate) fn compute_metrics(s_ac: f64, s_a: f64, s_c: f64) -> [f64; 12] {
     let jd = s_a + s_c - support;
     let jaccard = if jd == 0.0 { 0.0 } else { support / jd };
     let cd = 1.0 - s_c;
-    let certainty = if cd == 0.0 { 0.0 } else { (confidence - s_c) / cd };
+    let certainty = if !confidence.is_finite() {
+        f64::NAN
+    } else if cd == 0.0 {
+        0.0
+    } else {
+        (confidence - s_c) / cd
+    };
     let kulczynski = (confidence + conf_ca) / 2.0;
     [
         s_a,
@@ -126,7 +138,8 @@ fn evaluate_split(
     let s_c = lookup_support(support_map, con, "consequent")?;
     let all = compute_metrics(s_ac, s_a, s_c);
     let score = all[filter_idx];
-    let passed = score >= min_threshold;
+    let eps = if filter_idx == IDX_CONFIDENCE { 1e-12 } else { 0.0 };
+    let passed = !score.is_nan() && score + eps >= min_threshold;
     if passed {
         let metrics = return_indices.iter().map(|&ri| all[ri]).collect();
         out.push(Rule {
@@ -404,6 +417,11 @@ impl AssociationRules {
 
         let mut support_map: AHashMap<Vec<u32>, f64> = AHashMap::with_capacity(itemsets.len());
         for &(items, sup) in itemsets {
+            if !sup.is_finite() || !(0.0..=1.0).contains(&sup) {
+                return Err(Error::InvalidParameter(format!(
+                    "itemset support must be finite and in [0.0, 1.0], got {sup}"
+                )));
+            }
             support_map.insert(make_key(items), sup);
         }
 

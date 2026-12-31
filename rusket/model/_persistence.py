@@ -103,6 +103,26 @@ def _normalize_rust_dtypes(instance: Any) -> Any:
 
 _UNENCODABLE = object()
 _TYPE_TAG = "__rusket_type__"
+_ALLOWED_RUST_MODELS = frozenset(
+    {
+        "SasRecModel",
+        "Bert4RecModel",
+        "Gru4RecModel",
+        "NextItemTransitionModel",
+        "CoVisitationModel",
+        "RqKMeansModel",
+    }
+)
+
+
+def _safe_artifact_path(base: Path, filename: str, label: str) -> Path:
+    if not filename or Path(filename).is_absolute():
+        raise ValueError(f"Invalid {label} path in portable model manifest: {filename!r}")
+    base_resolved = base.resolve()
+    target = (base_resolved / filename).resolve()
+    if not target.is_relative_to(base_resolved):
+        raise ValueError(f"Unsafe {label} path escaping portable model directory: {filename!r}")
+    return target
 
 
 def _is_numeric_ndarray(arr: Any, np: Any) -> bool:
@@ -121,11 +141,16 @@ def _encode_portable_value(value: Any, tensors: dict[str, Any], counter: list[in
             counter[0] += 1
             tensors[key] = np.ascontiguousarray(value)
             return {_TYPE_TAG: "tensor_ref", "key": key}
+        stage: dict[str, Any] = {}
+        data = _encode_portable_value(value.tolist(), stage, counter, np)
+        if data is _UNENCODABLE:
+            return _UNENCODABLE
+        tensors.update(stage)
         return {
             _TYPE_TAG: "ndarray_json",
             "dtype": str(value.dtype),
             "shape": list(value.shape),
-            "data": _encode_portable_value(value.tolist(), tensors, counter, np),
+            "data": data,
         }
     # Handle SciPy sparse matrices/arrays (e.g. _prepared_interactions, SVD._interactions)
     val_mod = getattr(type(value), "__module__", "")
@@ -147,38 +172,45 @@ def _encode_portable_value(value: Any, tensors: dict[str, Any], counter: list[in
             "indptr_key": indptr_key,
         }
     if isinstance(value, tuple):
+        stage = {}
         encoded_items = []
         for v in value:
-            ev = _encode_portable_value(v, tensors, counter, np)
+            ev = _encode_portable_value(v, stage, counter, np)
             if ev is _UNENCODABLE:
                 return _UNENCODABLE
             encoded_items.append(ev)
+        tensors.update(stage)
         return {_TYPE_TAG: "tuple", "items": encoded_items}
     if isinstance(value, list):
+        stage = {}
         encoded_items = []
         for v in value:
-            ev = _encode_portable_value(v, tensors, counter, np)
+            ev = _encode_portable_value(v, stage, counter, np)
             if ev is _UNENCODABLE:
                 return _UNENCODABLE
             encoded_items.append(ev)
+        tensors.update(stage)
         return encoded_items
     if isinstance(value, dict):
+        stage = {}
         all_str = all(isinstance(k, str) for k in value)
         if all_str and _TYPE_TAG not in value:
             out_dict: dict[str, Any] = {}
             for k, v in value.items():
-                ev = _encode_portable_value(v, tensors, counter, np)
+                ev = _encode_portable_value(v, stage, counter, np)
                 if ev is _UNENCODABLE:
                     return _UNENCODABLE
                 out_dict[k] = ev
+            tensors.update(stage)
             return out_dict
         pairs: list[list[Any]] = []
         for k, v in value.items():
-            ek = _encode_portable_value(k, tensors, counter, np)
-            ev = _encode_portable_value(v, tensors, counter, np)
+            ek = _encode_portable_value(k, stage, counter, np)
+            ev = _encode_portable_value(v, stage, counter, np)
             if ek is _UNENCODABLE or ev is _UNENCODABLE:
                 return _UNENCODABLE
             pairs.append([ek, ev])
+        tensors.update(stage)
         return {_TYPE_TAG: "dict", "items": pairs}
     return _UNENCODABLE
 
@@ -220,64 +252,85 @@ def _decode_portable_value(value: Any, loaded_tensors: dict[str, Any], np: Any) 
 
 def _save_portable(instance: Any, path: Path) -> None:
     """Save a model in the portable ``.rusket`` directory format."""
+    import os
+    import shutil
+    import stat
+    import tempfile
+
     import numpy as np
 
-    path.mkdir(parents=True, exist_ok=True)
-    # Remove stale artifacts when overwriting an existing .rusket directory.
-    for stale_name in ("manifest.json", "tensors.safetensors", "tensors.npz"):
-        stale = path / stale_name
-        if stale.is_file():
-            stale.unlink()
-    for stale_rust in path.glob("rust_model_*.json"):
-        stale_rust.unlink()
-
-    tensors: dict[str, np.ndarray] = {}
-    attrs: dict[str, Any] = {}
-    rust_models: dict[str, dict[str, str]] = {}
-    skipped: list[str] = []
-    counter = [0]
-
-    for key, val in instance.__dict__.items():
-        if isinstance(val, np.ndarray):
-            if _is_numeric_ndarray(val, np):
-                tensors[key] = np.ascontiguousarray(val)
-            else:
-                attrs[key] = _encode_portable_value(val, tensors, counter, np)
-        elif hasattr(val, "to_json_str") and callable(val.to_json_str):
-            filename = f"rust_model_{key}.json"
-            (path / filename).write_text(str(val.to_json_str()), encoding="utf-8")
-            rust_models[key] = {"class": type(val).__name__, "file": filename}
-        else:
-            encoded = _encode_portable_value(val, tensors, counter, np)
-            if encoded is not _UNENCODABLE:
-                attrs[key] = encoded
-            else:
-                skipped.append(key)
-
-    tensor_file = "tensors.safetensors"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o755
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{path.name}.tmp-", dir=str(path.parent)))
+    backup_dir: Path | None = None
     try:
-        import importlib
+        tensors: dict[str, np.ndarray] = {}
+        attrs: dict[str, Any] = {}
+        rust_models: dict[str, dict[str, str]] = {}
+        skipped: list[str] = []
+        counter = [0]
 
-        st_np = importlib.import_module("safetensors.numpy")
-        st_np.save_file(tensors, str(path / tensor_file))
-        tensor_format = "safetensors"
-    except ImportError:
-        tensor_file = "tensors.npz"
-        savez_kwargs: dict[str, Any] = dict(tensors)
-        np.savez(path / tensor_file, **savez_kwargs)
-        tensor_format = "npz"
+        for key, val in instance.__dict__.items():
+            if isinstance(val, np.ndarray):
+                if _is_numeric_ndarray(val, np):
+                    tensors[key] = np.ascontiguousarray(val)
+                else:
+                    encoded = _encode_portable_value(val, tensors, counter, np)
+                    if encoded is not _UNENCODABLE:
+                        attrs[key] = encoded
+                    else:
+                        skipped.append(key)
+            elif hasattr(val, "to_json_str") and callable(val.to_json_str):
+                filename = f"rust_model_{key}.json"
+                (stage_dir / filename).write_text(str(val.to_json_str()), encoding="utf-8")
+                rust_models[key] = {"class": type(val).__name__, "file": filename}
+            else:
+                encoded = _encode_portable_value(val, tensors, counter, np)
+                if encoded is not _UNENCODABLE:
+                    attrs[key] = encoded
+                else:
+                    skipped.append(key)
 
-    manifest = {
-        "__rusket_version__": 2,
-        "class": type(instance).__name__,
-        "module": type(instance).__module__,
-        "tensor_format": tensor_format,
-        "tensor_file": tensor_file,
-        "attrs": attrs,
-        "rust_models": rust_models,
-        "skipped_attrs": skipped,
-    }
-    (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        tensor_file = "tensors.safetensors"
+        try:
+            import importlib
+
+            st_np = importlib.import_module("safetensors.numpy")
+            st_np.save_file(tensors, str(stage_dir / tensor_file))
+            tensor_format = "safetensors"
+        except ImportError:
+            tensor_file = "tensors.npz"
+            savez_kwargs: dict[str, Any] = dict(tensors)
+            np.savez(stage_dir / tensor_file, **savez_kwargs)
+            tensor_format = "npz"
+
+        manifest = {
+            "__rusket_version__": 2,
+            "class": type(instance).__name__,
+            "module": type(instance).__module__,
+            "tensor_format": tensor_format,
+            "tensor_file": tensor_file,
+            "attrs": attrs,
+            "rust_models": rust_models,
+            "skipped_attrs": skipped,
+        }
+        (stage_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        if path.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{path.name}.bak-", dir=str(path.parent)))
+            backup_dir.rmdir()
+            path.rename(backup_dir)
+        os.chmod(stage_dir, target_mode)
+        stage_dir.rename(path)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not path.exists():
+            backup_dir.rename(path)
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
 
 def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
@@ -293,9 +346,9 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
     module_name = str(manifest.get("module", ""))
     raw_attrs: dict[str, Any] = dict(manifest.get("attrs", {}))
 
-    tensor_file = manifest.get("tensor_file", "tensors.safetensors")
+    tensor_file = str(manifest.get("tensor_file", "tensors.safetensors"))
     tensor_format = manifest.get("tensor_format", "safetensors")
-    tensor_path = path / tensor_file
+    tensor_path = _safe_artifact_path(path, tensor_file, "tensor_file")
 
     loaded_tensors: dict[str, Any] = {}
     if tensor_path.is_file():
@@ -321,8 +374,10 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
 
         for key, meta in rust_models.items():
             cls_name = str(meta.get("class", ""))
+            if cls_name not in _ALLOWED_RUST_MODELS:
+                raise ValueError(f"Refusing to load disallowed Rust model class '{cls_name}'")
             filename = str(meta.get("file", ""))
-            file_path = path / filename
+            file_path = _safe_artifact_path(path, filename, "rust_model")
             if not file_path.is_file():
                 raise FileNotFoundError(
                     f"Missing declared Rust model artifact '{filename}' in portable model directory: {path}"

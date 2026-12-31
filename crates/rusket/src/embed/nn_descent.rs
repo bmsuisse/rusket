@@ -269,7 +269,6 @@ pub(crate) fn nn_descent_inner(
             new_union.retain(|&x| x as usize != i);
             new_union.sort_unstable();
             new_union.dedup();
-            sample_cap(&mut new_union, cap, &mut rng);
 
             let mut old_only: Vec<u32> = Vec::with_capacity(old_fwd[i].len() + old_rev[i].len());
             old_only.extend_from_slice(&old_fwd[i]);
@@ -277,12 +276,16 @@ pub(crate) fn nn_descent_inner(
             old_only.retain(|&x| x as usize != i);
             old_only.sort_unstable();
             old_only.dedup();
-            // Exclude elements already present in new_union.
+            // Exclude elements already present in new_union BEFORE shuffling via sample_cap.
             old_only.retain(|x| new_union.binary_search(x).is_err());
+            sample_cap(&mut new_union, cap, &mut rng);
             sample_cap(&mut old_only, cap, &mut rng);
 
             let mut local_updates = Vec::new();
             let mut push_pair = |u: usize, v: usize| {
+                if u == v {
+                    return;
+                }
                 let dist = simd::dist_sq(&data[u * d..(u + 1) * d], &data[v * d..(v + 1) * d]);
                 if !dist.is_finite() {
                     return;

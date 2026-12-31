@@ -438,6 +438,10 @@ class ALS(ImplicitRecommender):
         model._global_bias = float(global_bias)
         model._user_biases = None if user_biases is None else np.ascontiguousarray(user_biases, dtype=np.float32)
         model._item_biases = None if item_biases is None else np.ascontiguousarray(item_biases, dtype=np.float32)
+        if model._user_biases is not None and model._user_biases.shape != (model._n_users,):
+            raise ValueError(f"user_biases shape {model._user_biases.shape} != expected ({model._n_users},)")
+        if model._item_biases is not None and model._item_biases.shape != (model._n_items,):
+            raise ValueError(f"item_biases shape {model._item_biases.shape} != expected ({model._n_items},)")
         for name, labels, expected in (
             ("user_labels", user_labels, model._n_users),
             ("item_labels", item_labels, model._n_items),

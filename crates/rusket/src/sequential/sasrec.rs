@@ -281,7 +281,7 @@ impl SasRec {
                 let ctx = &window[..window.len() - 1];
                 let targets = &window[1..];
                 let seq_len = ctx.len();
-                let time_window = sequences.user_timestamps(u).map(|ts| &ts[start..]);
+                let time_window = sequences.user_timestamps(u);
 
                 let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64 * 997).wrapping_add(u as u64 * 131));
 
@@ -294,16 +294,20 @@ impl SasRec {
                 };
                 for (pos, &raw_item) in ctx.iter().enumerate() {
                     let item = raw_item as usize;
+                    item_state.materialize_row(&mut model.item_emb, item);
                     let rev_pos = seq_len - 1 - pos;
                     let tb = if max_time_steps > 0 {
                         let bucket = time_window.and_then(|tw| {
                             if tw.is_empty() {
                                 return None;
                             }
-                            let t_current = tw[tw.len() - 1];
-                            let ts_idx = pos.min(tw.len() - 1);
-                            let t_past = tw[ts_idx];
-                            let time_diff = (t_current - t_past).max(0);
+                            let abs_pos = start + pos;
+                            let ts_idx = abs_pos.min(tw.len() - 1);
+                            let time_diff = if abs_pos == 0 {
+                                0
+                            } else {
+                                tw[ts_idx].saturating_sub(tw[(abs_pos - 1).min(tw.len() - 1)]).max(0)
+                            };
                             let days_diff = (time_diff as f64 / 86_400.0).floor() as usize;
                             Some(days_diff.min(max_time_steps - 1))
                         });
@@ -358,9 +362,11 @@ impl SasRec {
 
                     let repr = &out_h[t * d..(t + 1) * d];
                     let pos_off = target_pos * d;
+                    item_state.materialize_row(&mut model.item_emb, target_pos);
                     let s_pos = dot(repr, &model.item_emb[pos_off..pos_off + d]);
                     for &neg in &neg_ids {
                         let neg_off = neg * d;
+                        item_state.materialize_row(&mut model.item_emb, neg);
                         neg_logits.push(dot(repr, &model.item_emb[neg_off..neg_off + d]));
                     }
 
@@ -658,6 +664,9 @@ impl SasRecModel {
         let mut h = vec![0.0_f32; seq_len * d];
         for (pos, &raw_item) in cut.iter().enumerate() {
             let item = raw_item as usize;
+            if item >= self.n_items || raw_item < 0 {
+                continue;
+            }
             let rev_pos = seq_len - 1 - pos;
 
             let time_bucket = if self.max_time_steps > 0 {
@@ -665,10 +674,13 @@ impl SasRecModel {
                     if tw.is_empty() {
                         return None;
                     }
-                    let t_current = tw[tw.len() - 1];
-                    let ts_idx = (start + pos).min(tw.len() - 1);
-                    let t_past = tw[ts_idx];
-                    let time_diff = (t_current - t_past).max(0);
+                    let abs_pos = start + pos;
+                    let ts_idx = abs_pos.min(tw.len() - 1);
+                    let time_diff = if abs_pos == 0 {
+                        0
+                    } else {
+                        tw[ts_idx].saturating_sub(tw[(abs_pos - 1).min(tw.len() - 1)]).max(0)
+                    };
                     let days_diff = (time_diff as f64 / 86_400.0).floor() as usize;
                     Some(days_diff.min(self.max_time_steps - 1))
                 })

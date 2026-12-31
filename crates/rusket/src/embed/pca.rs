@@ -189,6 +189,33 @@ impl Pca {
             )));
         }
         let k = result.n_components;
+        if result.mean.len() != n_features {
+            return Err(Error::InvalidShape(format!(
+                "mean length {} != n_features ({n_features})",
+                result.mean.len()
+            )));
+        }
+        let comp_expected = k
+            .checked_mul(n_features)
+            .ok_or_else(|| Error::InvalidShape("components shape overflow".into()))?;
+        if result.components.len() != comp_expected {
+            return Err(Error::InvalidShape(format!(
+                "components length {} != n_components*n_features ({comp_expected})",
+                result.components.len()
+            )));
+        }
+        if k == 0 || n_samples == 0 {
+            return Ok(Vec::new());
+        }
+        // Center data in f64 before projecting to avoid catastrophic cancellation on offset data.
+        let mut centered = vec![0.0f32; n_samples * n_features];
+        for r in 0..n_samples {
+            let src = &data[r * n_features..(r + 1) * n_features];
+            let dst = &mut centered[r * n_features..(r + 1) * n_features];
+            for f in 0..n_features {
+                dst[f] = (src[f] as f64 - result.mean[f] as f64) as f32;
+            }
+        }
         let mut out = vec![0.0f32; n_samples * k];
         gemm_row_major(
             false,
@@ -197,33 +224,12 @@ impl Pca {
             k,
             n_features,
             1.0,
-            data,
+            &centered,
             &result.components,
             0.0,
             &mut out,
             default_par(),
         );
-
-        let mut mu_proj = vec![0.0f64; k];
-        for (c, mu_val) in mu_proj.iter_mut().enumerate().take(k) {
-            let row = &result.components[c * n_features..(c + 1) * n_features];
-            let mut acc = 0.0f64;
-            for (f, &rv) in row.iter().enumerate().take(n_features) {
-                acc += result.mean[f] as f64 * rv as f64;
-            }
-            *mu_val = acc;
-        }
-
-        let subtract = |row: &mut [f32]| {
-            for c in 0..k {
-                row[c] -= mu_proj[c] as f32;
-            }
-        };
-        #[cfg(feature = "parallel")]
-        out.par_chunks_mut(k).for_each(subtract);
-        #[cfg(not(feature = "parallel"))]
-        out.chunks_mut(k).for_each(subtract);
-
         Ok(out)
     }
 

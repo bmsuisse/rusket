@@ -39,9 +39,13 @@ def mine_grouped(
                 name = name[0]
             drop_df = group_df.drop(group_col)
             freq = mine(drop_df, min_support=min_support, max_len=max_len, method=method, use_colnames=use_colnames)
-            if not freq.empty:
-                freq.insert(0, group_col, name)
-                res_dfs.append(pl.from_pandas(freq))
+            if not freq.is_empty():
+                orig_cols = list(freq.columns)
+                res_dfs.append(
+                    freq.with_columns(pl.lit(name, dtype=df.schema[group_col]).alias(group_col)).select(
+                        [group_col, *orig_cols]
+                    )
+                )
         if res_dfs:
             return pl.concat(res_dfs)
         return pl.DataFrame(schema={group_col: pl.Utf8, "support": pl.Float64, "itemsets": pl.List(pl.Utf8)})

@@ -350,7 +350,7 @@ class FPMC(SequentialRecommender):
 
         # Stable sort preserves original event order within each user (and by timestamp when provided).
         if timestamps is not None:
-            sort_idx = np.lexsort((timestamps, np.arange(len(df))))
+            sort_idx = np.argsort(timestamps, kind="stable")
             df = df.iloc[sort_idx]
             timestamps = timestamps[sort_idx]
 

@@ -397,6 +397,80 @@ def evaluate_next_item(
     ex_profiles: list[Any] | None = [] if profiles is not None else None
     ex_boosts: list[Any] | None = [] if boosts is not None else None
 
+    max_seq_raw = getattr(model, "max_seq", None) if (not exclude_seen and type(model).__name__ == "GRU4Rec") else None
+    max_seq = int(max_seq_raw) if (max_seq_raw is not None and int(max_seq_raw) > 0) else None
+    batch_limit = 4096
+
+    # Accumulators: [count, hit1, hitk, rr_sum, unseen]
+    totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
+    ordinals = ("first", "second", "third", "fourth")
+    hit_k_key = f"hit_at_{k}"
+    mrr_k_key = f"mrr_at_{k}"
+    any_evaluated = False
+
+    def _flush() -> None:
+        nonlocal any_evaluated
+        if not prefixes:
+            return
+        any_evaluated = True
+        kwargs: dict[str, Any] = {"exclude_seen": exclude_seen}
+        if ex_users is not None:
+            kwargs["users"] = ex_users
+        if ex_contexts is not None:
+            kwargs["contexts"] = ex_contexts
+        if ex_profiles is not None:
+            kwargs["profiles"] = ex_profiles
+        if ex_boosts is not None:
+            kwargs["boosts"] = ex_boosts
+
+        preds, _ = model.recommend_batch(prefixes, n=k, **kwargs)
+
+        for b_idx, (target, pos, rec_items) in enumerate(zip(targets, positions, preds, strict=True)):
+            slices = ["all"]
+            if pos < 5:
+                slices.append("first_five")
+            if pos < len(ordinals):
+                slices.append(ordinals[pos])
+            if ex_contexts is not None:
+                ctx_val = ex_contexts[b_idx]
+                if isinstance(ctx_val, Mapping):
+                    ctx_lbl = ",".join(f"{k_}={v_}" for k_, v_ in sorted(ctx_val.items(), key=lambda kv: str(kv[0])))
+                else:
+                    ctx_lbl = str(ctx_val)
+                slices.append(f"context_{ctx_lbl}")
+                if pos < len(ordinals):
+                    slices.append(f"{ordinals[pos]}_{ctx_lbl}")
+
+            is_hit1 = 1.0 if (len(rec_items) > 0 and rec_items[0] == target) else 0.0
+            rank = None
+            for r_idx, item in enumerate(rec_items[:k], 1):
+                if item == target:
+                    rank = r_idx
+                    break
+            is_hitk = 1.0 if rank is not None else 0.0
+            rr = 1.0 / rank if rank is not None else 0.0
+            is_unseen = 1.0 if (known_items and target not in known_items) else 0.0
+
+            for name in slices:
+                acc = totals[name]
+                acc[0] += 1.0
+                acc[1] += is_hit1
+                acc[2] += is_hitk
+                acc[3] += rr
+                acc[4] += is_unseen
+
+        prefixes.clear()
+        targets.clear()
+        positions.clear()
+        if ex_users is not None:
+            ex_users.clear()
+        if ex_contexts is not None:
+            ex_contexts.clear()
+        if ex_profiles is not None:
+            ex_profiles.clear()
+        if ex_boosts is not None:
+            ex_boosts.clear()
+
     for idx, seq in enumerate(sequences):
         limit = len(seq) if max_positions is None else min(len(seq), max_positions)
         for pos in range(limit):
@@ -410,7 +484,8 @@ def evaluate_next_item(
                 target = ev
             if active_targets is not None and target not in active_targets:
                 continue
-            prefixes.append(list(seq[:pos]))
+            start = max(0, pos - int(max_seq)) if max_seq is not None else 0
+            prefixes.append(list(seq[start:pos]))
             targets.append(target)
             positions.append(pos)
             if ex_users is not None and users is not None:
@@ -421,61 +496,12 @@ def evaluate_next_item(
                 ex_profiles.append(profiles[idx])
             if ex_boosts is not None and boosts is not None:
                 ex_boosts.append(boosts[idx])
+            if len(prefixes) >= batch_limit:
+                _flush()
 
-    if not prefixes:
+    _flush()
+    if not any_evaluated:
         return {}
-
-    kwargs: dict[str, Any] = {"exclude_seen": exclude_seen}
-    if ex_users is not None:
-        kwargs["users"] = ex_users
-    if ex_contexts is not None:
-        kwargs["contexts"] = ex_contexts
-    if ex_profiles is not None:
-        kwargs["profiles"] = ex_profiles
-    if ex_boosts is not None:
-        kwargs["boosts"] = ex_boosts
-
-    preds, _ = model.recommend_batch(prefixes, n=k, **kwargs)
-
-    # Accumulators: [count, hit1, hitk, rr_sum, unseen]
-    totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
-    ordinals = ("first", "second", "third", "fourth")
-    hit_k_key = f"hit_at_{k}"
-    mrr_k_key = f"mrr_at_{k}"
-
-    for idx, (target, pos, rec_items) in enumerate(zip(targets, positions, preds, strict=True)):
-        slices = ["all"]
-        if pos < 5:
-            slices.append("first_five")
-        if pos < len(ordinals):
-            slices.append(ordinals[pos])
-        if ex_contexts is not None:
-            ctx_val = ex_contexts[idx]
-            if isinstance(ctx_val, Mapping):
-                ctx_lbl = ",".join(f"{k}={v}" for k, v in sorted(ctx_val.items(), key=lambda kv: str(kv[0])))
-            else:
-                ctx_lbl = str(ctx_val)
-            slices.append(f"context_{ctx_lbl}")
-            if pos < len(ordinals):
-                slices.append(f"{ordinals[pos]}_{ctx_lbl}")
-
-        is_hit1 = 1.0 if (len(rec_items) > 0 and rec_items[0] == target) else 0.0
-        rank = None
-        for r_idx, item in enumerate(rec_items[:k], 1):
-            if item == target:
-                rank = r_idx
-                break
-        is_hitk = 1.0 if rank is not None else 0.0
-        rr = 1.0 / rank if rank is not None else 0.0
-        is_unseen = 1.0 if (known_items and target not in known_items) else 0.0
-
-        for name in slices:
-            acc = totals[name]
-            acc[0] += 1.0
-            acc[1] += is_hit1
-            acc[2] += is_hitk
-            acc[3] += rr
-            acc[4] += is_unseen
 
     return {
         name: {
