@@ -762,7 +762,7 @@ making each evaluation extremely fast.
 ```python
 from rusket.evaluation.optuna import optuna_optimize
 
-optuna_optimize(model_class: 'type', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, search_space: 'list[OptunaSearchSpace] | None' = None, n_trials: 'int' = 50, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42, study: 'Any' = None, mlflow_tracking: 'bool' = False, enable_pruning: 'bool' = False, callbacks: 'list[Any] | None' = None, **study_kwargs: 'Any') -> 'Any'
+optuna_optimize(model_class: 'type[Any]', df: 'pd.DataFrame', user_col: 'str', item_col: 'str', rating_col: 'str | None' = None, search_space: 'list[OptunaSearchSpace] | None' = None, n_trials: 'int' = 50, n_folds: 'int' = 3, k: 'int' = 10, metric: 'str' = 'precision', refit_best: 'bool' = False, verbose: 'bool' = True, seed: 'int' = 42, study: 'Any' = None, mlflow_tracking: 'bool' = False, enable_pruning: 'bool' = False, callbacks: 'list[Any] | None' = None, **study_kwargs: 'Any') -> 'Any'
 ```
 
 **Parameters**
@@ -833,7 +833,7 @@ Use the class methods to create search space entries::
 ```python
 from rusket.evaluation.optuna import OptunaSearchSpace
 
-OptunaSearchSpace(name: 'str', kind: 'str' = 'float', low: 'Any' = None, high: 'Any' = None, choices: 'list[Any] | None' = None, log: 'bool' = False, step: 'int | float | None' = None) -> None
+OptunaSearchSpace(name: 'str', kind: 'str' = 'float', low: 'Any' = None, high: 'Any' = None, choices: 'list[Any] | None' = None, log: 'bool' = False, step: 'builtins.int | builtins.float | None' = None) -> None
 ```
 
 **Attributes**
@@ -894,7 +894,7 @@ Supported models:
 ```python
 from rusket.export.onnx import export_onnx
 
-export_onnx(model: 'Any', path: 'str | Path', *, max_dense_elements: 'int' = 250000000) -> 'Path'
+export_onnx(model: 'Any', path: 'str | Path', *, max_dense_elements: 'int' = 250000000, quantize: "Literal['int8', 'fp32'] | None" = None) -> 'Path'
 ```
 
 ---
@@ -3079,18 +3079,21 @@ FPMC.recommend_items(user_id: 'int', timestamp: 'int | None' = None, n: 'int' = 
 
 Weight-tied 1-layer GRU sequential next-item predictor written in pure Rust.
 
-Supports position-0 cold-start prediction from an empty prefix ``[]`` via a
-learned ``BOS`` token and optional user/context conditioning that initializes
-the hidden state ``h_0 = user_emb[u] + context_emb[c]``.
-
-Also supports warm-starting from a previously fitted :class:`GRU4Rec` model
-when vocabularies grow over time (transfers GRU weights and matched item,
-user, and context embedding rows by original label).
+Supports:
+- Position-0 cold-start prediction from an empty prefix ``[]`` via a learned ``BOS`` token.
+- Typed / heterogeneous sequence events (non-target auxiliary tokens condition ``h_t`` and
+  receive BPTT gradients without entering the target softmax or top-K output).
+- Native binary ``EOS`` stop-probability head via :meth:`predict_end_probability`.
+- Single- or multi-slot categorical header context conditioning
+  ``h_0 = user_emb[u] + sum_k context_emb_k[c_k]`` with per-slot ``context_dropout``.
+- Warm-starting from a previously fitted :class:`GRU4Rec` model (transfers GRU weights,
+  EOS head, target/aux embeddings, users, and context slots matched by name and label).
+- Optional symmetric per-row INT8 quantization (:meth:`quantize_int8`) and ONNX export.
 
 ```python
 from rusket.sequential.gru4rec import GRU4Rec
 
-GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
+GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size: 'int' = 64, learning_rate: 'float' = 0.003, weight_decay: 'float' = 0.0001, n_negatives: 'int' = 256, sampled_softmax_threshold: 'int' = 1024, unknown_dropout: 'float' = 0.05, context_dropout: 'float' = 0.15, max_grad_norm: 'float' = 5.0, min_item_groups: 'int' = 1, min_user_groups: 'int' = 1, predict_end: 'bool' = True, target_event_type: 'Any' = None, seed: 'int' = 42, verbose: 'int' = 0, **kwargs: 'Any') -> 'None'
 ```
 
 **Parameters**
@@ -3106,10 +3109,12 @@ GRU4Rec(factors: 'int' = 64, max_seq: 'int' = 32, epochs: 'int' = 10, batch_size
 | n_negatives | int, default=256 | Number of negative samples used when sampled softmax is active. |
 | sampled_softmax_threshold | int, default=1024 | Switch from full softmax to sampled softmax when ``n_items > threshold``. |
 | unknown_dropout | float, default=0.05 | Probability of masking an input token to ``UNK`` during training. |
-| context_dropout | float, default=0.15 | Probability of dropping user/context conditioning during training. |
+| context_dropout | float, default=0.15 | Probability of independently dropping user and context slots during training. |
 | max_grad_norm | float, default=5.0 | Global L2 gradient clipping threshold (``<= 0`` disables clipping). |
-| min_item_groups | int, default=1 | Minimum distinct sequences/groups an item must appear in to enter the vocab. |
+| min_item_groups | int, default=1 | Minimum distinct sequences/groups a target item must appear in to enter the vocab. |
 | min_user_groups | int, default=1 | Minimum distinct sequences/groups a user must appear in to enter the vocab. |
+| predict_end | bool, default=True | Whether to train a binary ``EOS`` stop-probability head alongside next-item prediction. |
+| target_event_type | Any, optional | When sequences contain ``(event_type, value)`` tuples, only tokens matching this event type enter the target prediction loss and output head; all other event types act as conditioning-only auxiliary tokens. |
 | seed | int, default=42 | Deterministic PRNG seed. |
 
 #### `GRU4Rec.fit`
@@ -3119,41 +3124,78 @@ Fit the pure-Rust GRU4Rec model.
 ```python
 from rusket.sequential.gru4rec import GRU4Rec.fit
 
-GRU4Rec.fit(sequences: 'Sequence[Sequence[Any]] | None' = None, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, groups: 'Sequence[Any] | None' = None, warm_start: 'GRU4Rec | None' = None) -> 'GRU4Rec'
+GRU4Rec.fit(sequences: 'Sequence[Sequence[Any]] | None' = None, *, users: 'Sequence[Any] | None' = None, contexts: 'Any' = None, groups: 'Sequence[Any] | None' = None, warm_start: 'GRU4Rec | None' = None, target_event_type: 'Any' = None) -> 'GRU4Rec'
 ```
 
 **Parameters**
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| sequences | sequence of sequences, optional | Training item sequences (each inner sequence may contain strings or ints). When omitted, uses data loaded via :meth:`from_transactions`. |
+| sequences | sequence of sequences, optional | Training sequences of items or ``(event_type, value)`` tuples when ``target_event_type`` is specified. When omitted, uses data loaded via :meth:`from_transactions`. |
 | users | sequence, optional | Per-sequence user IDs (optional conditioning / cold-start). |
-| contexts | sequence, optional | Per-sequence context labels (e.g. document type or channel). |
+| contexts | sequence or mapping, optional | Per-sequence context labels (single-slot list), row-oriented list of ``{slot: value}`` dicts, or column-oriented ``{slot: [values...]}`` dict. |
 | groups | sequence, optional | Per-sequence group IDs used for ``min_item_groups`` / ``min_user_groups``. |
 | warm_start | GRU4Rec, optional | Previously fitted model with the same ``factors`` to transfer weights from. |
+| target_event_type | Any, optional | Event type tag treated as target items when sequences contain ``(event_type, value)`` pairs. |
+
+---
+
+#### `GRU4Rec.predict_end_probabilities`
+
+Predict termination probabilities in ``[0.0, 1.0]`` for a batch of prefixes.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.predict_end_probabilities
+
+GRU4Rec.predict_end_probabilities(sequences: 'Sequence[Sequence[Any]]', *, users: 'Sequence[Any] | None' = None, contexts: 'Any' = None) -> 'np.ndarray'
+```
+
+---
+
+#### `GRU4Rec.predict_end_probability`
+
+Predict the probability in ``[0.0, 1.0]`` that the session ends after ``prefix``.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.predict_end_probability
+
+GRU4Rec.predict_end_probability(prefix: 'Sequence[Any] | None' = None, *, sequence: 'Sequence[Any] | None' = None, user: 'Any' = None, context: 'Any' = None, contexts: 'Mapping[str, Any] | Sequence[Any] | None' = None) -> 'float'
+```
+
+---
+
+#### `GRU4Rec.quantize_int8`
+
+Quantize embeddings and GRU matrices to symmetric per-row INT8 for CPU serving.
+
+```python
+from rusket.sequential.gru4rec import GRU4Rec.quantize_int8
+
+GRU4Rec.quantize_int8(*, inplace: 'bool' = False) -> 'GRU4Rec'
+```
 
 ---
 
 #### `GRU4Rec.recommend_batch`
 
-Recommend top-N next items for a batch of prefix sequences in parallel Rust.
+Recommend top-N next target items for a batch of prefix sequences in parallel Rust.
 
 ```python
 from rusket.sequential.gru4rec import GRU4Rec.recommend_batch
 
-GRU4Rec.recommend_batch(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
+GRU4Rec.recommend_batch(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Any' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[list[list[Any]], np.ndarray]'
 ```
 
 ---
 
 #### `GRU4Rec.recommend_items`
 
-Recommend top-N next items for a single prefix sequence (may be empty ``[]``).
+Recommend top-N next target items for a single prefix (may be empty ``[]``).
 
 ```python
 from rusket.sequential.gru4rec import GRU4Rec.recommend_items
 
-GRU4Rec.recommend_items(sequence: 'Sequence[Any]', n: 'int' = 10, *, user: 'Any' = None, context: 'Any' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+GRU4Rec.recommend_items(sequence: 'Sequence[Any] | None' = None, n: 'int' = 10, *, prefix: 'Sequence[Any] | None' = None, user: 'Any' = None, context: 'Any' = None, contexts: 'Mapping[str, Any] | Sequence[Any] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
 ```
 
 ---
@@ -3167,7 +3209,7 @@ Directly queryable in DuckDB SQL via ``FROM recs JOIN products USING (item_id)``
 ```python
 from rusket.sequential.gru4rec import GRU4Rec.recommend_table
 
-GRU4Rec.recommend_table(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Sequence[Any] | None' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'Any'
+GRU4Rec.recommend_table(sequences: 'Sequence[Sequence[Any]]', n: 'int' = 10, *, users: 'Sequence[Any] | None' = None, contexts: 'Any' = None, exclude_seen: 'bool' = False, active_items: 'Sequence[Any] | set[Any] | None' = None) -> 'Any'
 ```
 
 ---

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -40,6 +40,7 @@ def export_onnx(
     path: str | Path,
     *,
     max_dense_elements: int = 250_000_000,
+    quantize: Literal["int8", "fp32"] | None = None,
 ) -> Path:
     """Export a fitted ``rusket`` model to a standard ONNX opset-17 file.
 
@@ -62,13 +63,24 @@ def export_onnx(
     if not getattr(model, "fitted", True):
         raise RuntimeError(f"{cls_name} has not been fitted. Call .fit() first.")
 
+    if quantize not in (None, "fp32", "int8"):
+        raise ValueError(f"Unsupported quantize mode {quantize!r}; expected None, 'fp32', or 'int8'.")
+
     # 1. Rust-resident neural sequential models
     if cls_name in {"GRU4Rec", "SASRec", "BERT4Rec"}:
         rust_model = getattr(model, "_rust_model", None)
         if rust_model is None:
             raise RuntimeError(f"{cls_name} is missing its Rust backend model.")
-        rust_model.export_onnx(out_str)
+        if cls_name == "GRU4Rec":
+            rust_model.export_onnx(out_str, quantize=quantize)
+        elif quantize is not None:
+            raise ValueError(f"quantize={quantize!r} is currently supported only for GRU4Rec.")
+        else:
+            rust_model.export_onnx(out_str)
         return out_path
+
+    if quantize is not None:
+        raise ValueError(f"quantize={quantize!r} is currently supported only for GRU4Rec.")
 
     # 2. ELSA (exact low-rank zero-diagonal: (x @ A) @ A^T - x)
     if cls_name == "ELSA":

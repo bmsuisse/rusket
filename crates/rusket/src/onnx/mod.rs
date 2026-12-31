@@ -16,7 +16,7 @@ pub use export_rec::{
     export_pca_onnx, export_sansa_onnx,
 };
 #[cfg(feature = "sequential")]
-pub use export_seq::{export_bert4rec_onnx, export_gru4rec_onnx, export_sasrec_onnx};
+pub use export_seq::{export_bert4rec_onnx, export_gru4rec_onnx, export_gru4rec_onnx_int8, export_sasrec_onnx};
 pub use proto::{DataType, Dim, ONNX_IR_VERSION, ONNX_OPSET_VERSION};
 
 #[cfg(test)]

@@ -2,10 +2,12 @@
 
 use ahash::AHashSet;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rusket::sequential::{Gru4Rec, Gru4RecModel, NextItemTransition, NextItemTransitionModel};
+use rusket::sequential::{
+    ContextSlotMatch, Gru4Rec, Gru4RecModel, Gru4RecWarmStart, NextItemTransition, NextItemTransitionModel,
+};
 
 use crate::errors::IntoPyResult;
 
@@ -48,8 +50,8 @@ pub struct PyGru4RecModel {
 
 #[pymethods]
 impl PyGru4RecModel {
-    /// Recommend top-`k` 0-based item IDs and scores for each prefix sequence.
-    #[pyo3(signature = (prefixes, k, users = None, contexts = None, exclude_seen = false, active_items = None))]
+    /// Recommend top-`k` 0-based target item IDs and scores for each prefix sequence.
+    #[pyo3(signature = (prefixes, k, users = None, contexts = None, multi_contexts = None, exclude_seen = false, active_items = None))]
     pub fn recommend_batch<'py>(
         &self,
         py: Python<'py>,
@@ -57,31 +59,44 @@ impl PyGru4RecModel {
         k: usize,
         users: Option<Vec<usize>>,
         contexts: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
         exclude_seen: bool,
         active_items: Option<Vec<usize>>,
     ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
         let active_set: Option<AHashSet<usize>> = active_items.map(|v| v.into_iter().collect());
         let batch = py.detach(|| {
-            self.inner.recommend_batch(
-                &prefixes,
-                users.as_deref(),
-                contexts.as_deref(),
-                k,
-                exclude_seen,
-                active_set.as_ref(),
-            )
+            if let Some(ref mc) = multi_contexts {
+                self.inner.recommend_batch_multi(
+                    &prefixes,
+                    users.as_deref(),
+                    Some(mc.as_slice()),
+                    k,
+                    exclude_seen,
+                    active_set.as_ref(),
+                )
+            } else {
+                self.inner.recommend_batch(
+                    &prefixes,
+                    users.as_deref(),
+                    contexts.as_deref(),
+                    k,
+                    exclude_seen,
+                    active_set.as_ref(),
+                )
+            }
         });
         pack_batch(py, batch, k)
     }
 
     /// Return raw logits matrix of shape `(len(prefixes), n_items)`.
-    #[pyo3(signature = (prefixes, users = None, contexts = None))]
+    #[pyo3(signature = (prefixes, users = None, contexts = None, multi_contexts = None))]
     pub fn score_batch<'py>(
         &self,
         py: Python<'py>,
         prefixes: Vec<Vec<usize>>,
         users: Option<Vec<usize>>,
         contexts: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let n = prefixes.len();
         let n_items = self.inner.n_items();
@@ -89,18 +104,88 @@ impl PyGru4RecModel {
             let mut out = Vec::with_capacity(n * n_items);
             for (idx, p) in prefixes.iter().enumerate() {
                 let u = users.as_deref().and_then(|us| us.get(idx).copied()).unwrap_or(0);
-                let c = contexts.as_deref().and_then(|cs| cs.get(idx).copied()).unwrap_or(0);
-                out.extend_from_slice(&self.inner.score_prefix(p, u, c));
+                if let Some(ref mc) = multi_contexts {
+                    let c = mc.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+                    out.extend_from_slice(&self.inner.score_prefix_multi(p, u, c));
+                } else {
+                    let c = contexts.as_deref().and_then(|cs| cs.get(idx).copied()).unwrap_or(0);
+                    out.extend_from_slice(&self.inner.score_prefix(p, u, c));
+                }
             }
             out
         });
         mat2(py, flat, n, n_items)
     }
 
-    /// Return item embedding matrix of shape `(n_items + 3, factors)`.
+    /// Predict sequence termination probabilities in `[0.0, 1.0]` for a batch of prefixes.
+    #[pyo3(signature = (prefixes, users = None, contexts = None, multi_contexts = None))]
+    pub fn predict_end_probabilities<'py>(
+        &self,
+        py: Python<'py>,
+        prefixes: Vec<Vec<usize>>,
+        users: Option<Vec<usize>>,
+        contexts: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
+    ) -> PyResult<Bound<'py, PyArray1<f32>>> {
+        if !self.inner.has_eos_head() {
+            return Err(PyRuntimeError::new_err(
+                "GRU4Rec model was trained without an EOS head (predict_end=False).",
+            ));
+        }
+        let probs: Vec<f32> = py.detach(|| {
+            if let Some(ref mc) = multi_contexts {
+                self.inner
+                    .predict_end_probabilities_batch(&prefixes, users.as_deref(), Some(mc.as_slice()))
+            } else {
+                let single_ctxs: Option<Vec<Vec<usize>>> = contexts.map(|cs| cs.into_iter().map(|c| vec![c]).collect());
+                self.inner
+                    .predict_end_probabilities_batch(&prefixes, users.as_deref(), single_ctxs.as_deref())
+            }
+        });
+        Ok(probs.into_pyarray(py))
+    }
+
+    /// Whether this model includes a trained EOS stop-probability head.
+    pub fn has_eos_head(&self) -> bool {
+        self.inner.has_eos_head()
+    }
+
+    /// Number of target catalog items.
+    pub fn n_items(&self) -> usize {
+        self.inner.n_items()
+    }
+
+    /// Number of non-target auxiliary tokens.
+    pub fn n_aux_tokens(&self) -> usize {
+        self.inner.n_aux_tokens()
+    }
+
+    /// Total number of context conditioning slots.
+    pub fn n_context_slots(&self) -> usize {
+        self.inner.n_context_slots()
+    }
+
+    /// Whether INT8 quantized weights are active.
+    pub fn is_quantized_int8(&self) -> bool {
+        self.inner.is_quantized_int8()
+    }
+
+    /// Return a cloned model with symmetric per-row INT8 quantized weights enabled.
+    pub fn quantize_int8(&self) -> Self {
+        Self {
+            inner: self.inner.with_quantized_int8(),
+        }
+    }
+
+    /// Enable symmetric per-row INT8 quantized weights in place.
+    pub fn quantize_int8_inplace(&mut self) {
+        self.inner.quantize_int8();
+    }
+
+    /// Return full input embedding matrix `(n_items + n_aux_tokens + 3, factors)`.
     pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let d = self.inner.factors();
-        let rows = self.inner.n_items() + 3;
+        let rows = self.inner.n_items() + self.inner.n_aux_tokens() + 3;
         mat2(py, self.inner.item_embeddings().to_vec(), rows, d)
     }
 
@@ -111,16 +196,43 @@ impl PyGru4RecModel {
         mat2(py, self.inner.user_embeddings().to_vec(), rows, d)
     }
 
-    /// Return context embedding matrix of shape `(n_contexts + 1, factors)`.
+    /// Return slot-0 context embedding matrix of shape `(n_contexts + 1, factors)`.
     pub fn context_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let d = self.inner.factors();
         let rows = self.inner.n_contexts() + 1;
         mat2(py, self.inner.context_embeddings().to_vec(), rows, d)
     }
 
-    /// Export this GRU4Rec model directly to an ONNX opset-17 file.
-    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
-        let (model_bytes, ext_bytes) = rusket::onnx::export_gru4rec_onnx(&self.inner).into_py_result()?;
+    /// Return context embedding matrix for `slot` (`0..n_context_slots()`).
+    pub fn context_slot_embeddings<'py>(&self, py: Python<'py>, slot: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let tbl = self
+            .inner
+            .context_slot_embeddings(slot)
+            .ok_or_else(|| PyValueError::new_err(format!("context slot {slot} out of range")))?;
+        let d = self.inner.factors();
+        let rows = tbl.len() / d;
+        mat2(py, tbl.to_vec(), rows, d)
+    }
+
+    /// Export this GRU4Rec model directly to an ONNX opset-17 file (`quantize` = `None`, `"fp32"`, or `"int8"`).
+    #[pyo3(signature = (path, quantize = None))]
+    pub fn export_onnx(&self, path: &str, quantize: Option<&str>) -> PyResult<()> {
+        let (model_bytes, ext_bytes) = match quantize {
+            None => {
+                if self.inner.is_quantized_int8() {
+                    rusket::onnx::export_gru4rec_onnx_int8(&self.inner).into_py_result()?
+                } else {
+                    rusket::onnx::export_gru4rec_onnx(&self.inner).into_py_result()?
+                }
+            }
+            Some("int8") => rusket::onnx::export_gru4rec_onnx_int8(&self.inner).into_py_result()?,
+            Some("fp32") => rusket::onnx::export_gru4rec_onnx(&self.inner).into_py_result()?,
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "Unsupported quantize mode {other:?}; expected None, 'fp32', or 'int8'."
+                )));
+            }
+        };
         let p = std::path::Path::new(path);
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
@@ -215,6 +327,12 @@ impl PyGru4RecModel {
     item_matches = None,
     user_matches = None,
     context_matches = None,
+    n_aux_tokens = 0,
+    predict_end = true,
+    multi_contexts = None,
+    context_slot_sizes = None,
+    aux_matches = None,
+    context_slot_matches = None,
 ))]
 pub fn gru4rec_fit_model(
     py: Python<'_>,
@@ -240,17 +358,35 @@ pub fn gru4rec_fit_model(
     item_matches: Option<Vec<(usize, usize)>>,
     user_matches: Option<Vec<(usize, usize)>>,
     context_matches: Option<Vec<(usize, usize)>>,
+    n_aux_tokens: usize,
+    predict_end: bool,
+    multi_contexts: Option<Vec<Vec<usize>>>,
+    context_slot_sizes: Option<Vec<usize>>,
+    aux_matches: Option<Vec<(usize, usize)>>,
+    context_slot_matches: Option<Vec<ContextSlotMatch>>,
 ) -> PyResult<PyGru4RecModel> {
     let prev = warm_start_model.map(|m| m.inner.clone());
     let i_match = item_matches.unwrap_or_default();
+    let a_match = aux_matches.unwrap_or_default();
     let u_match = user_matches.unwrap_or_default();
-    let c_match = context_matches.unwrap_or_default();
+    let c_slot_match = context_slot_matches.unwrap_or_else(|| {
+        context_matches
+            .filter(|v| !v.is_empty())
+            .map(|v| vec![(0usize, 0usize, v)])
+            .unwrap_or_default()
+    });
+    let eff_slot_sizes = context_slot_sizes.unwrap_or_else(|| vec![n_contexts]);
+    let eff_multi_ctxs = multi_contexts.or_else(|| contexts.map(|cs| cs.into_iter().map(|c| vec![c]).collect()));
 
     let inner = py
         .detach(|| {
-            let ws = prev
-                .as_ref()
-                .map(|p| (p, i_match.as_slice(), u_match.as_slice(), c_match.as_slice()));
+            let ws = prev.as_ref().map(|p| Gru4RecWarmStart {
+                prev: p,
+                item_matches: &i_match,
+                aux_matches: &a_match,
+                user_matches: &u_match,
+                context_slot_matches: &c_slot_match,
+            });
             Gru4Rec::new(factors)
                 .with_max_seq(max_seq)
                 .with_epochs(epochs)
@@ -262,15 +398,18 @@ pub fn gru4rec_fit_model(
                 .with_unknown_dropout(unknown_dropout)
                 .with_context_dropout(context_dropout)
                 .with_max_grad_norm(max_grad_norm)
+                .with_predict_end(predict_end)
                 .with_seed(seed)
-                .fit(
+                .fit_extended(
                     &sequences,
                     n_items,
+                    n_aux_tokens,
                     users.as_deref(),
                     n_users,
-                    contexts.as_deref(),
-                    n_contexts,
-                    ws,
+                    eff_multi_ctxs.as_deref(),
+                    &eff_slot_sizes,
+                    ws.as_ref(),
+                    &rusket::progress::NoopProgress,
                 )
         })
         .into_py_result()?;

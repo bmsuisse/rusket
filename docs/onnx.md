@@ -59,7 +59,10 @@ For models whose serialized tensor weights exceed the protobuf size limit, the R
 | **Factorization Machine** | `FM` | Feature matrix → sigmoid CTR probability |
 | **Markov-MF Sequential** | `FPMC` | User and previous-item inputs → next-item scores |
 | **Dimensionality Reduction** | `PCA`, `IncrementalPCA` | Feature vectors → centered & projected components |
-| **Neural Sequential** | `GRU4Rec`, `SASRec`, `BERT4Rec` | Rust-resident neural sequence encoder → next-item logits |
+| **Neural Sequential** | `GRU4Rec`, `SASRec`, `BERT4Rec` | Rust-resident neural sequence encoder → next-item logits (`GRU4Rec` adds 2D `context_ids [B, K]` for multi-slot contexts, optional `end_prob [B]` EOS output, and `quantize="int8"`) |
+
+> [!NOTE]
+> `GRU4Rec` supports optional symmetric per-row INT8 weight export via `model.export_onnx("gru4rec_int8.onnx", quantize="int8")`, or automatically when exported from a quantized model returned by `model.quantize_int8()`. When `n_context_slots == 1`, `context_ids` stays 1D `[batch]` for backward compatibility; when `n_context_slots > 1`, `context_ids` is 2D `[batch, n_context_slots]`.
 
 > [!NOTE]
 > `RP3Beta`, `SANSA`, `ItemKNN`, and `CoVisitation` store sparse CSR weights internally and are materialized to dense `float32` matrices during ONNX export. For very large catalogs, prefer low-rank models (`ALS`, `ELSA`, `LightFM`, `GRU4Rec`, `SASRec`).

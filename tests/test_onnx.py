@@ -150,24 +150,109 @@ def test_gru4rec_onnx_parity_empty_and_nonempty(tmp_path: Path) -> None:
     model.export_onnx(onnx_path)
     sess = rusket.OnnxSession(onnx_path)
 
-    # Compare raw logits for empty prefix [] (BOS only) and non-empty prefix [0, 1].
+    # Compare raw logits AND EOS stop probabilities for empty prefix [] (BOS only) and non-empty prefixes.
+    assert "end_prob" in sess.output_names
     for prefix, u_lbl, c_lbl in [([], "u1", "order"), ([0, 1], "u1", "order"), ([3, 2, 1], "u2", "quote")]:
         enc_prefix = [model._item_map[it] for it in prefix]
         u_id = model._user_map[u_lbl]
         c_id = model._context_map[c_lbl]
         rust_logits = model._rust_model.score_batch([enc_prefix], users=[u_id], contexts=[c_id])[0]
+        rust_end_prob = float(
+            model._rust_model.predict_end_probabilities([enc_prefix], users=[u_id], contexts=[c_id])[0]
+        )
 
         toks = np.array([[1, *(i + 3 for i in enc_prefix)]], dtype=np.int64).T  # [seq_len, batch=1]
         lens = np.array([toks.shape[0]], dtype=np.int32)
-        onnx_logits = sess.run(
+        outputs = sess.run(
             {
                 "tokens": toks,
                 "sequence_lens": lens,
                 "user_ids": np.array([u_id], dtype=np.int64),
                 "context_ids": np.array([c_id], dtype=np.int64),
             }
-        )[0][0]
+        )
+        onnx_logits = outputs[0][0]
+        onnx_end_prob = float(outputs[1][0])
         np.testing.assert_allclose(onnx_logits, rust_logits, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(onnx_end_prob, rust_end_prob, rtol=1e-4, atol=1e-4)
+
+
+def test_gru4rec_typed_multicontext_eos_and_int8_onnx_parity(tmp_path: Path) -> None:
+    seqs = [
+        [("section", "ext"), ("item", "sku_1"), ("item", "sku_2")],
+        [("section", "int"), ("item", "sku_3"), ("promo", "bundle"), ("item", "sku_4")],
+    ] * 8
+    users = ["u1", "u2"] * 8
+    ctxs = [
+        {"channel": "web", "doc_type": "order", "region": "eu"},
+        {"channel": "app", "doc_type": "quote", "region": "us"},
+    ] * 8
+    model = rusket.GRU4Rec(
+        factors=16,
+        max_seq=12,
+        epochs=30,
+        batch_size=8,
+        learning_rate=0.02,
+        unknown_dropout=0.0,
+        context_dropout=0.0,
+        predict_end=True,
+        seed=42,
+    ).fit(seqs, users=users, contexts=ctxs, target_event_type="item")
+
+    fp32_path = tmp_path / "gru_multi_fp32.onnx"
+    int8_path = tmp_path / "gru_multi_int8.onnx"
+    int8_from_q_path = tmp_path / "gru_multi_int8_from_q.onnx"
+    model.export_onnx(fp32_path)
+    model.export_onnx(int8_path, quantize="int8")
+    q_model = model.quantize_int8()
+    q_model.export_onnx(int8_from_q_path)
+
+    assert int8_path.stat().st_size < fp32_path.stat().st_size
+
+    fp32_sess = rusket.OnnxSession(fp32_path)
+    int8_sess = rusket.OnnxSession(int8_path)
+    int8_q_sess = rusket.OnnxSession(int8_from_q_path)
+    assert fp32_sess.input_names == ["tokens", "sequence_lens", "user_ids", "context_ids"]
+    assert fp32_sess.output_names == ["scores", "end_prob"]
+    assert fp32_sess.metadata["n_context_slots"] == "3"
+    assert fp32_sess.metadata["has_eos_head"] == "true"
+    assert fp32_sess.metadata["quantization"] == "fp32"
+    assert int8_sess.metadata["quantization"] == "int8"
+    assert int8_q_sess.metadata["quantization"] == "int8"
+
+    cases = [
+        ([("section", "ext")], "u1", ctxs[0]),
+        ([("section", "ext"), ("item", "sku_1"), ("item", "sku_2")], "u1", ctxs[0]),
+        ([("section", "int"), ("item", "sku_3"), ("promo", "bundle")], "u2", ctxs[1]),
+    ]
+    for prefix, u_lbl, c_dict in cases:
+        enc_prefix = model._encode_sequence(prefix)
+        u_id = model._user_map[u_lbl]
+        c_vec = model._encode_single_context(None, c_dict)
+        assert c_vec is not None
+        rust_logits = model._rust_model.score_batch([enc_prefix], users=[u_id], multi_contexts=[c_vec])[0]
+        rust_end = float(
+            model._rust_model.predict_end_probabilities([enc_prefix], users=[u_id], multi_contexts=[c_vec])[0]
+        )
+        rust_q_logits = q_model._rust_model.score_batch([enc_prefix], users=[u_id], multi_contexts=[c_vec])[0]
+
+        toks = np.array([[1, *(i + 3 for i in enc_prefix)]], dtype=np.int64).T
+        lens = np.array([toks.shape[0]], dtype=np.int32)
+        feeds = {
+            "tokens": toks,
+            "sequence_lens": lens,
+            "user_ids": np.array([u_id], dtype=np.int64),
+            "context_ids": np.array([c_vec], dtype=np.int64),
+        }
+        fp_out = fp32_sess.run(feeds)
+        np.testing.assert_allclose(fp_out[0][0], rust_logits, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(float(fp_out[1][0]), rust_end, rtol=1e-4, atol=1e-4)
+
+        q_out = int8_sess.run(feeds)
+        assert q_out[0].shape == (1, 4)
+        assert int(np.argmax(q_out[0][0])) == int(np.argmax(rust_logits))
+        assert int(np.argmax(q_out[0][0])) == int(np.argmax(rust_q_logits))
+        assert abs(float(q_out[1][0]) - rust_end) < 0.05
 
 
 def test_sasrec_and_bert4rec_onnx_parity(tmp_path: Path) -> None:

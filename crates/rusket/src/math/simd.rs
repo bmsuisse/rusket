@@ -290,6 +290,40 @@ pub fn norm(a: &[f32]) -> f32 {
     dot(a, a).sqrt()
 }
 
+/// Compute the integer dot product `sum((a[i] as i32) * (b[i] as i32))` for `i8` slices.
+///
+/// # Panics
+///
+/// Panics if `a.len() != b.len()`.
+#[inline]
+pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len(), "dot_i8: slice lengths must match");
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    let mut s4 = 0i32;
+    let mut s5 = 0i32;
+    let mut s6 = 0i32;
+    let mut s7 = 0i32;
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (ca, cb) in ac.iter().zip(bc) {
+        s0 += (ca[0] as i32) * (cb[0] as i32);
+        s1 += (ca[1] as i32) * (cb[1] as i32);
+        s2 += (ca[2] as i32) * (cb[2] as i32);
+        s3 += (ca[3] as i32) * (cb[3] as i32);
+        s4 += (ca[4] as i32) * (cb[4] as i32);
+        s5 += (ca[5] as i32) * (cb[5] as i32);
+        s6 += (ca[6] as i32) * (cb[6] as i32);
+        s7 += (ca[7] as i32) * (cb[7] as i32);
+    }
+    for (&xa, &xb) in ar.iter().zip(br) {
+        s0 += (xa as i32) * (xb as i32);
+    }
+    (s0 + s1 + s2 + s3) + (s4 + s5 + s6 + s7)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +391,21 @@ mod tests {
     #[should_panic(expected = "slice lengths must match")]
     fn dist_sq_panics_on_mismatched_lengths() {
         let _ = dist_sq(&[1.0, 2.0], &[1.0]);
+    }
+
+    #[test]
+    fn dot_i8_matches_reference() {
+        for &len in &LENGTHS {
+            let a: Vec<i8> = (0..len).map(|i| ((i as i32 * 37) % 255 - 127) as i8).collect();
+            let b: Vec<i8> = (0..len).map(|i| ((i as i32 * 53 + 11) % 255 - 127) as i8).collect();
+            let expected: i32 = a.iter().zip(&b).map(|(&x, &y)| (x as i32) * (y as i32)).sum();
+            assert_eq!(dot_i8(&a, &b), expected);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "slice lengths must match")]
+    fn dot_i8_panics_on_mismatched_lengths() {
+        let _ = dot_i8(&[1, 2], &[1]);
     }
 }

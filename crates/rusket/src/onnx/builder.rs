@@ -3,7 +3,7 @@
 use crate::onnx::proto::{
     DataType, Dim, ONNX_OPSET_VERSION, ProtoWriter, attr_float, attr_int, attr_ints, attr_string, attr_strings,
     encode_model, encode_node, encode_tensor_external, encode_tensor_inline, encode_value_info, f32_to_le_bytes,
-    i64_to_le_bytes,
+    i8_to_le_bytes, i64_to_le_bytes,
 };
 
 /// Default threshold above which a single initializer spills into an external data file (1.5 GiB).
@@ -69,6 +69,13 @@ impl GraphBuilder {
         name.to_owned()
     }
 
+    /// Add an `int8` tensor initializer.
+    pub fn add_i8_tensor(&mut self, name: &str, dims: &[i64], data: &[i8]) -> String {
+        let raw = i8_to_le_bytes(data);
+        self.add_raw_tensor(name, DataType::Int8, dims, &raw);
+        name.to_owned()
+    }
+
     /// Add an `int64` tensor initializer.
     pub fn add_i64_tensor(&mut self, name: &str, dims: &[i64], data: &[i64]) -> String {
         let raw = i64_to_le_bytes(data);
@@ -106,6 +113,13 @@ impl GraphBuilder {
     pub fn gather(&mut self, data: &str, indices: &str, axis: i64) -> String {
         let out = self.fresh("gather");
         self.add_node("Gather", &[data, indices], &[&out], &[attr_int("axis", axis)]);
+        out
+    }
+
+    /// Emit `Cast(x, to=to)`.
+    pub fn cast(&mut self, x: &str, to: DataType) -> String {
+        let out = self.fresh("cast");
+        self.add_node("Cast", &[x], &[&out], &[attr_int("to", to as i64)]);
         out
     }
 

@@ -13,7 +13,10 @@ pub mod transition;
 
 pub use bert4rec::{Bert4Rec, Bert4RecModel};
 pub use fpmc::{Fpmc, FpmcModel};
-pub use gru4rec::{BOS_TOKEN, Gru4Rec, Gru4RecModel, PAD_TOKEN, SPECIAL_TOKENS, UNK_TOKEN};
+pub use gru4rec::{
+    BOS_TOKEN, ContextSlotMatch, Gru4Rec, Gru4RecInt8Weights, Gru4RecModel, Gru4RecWarmStart, PAD_TOKEN,
+    QuantizedMatrixI8, SPECIAL_TOKENS, UNK_TOKEN,
+};
 pub use sasrec::{SasRec, SasRecModel};
 pub use transformer::{Activation, AdamW, AdamWState, LayerNorm, TransformerBlock};
 pub use transition::{BoostProfile, ColdStartTier, NextItemTransition, NextItemTransitionModel};

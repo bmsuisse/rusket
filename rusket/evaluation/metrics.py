@@ -384,8 +384,10 @@ def evaluate_next_item(
         Mapping from slice name to metric dictionary.
     """
     from collections import defaultdict
+    from collections.abc import Mapping
 
     known_items: set[Any] = set(getattr(model, "_item_map", {}).keys())
+    target_ev_type = getattr(model, "_target_event_type", None)
 
     prefixes: list[list[Any]] = []
     targets: list[Any] = []
@@ -398,7 +400,14 @@ def evaluate_next_item(
     for idx, seq in enumerate(sequences):
         limit = len(seq) if max_positions is None else min(len(seq), max_positions)
         for pos in range(limit):
-            target = seq[pos]
+            ev = seq[pos]
+            if target_ev_type is not None and isinstance(ev, tuple) and len(ev) == 2:
+                ev_type, val = ev
+                if ev_type != target_ev_type:
+                    continue
+                target = val
+            else:
+                target = ev
             if active_targets is not None and target not in active_targets:
                 continue
             prefixes.append(list(seq[:pos]))
@@ -441,7 +450,11 @@ def evaluate_next_item(
         if pos < len(ordinals):
             slices.append(ordinals[pos])
         if ex_contexts is not None:
-            ctx_lbl = str(ex_contexts[idx])
+            ctx_val = ex_contexts[idx]
+            if isinstance(ctx_val, Mapping):
+                ctx_lbl = ",".join(f"{k}={v}" for k, v in sorted(ctx_val.items(), key=lambda kv: str(kv[0])))
+            else:
+                ctx_lbl = str(ctx_val)
             slices.append(f"context_{ctx_lbl}")
             if pos < len(ordinals):
                 slices.append(f"{ordinals[pos]}_{ctx_lbl}")

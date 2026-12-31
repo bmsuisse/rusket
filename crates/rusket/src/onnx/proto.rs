@@ -23,6 +23,8 @@ pub const ONNX_OPSET_VERSION: i64 = 17;
 pub enum DataType {
     /// 32-bit IEEE-754 float.
     Float = 1,
+    /// 8-bit signed integer.
+    Int8 = 3,
     /// 32-bit signed integer.
     Int32 = 6,
     /// 64-bit signed integer.
@@ -308,6 +310,11 @@ pub fn encode_tensor_external(
     w.write_message(13, &encode_kv("length", &length.to_string()));
     w.write_int64(14, 1); // DataLocation::EXTERNAL = 1
     w
+}
+
+/// Helper to convert an `&[i8]` slice to raw two's-complement bytes.
+pub fn i8_to_le_bytes(data: &[i8]) -> Vec<u8> {
+    data.iter().map(|&v| v as u8).collect()
 }
 
 /// Helper to convert an `&[f32]` slice to packed little-endian bytes.

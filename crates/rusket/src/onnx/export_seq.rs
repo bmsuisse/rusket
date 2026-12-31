@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::onnx::builder::GraphBuilder;
 use crate::onnx::proto::{DataType, Dim, attr_int};
-use crate::sequential::gru4rec::SPECIAL_TOKENS;
+use crate::sequential::gru4rec::{Gru4RecInt8Weights, QuantizedMatrixI8, SPECIAL_TOKENS};
 use crate::sequential::transformer::{Activation, LN_EPS, TransformerBlock};
 use crate::sequential::{Bert4RecModel, Gru4RecModel, SasRecModel};
 
@@ -18,28 +18,107 @@ fn transpose_row_major(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-/// Export a fitted [`Gru4RecModel`] to ONNX opset 17.
+fn transpose_row_major_i8(data: &[i8], rows: usize, cols: usize) -> Vec<i8> {
+    let mut out = vec![0i8; rows * cols];
+    for r in 0..rows {
+        let src = &data[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            out[c * rows + r] = src[c];
+        }
+    }
+    out
+}
+
+#[cfg(feature = "sequential")]
+fn build_gru4rec_common_inputs_and_h0(gb: &mut GraphBuilder, model: &Gru4RecModel) -> (String, String, usize, usize) {
+    let d = model.factors();
+    let n_users = model.n_users();
+    let n_slots = model.n_context_slots();
+    let slot_sizes = model.context_slot_sizes();
+
+    gb.add_input("tokens", DataType::Int64, &[Dim::sym("seq_len"), Dim::sym("batch")]);
+    gb.add_input("sequence_lens", DataType::Int32, &[Dim::sym("batch")]);
+    gb.add_input("user_ids", DataType::Int64, &[Dim::sym("batch")]);
+    if n_slots == 1 {
+        gb.add_input("context_ids", DataType::Int64, &[Dim::sym("batch")]);
+    } else {
+        gb.add_input(
+            "context_ids",
+            DataType::Int64,
+            &[Dim::sym("batch"), Dim::fixed(n_slots)],
+        );
+    }
+
+    let ue = gb.add_f32_tensor("user_emb", &[(n_users + 1) as i64, d as i64], model.user_embeddings());
+    let u_vec = gb.gather(&ue, "user_ids", 0);
+
+    let mut h0_2d = u_vec;
+    if n_slots == 1 {
+        let ce = gb.add_f32_tensor(
+            "context_emb",
+            &[(slot_sizes[0] + 1) as i64, d as i64],
+            model.context_embeddings(),
+        );
+        let c_vec = gb.gather(&ce, "context_ids", 0);
+        h0_2d = gb.add(&h0_2d, &c_vec);
+    } else {
+        for (slot, &nk) in slot_sizes.iter().enumerate() {
+            let name = if slot == 0 {
+                "context_emb".to_owned()
+            } else {
+                format!("context_emb_{slot}")
+            };
+            let tbl = model.context_slot_embeddings(slot).unwrap_or(&[]);
+            let ce = gb.add_f32_tensor(&name, &[(nk + 1) as i64, d as i64], tbl);
+            let idx_name = format!("ctx_slot_idx_{slot}");
+            let slot_idx = gb.add_i64_tensor(&idx_name, &[], &[slot as i64]);
+            let slot_ids = gb.gather("context_ids", &slot_idx, 1);
+            let c_vec = gb.gather(&ce, &slot_ids, 0);
+            h0_2d = gb.add(&h0_2d, &c_vec);
+        }
+    }
+    let h0 = gb.unsqueeze(&h0_2d, &[0]);
+    (h0, "context_ids".to_owned(), n_slots, model.n_aux_tokens())
+}
+
+#[cfg(feature = "sequential")]
+fn emit_gru4rec_eos_head(gb: &mut GraphBuilder, h_last: &str, model: &Gru4RecModel, d: usize) {
+    if let Some((w_eos, b_eos)) = model.eos_weights() {
+        gb.add_output("end_prob", DataType::Float, &[Dim::sym("batch")]);
+        let w_eos_t = gb.add_f32_tensor("w_eos", &[d as i64, 1], w_eos);
+        let b_eos_t = gb.add_f32_tensor("b_eos", &[1], &[b_eos]);
+        let eos_mm = gb.matmul(h_last, &w_eos_t);
+        let eos_logit = gb.add(&eos_mm, &b_eos_t);
+        let eos_sig = gb.sigmoid(&eos_logit);
+        let sq_axes = gb.add_i64_tensor("eos_sq_axes", &[1], &[1]);
+        gb.add_node("Squeeze", &[&eos_sig, &sq_axes], &["end_prob"], &[]);
+    }
+}
+
+/// Export a fitted [`Gru4RecModel`] to ONNX opset 17 (FP32 weights).
 ///
-/// Exact match to `gru4rec.rs`:
+/// Exact match to `gru4rec`:
 /// - `linear_before_reset = 1`
 /// - ONNX gate order `[z, r, h]` (reordered from Rust's `[r, z, n]`)
-/// - `h_0 = user_emb[user_ids] + context_emb[context_ids]`
-/// - Output projection uses only catalog rows `item_emb[SPECIAL_TOKENS..]` (excluding `PAD/BOS/UNK`).
+/// - `h_0 = user_emb[user_ids] + sum_k context_emb_k[context_ids_k]`
+/// - Input embedding table covers `PAD/BOS/UNK` + target items + auxiliary tokens.
+/// - Output projection uses only catalog rows `item_emb[SPECIAL_TOKENS..SPECIAL_TOKENS + n_items]`.
 ///
 /// Inputs:
-/// - `tokens: int64 [seq_len, batch]` (caller provides `[BOS=1, item_0 + 3, ...]`)
+/// - `tokens: int64 [seq_len, batch]` (caller provides `[BOS=1, tok_0 + 3, ...]`)
 /// - `sequence_lens: int32 [batch]`
 /// - `user_ids: int64 [batch]` (`0` for unknown)
-/// - `context_ids: int64 [batch]` (`0` for missing)
+/// - `context_ids: int64 [batch]` when `n_context_slots == 1`, else `int64 [batch, n_context_slots]`
 ///
-/// Output:
+/// Outputs:
 /// - `scores: float32 [batch, n_items]`
+/// - `end_prob: float32 [batch]` (only when `model.has_eos_head()`)
 #[cfg(feature = "sequential")]
 pub fn export_gru4rec_onnx(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8>)> {
     let d = model.factors();
     let n_items = model.n_items();
-    let n_users = model.n_users();
-    let n_contexts = model.n_contexts();
+    let n_aux = model.n_aux_tokens();
+    let n_vocab = n_items + n_aux;
 
     let (w_ir, w_iz, w_in, w_hr, w_hz, w_hn, b_ir, b_iz, b_in, b_hr, b_hz, b_hn) = model.gru_weights();
 
@@ -63,41 +142,140 @@ pub fn export_gru4rec_onnx(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8>)> {
     b_onnx.extend_from_slice(b_hn);
 
     let mut gb = GraphBuilder::new("rusket_gru4rec");
-    gb.add_input("tokens", DataType::Int64, &[Dim::sym("seq_len"), Dim::sym("batch")]);
-    gb.add_input("sequence_lens", DataType::Int32, &[Dim::sym("batch")]);
-    gb.add_input("user_ids", DataType::Int64, &[Dim::sym("batch")]);
-    gb.add_input("context_ids", DataType::Int64, &[Dim::sym("batch")]);
+    let (h0, _ctx_name, n_slots, _) = build_gru4rec_common_inputs_and_h0(&mut gb, model);
     gb.add_output("scores", DataType::Float, &[Dim::sym("batch"), Dim::fixed(n_items)]);
 
     let item_emb_all = model.item_embeddings();
-    let ie = gb.add_f32_tensor("item_emb", &[(n_items + SPECIAL_TOKENS) as i64, d as i64], item_emb_all);
-    let ue = gb.add_f32_tensor("user_emb", &[(n_users + 1) as i64, d as i64], model.user_embeddings());
-    let ce = gb.add_f32_tensor(
-        "context_emb",
-        &[(n_contexts + 1) as i64, d as i64],
-        model.context_embeddings(),
-    );
+    let ie = gb.add_f32_tensor("item_emb", &[(n_vocab + SPECIAL_TOKENS) as i64, d as i64], item_emb_all);
     let w_t = gb.add_f32_tensor("gru_w", &[1, (3 * d) as i64, d as i64], &w_onnx);
     let r_t = gb.add_f32_tensor("gru_r", &[1, (3 * d) as i64, d as i64], &r_onnx);
     let b_t = gb.add_f32_tensor("gru_b", &[1, (6 * d) as i64], &b_onnx);
 
-    let catalog_emb = &item_emb_all[SPECIAL_TOKENS * d..];
+    let catalog_end = (SPECIAL_TOKENS + n_items) * d;
+    let catalog_emb = &item_emb_all[SPECIAL_TOKENS * d..catalog_end];
     let cat_t_data = transpose_row_major(catalog_emb, n_items, d);
     let cat_t = gb.add_f32_tensor("catalog_emb_t", &[d as i64, n_items as i64], &cat_t_data);
 
     let x = gb.gather(&ie, "tokens", 0);
-    let u_vec = gb.gather(&ue, "user_ids", 0);
-    let c_vec = gb.gather(&ce, "context_ids", 0);
-    let h0_2d = gb.add(&u_vec, &c_vec);
-    let h0 = gb.unsqueeze(&h0_2d, &[0]);
-
     let (_y, y_h) = gb.gru(&x, &w_t, &r_t, &b_t, "sequence_lens", &h0, d);
     let h_last = gb.squeeze(&y_h, &[0]);
     gb.add_node("MatMul", &[&h_last, &cat_t], &["scores"], &[]);
+    emit_gru4rec_eos_head(&mut gb, &h_last, model, d);
 
     let n_items_s = n_items.to_string();
+    let n_aux_s = n_aux.to_string();
     let d_s = d.to_string();
-    Ok(gb.finish(&[("model_type", "gru4rec"), ("n_items", &n_items_s), ("factors", &d_s)]))
+    let n_slots_s = n_slots.to_string();
+    let has_eos_s = if model.has_eos_head() { "true" } else { "false" };
+    Ok(gb.finish(&[
+        ("model_type", "gru4rec"),
+        ("n_items", &n_items_s),
+        ("n_aux_tokens", &n_aux_s),
+        ("factors", &d_s),
+        ("n_context_slots", &n_slots_s),
+        ("has_eos_head", has_eos_s),
+        ("quantization", "fp32"),
+    ]))
+}
+
+#[cfg(feature = "sequential")]
+fn stack_three_i8_matrices(a: &QuantizedMatrixI8, b: &QuantizedMatrixI8, c: &QuantizedMatrixI8) -> (Vec<i8>, Vec<f32>) {
+    let mut data = Vec::with_capacity(a.data.len() + b.data.len() + c.data.len());
+    data.extend_from_slice(&a.data);
+    data.extend_from_slice(&b.data);
+    data.extend_from_slice(&c.data);
+    let mut scales = Vec::with_capacity(a.scales.len() + b.scales.len() + c.scales.len());
+    scales.extend_from_slice(&a.scales);
+    scales.extend_from_slice(&b.scales);
+    scales.extend_from_slice(&c.scales);
+    (data, scales)
+}
+
+/// Export a fitted [`Gru4RecModel`] to ONNX opset 17 with symmetric per-row INT8 weights.
+///
+/// Uses `Cast(Int8 -> Float) * scale` dequantization so any standard ONNX Runtime CPU/GPU
+/// provider executes the graph natively with 4x smaller weight storage for embeddings and
+/// GRU matrices. Inputs and outputs match [`export_gru4rec_onnx`].
+#[cfg(feature = "sequential")]
+pub fn export_gru4rec_onnx_int8(model: &Gru4RecModel) -> Result<(Vec<u8>, Vec<u8>)> {
+    let d = model.factors();
+    let n_items = model.n_items();
+    let n_aux = model.n_aux_tokens();
+    let n_vocab = n_items + n_aux;
+    let vocab_rows = n_vocab + SPECIAL_TOKENS;
+    let q = model
+        .int8_weights()
+        .cloned()
+        .unwrap_or_else(|| Gru4RecInt8Weights::from_model(model));
+
+    // ONNX GRU expects gate order [z, r, h].
+    let (w_data, w_scales) = stack_three_i8_matrices(&q.w_iz, &q.w_ir, &q.w_in);
+    let (r_data, r_scales) = stack_three_i8_matrices(&q.w_hz, &q.w_hr, &q.w_hn);
+
+    let (_, _, _, _, _, _, b_ir, b_iz, b_in, b_hr, b_hz, b_hn) = model.gru_weights();
+    let mut b_onnx = Vec::with_capacity(6 * d);
+    b_onnx.extend_from_slice(b_iz);
+    b_onnx.extend_from_slice(b_ir);
+    b_onnx.extend_from_slice(b_in);
+    b_onnx.extend_from_slice(b_hz);
+    b_onnx.extend_from_slice(b_hr);
+    b_onnx.extend_from_slice(b_hn);
+
+    let mut gb = GraphBuilder::new("rusket_gru4rec_int8");
+    let (h0, _ctx_name, n_slots, _) = build_gru4rec_common_inputs_and_h0(&mut gb, model);
+    gb.add_output("scores", DataType::Float, &[Dim::sym("batch"), Dim::fixed(n_items)]);
+
+    let ie_q = gb.add_i8_tensor("item_emb_q", &[vocab_rows as i64, d as i64], &q.item_emb.data);
+    let ie_sc = gb.add_f32_tensor("item_emb_scale", &[vocab_rows as i64], &q.item_emb.scales);
+    let w_q = gb.add_i8_tensor("gru_w_q", &[1, (3 * d) as i64, d as i64], &w_data);
+    let w_sc = gb.add_f32_tensor("gru_w_scale", &[1, (3 * d) as i64, 1], &w_scales);
+    let r_q = gb.add_i8_tensor("gru_r_q", &[1, (3 * d) as i64, d as i64], &r_data);
+    let r_sc = gb.add_f32_tensor("gru_r_scale", &[1, (3 * d) as i64, 1], &r_scales);
+    let b_t = gb.add_f32_tensor("gru_b", &[1, (6 * d) as i64], &b_onnx);
+
+    let cat_start = SPECIAL_TOKENS * d;
+    let cat_end = (SPECIAL_TOKENS + n_items) * d;
+    let cat_t_q_data = transpose_row_major_i8(&q.item_emb.data[cat_start..cat_end], n_items, d);
+    let cat_t_q = gb.add_i8_tensor("catalog_emb_t_q", &[d as i64, n_items as i64], &cat_t_q_data);
+    let cat_sc = gb.add_f32_tensor(
+        "catalog_emb_scale",
+        &[1, n_items as i64],
+        &q.item_emb.scales[SPECIAL_TOKENS..SPECIAL_TOKENS + n_items],
+    );
+
+    let x_q = gb.gather(&ie_q, "tokens", 0);
+    let x_f = gb.cast(&x_q, DataType::Float);
+    let x_sc_g = gb.gather(&ie_sc, "tokens", 0);
+    let x_sc = gb.unsqueeze(&x_sc_g, &[-1]);
+    let x = gb.mul(&x_f, &x_sc);
+
+    let w_f_raw = gb.cast(&w_q, DataType::Float);
+    let w_f = gb.mul(&w_f_raw, &w_sc);
+    let r_f_raw = gb.cast(&r_q, DataType::Float);
+    let r_f = gb.mul(&r_f_raw, &r_sc);
+
+    let (_y, y_h) = gb.gru(&x, &w_f, &r_f, &b_t, "sequence_lens", &h0, d);
+    let h_last = gb.squeeze(&y_h, &[0]);
+
+    let cat_f_raw = gb.cast(&cat_t_q, DataType::Float);
+    let cat_f = gb.mul(&cat_f_raw, &cat_sc);
+    gb.add_node("MatMul", &[&h_last, &cat_f], &["scores"], &[]);
+    emit_gru4rec_eos_head(&mut gb, &h_last, model, d);
+
+    let n_items_s = n_items.to_string();
+    let n_aux_s = n_aux.to_string();
+    let d_s = d.to_string();
+    let n_slots_s = n_slots.to_string();
+    let has_eos_s = if model.has_eos_head() { "true" } else { "false" };
+    Ok(gb.finish(&[
+        ("model_type", "gru4rec"),
+        ("n_items", &n_items_s),
+        ("n_aux_tokens", &n_aux_s),
+        ("factors", &d_s),
+        ("n_context_slots", &n_slots_s),
+        ("has_eos_head", has_eos_s),
+        ("quantization", "int8"),
+    ]))
 }
 
 #[cfg(feature = "sequential")]

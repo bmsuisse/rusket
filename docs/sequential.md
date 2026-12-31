@@ -58,14 +58,17 @@ print(f"Train rows: {len(train_df)}, Val: {len(val_df)}, Test: {len(test_df)}, E
 
 ---
 
-## `GRU4Rec` (BOS Cold Start, User/Context Conditioning, Warm Start)
+## `GRU4Rec` (BOS Cold Start, Typed Events, EOS Head, Multi-Context, INT8)
 
 `GRU4Rec` is a weight-tied 1-layer GRU written in pure Rust with:
 
 - **Position-0 cold start**: a learned `BOS` token lets you predict the very first item from an empty prefix `[]`.
-- **User & context conditioning**: initializes hidden state $h_0 = \text{user\_emb}[u] + \text{context\_emb}[c]$ with `context_dropout` regularization.
+- **Typed / heterogeneous sequence events**: pass `(event_type, value)` tuples (or `event_type_col` in `from_transactions`) with `target_event_type="item"`. Auxiliary events condition the GRU hidden state and receive BPTT gradients without ever entering the target softmax or top-K output.
+- **Native EOS stop-probability head**: enabled by default (`predict_end=True`), exposing `predict_end_probability()` and `predict_end_probabilities()` while keeping EOS out of ranked items.
+- **Multi-slot header context conditioning**: initializes hidden state $h_0 = \text{user\_emb}[u] + \sum_k \text{context\_emb}_k[c_k]$ with independent per-slot `context_dropout` (`context_cols` / `contexts: Mapping[str, Any]`, fully backward compatible with singular `context_col` / `context`).
 - **Sampled softmax**: switches automatically from full softmax to negative sampling when `n_items > sampled_softmax_threshold`.
-- **Warm start**: transfers GRU weights and matched item/user/context embedding rows by original label when vocabularies grow.
+- **Warm start**: transfers GRU weights, EOS head, and matched target/auxiliary item, user, and named context-slot embedding rows when vocabularies grow.
+- **INT8 quantized inference & ONNX export**: call `quantize_int8()` for symmetric per-row INT8 CPU serving or `export_onnx(..., quantize="int8")`.
 
 ```python
 import rusket
@@ -89,10 +92,44 @@ model.fit(train_seqs, users=train_users, contexts=train_ctxs)
 # Cold-start prediction at position 0 (empty prefix [])
 items, scores = model.recommend_items([], n=3, user="u1", context="web")
 
+# Predict sequence termination probability
+p_end = model.predict_end_probability(["A", "B"], user="u1", context="web")
+
 # Warm-start on a newer batch with an expanded item vocabulary
 new_seqs = [["A", "B", "E"], ["B", "E", "C"], ["A", "C", "E"]]
 updated = rusket.GRU4Rec(factors=32, max_seq=16, epochs=3, seed=42)
 updated.fit(new_seqs, warm_start=model)
+```
+
+Typed events, multi-slot header contexts, and INT8 quantization:
+
+```python
+import rusket
+
+typed_seqs = [
+    [("section", "exterior"), ("item", "sku_101"), ("item", "sku_204")],
+    [("section", "interior"), ("item", "sku_305"), ("promo", "bundle"), ("item", "sku_309")],
+]
+typed_ctxs = [
+    {"channel": "web", "document_type": "order", "region": "eu"},
+    {"channel": "app", "document_type": "quote", "region": "us"},
+]
+
+typed_model = rusket.GRU4Rec(factors=16, max_seq=16, epochs=5, seed=42).fit(
+    typed_seqs,
+    contexts=typed_ctxs,
+    target_event_type="item",
+)
+recs, scores = typed_model.recommend_items(
+    [("section", "exterior"), ("item", "sku_101")],
+    n=3,
+    contexts={"channel": "web", "document_type": "order", "region": "eu"},
+)
+stop_p = typed_model.predict_end_probability(
+    [("section", "exterior"), ("item", "sku_101"), ("item", "sku_204")],
+    contexts={"channel": "web", "document_type": "order", "region": "eu"},
+)
+int8_model = typed_model.quantize_int8()
 ```
 
 ---
