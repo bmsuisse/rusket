@@ -18,22 +18,23 @@ Default features: `["mining", "recommend", "evaluation", "parallel"]`.
 | Feature | Description |
 |---|---|
 | `mining` | FP-Growth, Eclat, FIN, NegFIN, LCM, HUPM/EFIM, PrefixSpan, association rules, streaming miner |
-| `recommend` | ALS (CG/Cholesky/eALS), BPR, FunkSVD, SVD++, EASE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased |
-| `sequential` | FPMC, SASRec/gSASRec, BERT4Rec (full Rust backprop transformer) |
+| `recommend` | ALS (CG/Cholesky/eALS), BPR, FunkSVD, SVD++, CoVisitation, LightFM, EASE/FEASE/RDLAE, RP3Beta, ELSA, SANSA, GFCF, ItemKNN, UserKNN, LightGCN, FM, NMF, ContentBased, `SparsePrior`, exact `explain()` attribution |
+| `sequential` | FPMC, SASRec/gSASRec, BERT4Rec, GRU4Rec (typed events, EOS stop head, multi-context, INT8), NextItemTransition |
 | `evaluation` | NDCG, HitRate, Precision, Recall, splitting, cross-validation, multi-stage `Pipeline` |
-| `embed` | PCA, IncrementalPCA, PaCMAP, NN-Descent, native ANN index |
+| `embed` | PCA, IncrementalPCA, PaCMAP, NN-Descent, native ANN index, `EmbeddingAligner`, `RQKMeans` / `SemanticIDTokenizer`, MIPS-to-cosine, `rrf_fuse` |
 | `parallel` | Rayon multi-threading |
 | `serde` | `serde::Serialize` / `Deserialize` derives |
-| `safetensors` | Portable `.rusket` (`manifest.json` + `tensors.safetensors`) model I/O interoperable with Python |
+| `safetensors` | Portable `.rusket` (`manifest.json` + `tensors.safetensors`) model I/O interoperable with Python (incl. `CoVisitationModel`, `SparsePrior`, `Gru4RecModel`) |
 | `arrow` | Zero-copy Arrow array ingestion |
+| `onnx` | Pure-Rust zero-dependency opset-17 ONNX protobuf export (including INT8 `GRU4Rec`) |
 | `full` | Enables all features |
 
 ```toml
 [dependencies]
-rusket = "0.2"
+rusket = "0.7"
 
 # Or minimal pattern-mining build:
-# rusket = { version = "0.2", default-features = false, features = ["mining"] }
+# rusket = { version = "0.7", default-features = false, features = ["mining"] }
 ```
 
 ---

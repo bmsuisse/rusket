@@ -18,7 +18,7 @@
 
 ---
 
-**rusket** (v0.3.0) is a high-performance Recommender Engine and Market Basket Analysis library with a **pure-Rust core** and **zero Python runtime dependencies** (`dependencies = []`). No PyTorch, no TensorFlow, no JVM, no OpenBLAS required — just `pip install rusket` and go.
+**rusket** (v0.7.0) is a high-performance Recommender Engine and Market Basket Analysis library with a **pure-Rust core** and **zero Python runtime dependencies** (`dependencies = []`). No PyTorch, no TensorFlow, no JVM, no OpenBLAS required — just `pip install rusket` and go.
 
 - **Zero-copy modern data stack:** Native **Arrow PyCapsule** (`__arrow_c_stream__`) interop for **DuckDB**, **Polars**, **Pandas (Arrow)**, **PySpark**, and **Databricks** in both directions.
 - **Pure-Rust crate:** Use the standalone [`rusket`](https://crates.io/crates/rusket) crate on crates.io with zero Python/PyO3 dependencies — see the [Rust guide](docs/rust.md).
@@ -35,7 +35,17 @@
 
 ---
 
-## ✨ What's New in v0.3.0 & Feature Highlights
+## ✨ What's New in v0.7.0 & Feature Highlights
+
+### LLM + RecSys Primitives (v0.7.0)
+- **`EmbeddingAligner` / `align_embeddings` / `blend_embeddings`** — closed-form weighted ridge projection in Rust (`faer`, RLMRec / KAR style) mapping LLM or content embeddings into collaborative factor space in milliseconds for day-0 cold-start SKUs with empirical-Bayes shrinkage blending.
+- **`SparsePrior`** — Amazon COSMO-style sparse typed item-item prior graph `(src, dst, weight, relation)` blended via `apply_prior()` into sparse recommenders (`ItemKNN`, `RP3Beta`, `SANSA`, `CoVisitation`, etc.) at large catalog scale.
+- **Exact Score Attribution (`.explain()`)** — Amazon Explainable Complements–style deterministic attribution returning `ScoreExplanation` / `FactorExplanation` (`.to_dict()`) over contributing history items and prior relations.
+- **Stable `SemanticIDTokenizer` / `RQKMeans`** — residual and projected k-means quantization (PRQ-KMeans) with persistent zero-collision suffix deduplication across catalog updates.
+
+### Production Serving & Hybrid Search (v0.7.0)
+- **Unified online serving contract** — `recommend_for_basket`, `recommend_for_user`, `active_mask`, `score_candidates`, `rrf_fuse`, and multi-stage `Pipeline`.
+- **Non-destructive Meilisearch hybrid export & retrieval** — `export_meilisearch`, `export_meilisearch_multi`, `export_meilisearch_dual_cf`, and `MeilisearchRetriever`, plus `mips_to_cosine_items` / `mips_to_cosine_queries`.
 
 ### SOTA Recommenders
 - **`CoVisitation`** — multi-event, time-decayed, popularity-debiased co-visitation (Kaggle OTTO style).
@@ -45,27 +55,26 @@
 - **Linear & Graph CF** — **`ELSA`**, **`SANSA`**, **`RP3Beta`**, **`GFCF`**, **`LightGCN`**, and **`ItemKNN`** / **`UserKNN`** (BM25 / TF-IDF / Cosine / Count).
 - **Matrix Factorization & CTR** — **`ALS`** (SIMD `f32` CG, Cholesky, eALS, Anderson acceleration), **`BPR`**, **`SVD` / `SVD++`**, **`NMF`**, and **`FM`** (Factorization Machines).
 
-### Sequential & Next-Item Prediction
-- **`GRU4Rec`** — weight-tied GRU next-item predictor with `BOS`/`UNK` cold start, user+context embeddings, warm start, and real Rust BPTT.
+### Sequential & Next-Item Prediction (v0.6+)
+- **`GRU4Rec`** — weight-tied GRU next-item predictor with `BOS`/`UNK` cold start, typed multi-event sequences, learned EOS stop head, multi-context embeddings, warm start, real Rust BPTT, and **INT8 quantized pure-Rust ONNX export**.
 - **`NextItemTransition`** — distance-decayed multi-order Markov model with cold-start backoff and end probability.
 - **Transformer & Markov** — **`SASRec`** (gSASRec), **`BERT4Rec`**, and **`FPMC`**.
 - **Leakage-free evaluation** — `group_temporal_split` and `evaluate_next_item`.
 
-### Generative RecSys
-- **`SemanticIDTokenizer` / `RQKMeans`** — residual and projected k-means quantization (PRQ-KMeans) that maps dense item embeddings into zero-collision deduplicated Semantic IDs.
-
 ### Zero-Dependency ONNX Export & Serving
 - Pure-Rust opset-17 protobuf encoder (`export_onnx()` / `model.export_onnx(path)`) requiring zero external dependencies (`onnx`, `torch`, or `onnxruntime` not needed to export).
-- Covers **MF** (`ALS`, `BPR`, `SVD`, `NMF`), **linear/graph** (`EASE`, `ELSA`, `SANSA`, `RP3Beta`, `GFCF`, `LightGCN`, `ItemKNN`), **`FM`**, **`FPMC`**, **`PCA` / `IncrementalPCA`**, **`GRU4Rec`**, **`SASRec`**, and **`BERT4Rec`**.
+- Covers **MF** (`ALS`, `BPR`, `SVD`, `NMF`), **linear/graph** (`EASE`, `ELSA`, `SANSA`, `RP3Beta`, `GFCF`, `LightGCN`, `ItemKNN`), **`FM`**, **`FPMC`**, **`PCA` / `IncrementalPCA`**, **`GRU4Rec`** (incl. INT8), **`SASRec`**, and **`BERT4Rec`**.
 - Lazy **`OnnxSession`** wrapper for inference via `pip install "rusket[onnx]"`.
 
 ### Market Basket & Pattern Mining
 - **`FPGrowth`**, **`ECLAT`**, **`LCM`**, **`NegFIN`**, **`HUPM` / `EFIM`** (high-utility profit mining), **`PrefixSpan`** (sequential patterns), and **`association_rules`**.
 - Streaming out-of-core **`FPMiner`** built on **`AHashMap<i64, Vec<u32>>`** for fast chunked ingestion via NumPy arrays or Arrow streams (`add_chunk`, `add_arrow_stream`).
 
-### Zero-Copy Data Stack & Serving
+### Zero-Copy Data Stack, Persistence & Safety
 - **DuckDB** (`mine_duckdb`, `recommend_table()`), **Polars**, **Pandas (Arrow)**, **PySpark**, and **Databricks** via `__arrow_c_stream__`.
-- Native **HNSW ANN** retrieval (`HybridEmbeddingIndex`), portable **`.rusket` safetensors** persistence, and vector DB export (LanceDB, Qdrant, FAISS).
+- Expanded portable **`.rusket` safetensors** persistence (including `CoVisitationModel`, `SparsePrior`, and `Gru4RecModel` alongside MF, linear, graph, and sequential models).
+- Native **HNSW ANN** retrieval (`HybridEmbeddingIndex`) and vector DB export (LanceDB, Qdrant, FAISS, ChromaDB, pgvector, Meilisearch).
+- Full **Python 3.10–3.15** support (`PyO3 0.30`), strict kwargs validation across constructors and `.mine()`, canonical non-mutating CSR handling, and `ty` type-checking.
 
 ---
 
@@ -84,13 +93,15 @@ pip install "rusket[duckdb]"   # DuckDB zero-copy Arrow PyCapsule interop
 pip install "rusket[polars]"   # Polars support
 pip install "rusket[pandas]"   # Pandas / NumPy support
 pip install "rusket[onnx]"     # OnnxSession runtime serving (export itself needs zero deps)
+pip install "rusket[tuning]"   # Optuna hyperparameter optimization
+pip install "rusket[mlflow]"   # MLflow logging & pyfunc serving wrapper
 ```
 
 **Standalone Rust crate:**
 
 ```toml
 [dependencies]
-rusket = "0.3"
+rusket = "0.7"
 ```
 
 See the [Rust guide](docs/rust.md) for pure-Rust usage without Python or PyO3.
@@ -113,7 +124,10 @@ See the [Rust guide](docs/rust.md) for pure-Rust usage without Python or PyO3.
 | Short/noisy sessions & instant next-item prediction | **`NextItemTransition`** | Distance-decayed multi-order Markov with cold-start backoff & end probability |
 | Rich sequential history / cold-start sessions | **`GRU4Rec`** | Weight-tied GRU with `BOS`/`UNK` cold start, user+context embeddings, warm start |
 | Long-range attention over sequences | **`SASRec`** / **`BERT4Rec`** / **`FPMC`** | Causal/bidirectional Transformer or personalized Markov chains |
-| Generative RecSys / discrete item tokens | **`SemanticIDTokenizer`** (`RQKMeans`) | Zero-collision deduplicated Semantic IDs from dense embeddings |
+| Generative RecSys / discrete item tokens | **`SemanticIDTokenizer`** (`RQKMeans`) | Stable zero-collision deduplicated Semantic IDs across catalog updates |
+| Day-0 cold-start SKUs from LLM embeddings | **`EmbeddingAligner`** (`align_embeddings` / `blend_embeddings`) | Closed-form Rust weighted ridge projection + empirical-Bayes shrinkage into CF space |
+| Typed LLM/domain priors & explainable recs | **`SparsePrior`** + **`.explain()`** | Sparse COSMO-style edges blended into CSR graphs with exact relation-attributed `.to_dict()` explanations |
+| Hybrid keyword + CF vector search | **`export_meilisearch*`** / **`MeilisearchRetriever`** / **`rrf_fuse`** | Non-destructive Meilisearch vector updates, MIPS-to-cosine conversion, and rank fusion |
 | Frequent baskets & cross-sell rules | **`FPGrowth`** / **`ECLAT`** / **`FPMiner`** | Parallel Rust mining; `FPMiner` streams chunks via `AHashMap<i64, Vec<u32>>` |
 | Closed / compact itemsets | **`LCM`** / **`NegFIN`** | Eliminates redundant frequent itemsets |
 | Profit / margin-weighted bundles | **`HUPM`** (`EFIM`) | Maximizes total utility instead of raw frequency |
@@ -172,6 +186,36 @@ ease = EASE(regularization=500.0).fit(user_item_csr)
 lfm = LightFM(factors=16, loss="warp", epochs=20, seed=42).fit(
     user_item_csr, user_features=user_feats, item_features=item_feats
 )
+```
+
+### LLM + RecSys: Cold-Start Alignment, Typed Priors & Explanations
+
+```python
+import numpy as np
+from scipy import sparse as sp
+from rusket import EmbeddingAligner, ItemKNN, SparsePrior
+
+# 1. Closed-form ridge alignment of LLM embeddings into CF factor space (RLMRec / KAR)
+rng = np.random.default_rng(42)
+llm_embs = rng.normal(size=(4, 8)).astype(np.float32)
+cf_factors = rng.normal(size=(4, 3)).astype(np.float32)
+aligner = EmbeddingAligner(regularization=1.0).fit(llm_embs[:3], cf_factors[:3])
+counts = np.array([25.0, 12.0, 8.0, 0.0], dtype=np.float32)  # item 3 is day-0 cold start
+blended = aligner.blend(cf_factors, llm_embs, counts, prior_strength=10.0)
+
+# 2. Sparse typed item-item prior (COSMO style) blended into ItemKNN + exact explain()
+ui = sp.csr_matrix(
+    np.array([[1, 1, 0, 0], [0, 1, 1, 0], [1, 0, 1, 1]], dtype=np.float32)
+)
+prior = SparsePrior.from_edges(
+    src=[0, 1],
+    dst=[3, 3],
+    weights=[0.9, 0.6],
+    n_items=4,
+    relations=["compatible_with", "accessory_for"],
+)
+knn = ItemKNN(k=4, method="cosine").fit(ui).apply_prior(prior, weight=0.3)
+evidence = knn.explain([0, 1], item_id=3, top_k=3).to_dict()
 ```
 
 ### DuckDB Zero-Copy SQL ↔ Rust
