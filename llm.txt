@@ -8045,6 +8045,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### 🚀 Features
 
+- add safetensors persistence for CoVisitationModel, SparsePrior, and Gru4RecModel (#15)
+
+### 🚀 Features
+
 - add v0.7.0 serving contract, LLM-RecSys primitives, and non-destructive Meilisearch export
 
 ### 🐛 Bug Fixes
