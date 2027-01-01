@@ -10,7 +10,10 @@ use crate::math::scoring::cmp_score_desc;
 
 /// Per-row normalization applied to a [`SparsePrior`] graph after edge aggregation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    any(feature = "serde", feature = "safetensors"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum RowNorm {
     /// Leave aggregated edge weights unnormalized.
     None,
@@ -380,6 +383,34 @@ impl SparsePrior {
     #[inline]
     pub fn row_norm(&self) -> RowNorm {
         self.row_norm
+    }
+
+    /// Borrow per-edge relation provenance aligned with [`Self::indices`] and [`Self::data`].
+    #[inline]
+    pub fn edge_relations(&self) -> &[Vec<(u32, f32)>] {
+        &self.edge_relations
+    }
+
+    /// Reconstruct a [`SparsePrior`] from validated CSR arrays and per-edge relation provenance.
+    #[cfg_attr(not(feature = "safetensors"), allow(dead_code))]
+    pub(crate) fn from_parts(
+        n_items: usize,
+        indptr: Vec<i64>,
+        indices: Vec<i32>,
+        data: Vec<f32>,
+        row_norm: RowNorm,
+        edge_relations: Vec<Vec<(u32, f32)>>,
+    ) -> Result<Self> {
+        let prior = Self {
+            n_items,
+            indptr,
+            indices,
+            data,
+            row_norm,
+            edge_relations,
+        };
+        prior.validate().map_err(Error::InvalidModel)?;
+        Ok(prior)
     }
 
     /// Return per-relation provenance `(relation_id, scaled_weight)` for directed edge `src -> dst`.
