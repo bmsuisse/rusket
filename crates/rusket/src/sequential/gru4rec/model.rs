@@ -234,9 +234,12 @@ impl Gru4RecModel {
                 return Err(format!("Gru4RecModel {name} len {} != expected {d}", buf.len()));
             }
         }
-        if self.predict_end && (self.w_eos.len() != d || !self.b_eos.is_finite()) {
+        if !self.b_eos.is_finite() {
+            return Err("Gru4RecModel b_eos must be finite".into());
+        }
+        if self.predict_end && self.w_eos.len() != d {
             return Err(format!(
-                "Gru4RecModel invalid EOS head: w_eos len {} != {d} or non-finite bias",
+                "Gru4RecModel invalid EOS head: w_eos len {} != {d}",
                 self.w_eos.len()
             ));
         }
@@ -244,6 +247,71 @@ impl Gru4RecModel {
             q.validate(vocab_rows, d)?;
         }
         Ok(())
+    }
+
+    /// Reconstruct a [`Gru4RecModel`] from validated buffers and metadata.
+    #[cfg_attr(not(feature = "safetensors"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        n_items: usize,
+        n_aux_tokens: usize,
+        n_users: usize,
+        n_contexts: usize,
+        extra_n_contexts: Vec<usize>,
+        factors: usize,
+        max_seq: usize,
+        predict_end: bool,
+        item_emb: Vec<f32>,
+        user_emb: Vec<f32>,
+        context_emb: Vec<f32>,
+        extra_context_embs: Vec<Vec<f32>>,
+        w_ir: Vec<f32>,
+        w_iz: Vec<f32>,
+        w_in: Vec<f32>,
+        w_hr: Vec<f32>,
+        w_hz: Vec<f32>,
+        w_hn: Vec<f32>,
+        b_ir: Vec<f32>,
+        b_iz: Vec<f32>,
+        b_in: Vec<f32>,
+        b_hr: Vec<f32>,
+        b_hz: Vec<f32>,
+        b_hn: Vec<f32>,
+        w_eos: Vec<f32>,
+        b_eos: f32,
+        int8_weights: Option<Gru4RecInt8Weights>,
+    ) -> Result<Self> {
+        let model = Self {
+            n_items,
+            n_aux_tokens,
+            n_users,
+            n_contexts,
+            extra_n_contexts,
+            factors,
+            max_seq,
+            predict_end,
+            item_emb,
+            user_emb,
+            context_emb,
+            extra_context_embs,
+            w_ir,
+            w_iz,
+            w_in,
+            w_hr,
+            w_hz,
+            w_hn,
+            b_ir,
+            b_iz,
+            b_in,
+            b_hr,
+            b_hz,
+            b_hn,
+            w_eos,
+            b_eos,
+            int8_weights,
+        };
+        model.validate().map_err(Error::InvalidModel)?;
+        Ok(model)
     }
 
     /// Transfer GRU weights and matched embedding rows from a prior single-context model.
@@ -828,6 +896,16 @@ impl Gru4RecModel {
     /// Number of slot-0 context buckets (`1..=n_contexts`; `0` is missing/default).
     pub fn n_contexts(&self) -> usize {
         self.n_contexts
+    }
+
+    /// Whether the model was configured with a binary EOS stop-probability head.
+    pub fn predict_end(&self) -> bool {
+        self.predict_end
+    }
+
+    /// Cardinalities of additional context slots `1..K`.
+    pub fn extra_n_contexts(&self) -> &[usize] {
+        &self.extra_n_contexts
     }
 
     /// Total number of context slots (at least 1).
