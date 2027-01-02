@@ -4601,7 +4601,7 @@ Top-N items for a user.
 ```python
 from rusket.recommenders.lightgcn import LightGCN.recommend_items
 
-LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[np.ndarray, np.ndarray]'
+LightGCN.recommend_items(user_id: 'int', n: 'int' = 10, exclude_seen: 'bool' = True, *, active_items: 'Any | None' = None) -> 'tuple[Any, Any]'
 ```
 
 **Parameters**
@@ -5680,11 +5680,6 @@ ImplicitRecommender.explain(user_or_items: 'Any', item_id: 'int', *, top_k: 'int
 ## Analytics & Utilities
 
 ### `Table`
-
-In-memory Arrow table exposed via `__arrow_c_stream__` and `__arrow_c_schema__`.
-
-Works with Pandas 3.0+, Polars, PyArrow, DuckDB, and any Arrow PyCapsule consumer
-with zero required Python dependencies.
 
 ```python
 from rusket._rusket import Table
@@ -8042,6 +8037,14 @@ All notable changes are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
 ---
+
+### 📖 Documentation
+
+- update root and crate READMEs for v0.7.0
+
+### 🔧 Refactoring
+
+- integrate nanolize v0.7 rewrite with PR #15, API compat, tests, and perf fixes
 
 ### 🚀 Features
 
