@@ -1,28 +1,16 @@
-//! Safe Factorization Machines (FM) for binary classification with AdaGrad.
-//!
-//! Uses actual CSR feature values `x_i`, separate L2 regularization for linear
-//! weights (`reg_w`) and interaction factors (`reg_v`), and zero Hogwild UB.
-
 use crate::data::CsrView;
 use crate::error::{Error, Result};
 use crate::math::activations::{bce_with_logits, sigmoid};
 use crate::math::rng::{XorShift64, random_factors_flat};
 use crate::progress::ProgressObserver;
 
-/// Builder for fitting a binary-classification [`FmModel`] using AdaGrad.
 #[derive(Debug, Clone)]
 pub struct Fm {
-    /// Number of latent interaction factors `k`.
     pub factors: usize,
-    /// Base AdaGrad learning rate.
     pub learning_rate: f32,
-    /// L2 regularization for linear weights `w`.
     pub reg_w: f32,
-    /// L2 regularization for latent factor vectors `V`.
     pub reg_v: f32,
-    /// Number of training epochs.
     pub iterations: usize,
-    /// Deterministic PRNG seed.
     pub seed: u64,
 }
 
@@ -40,60 +28,50 @@ impl Default for Fm {
 }
 
 impl Fm {
-    /// Create a new [`Fm`] builder with default hyperparameters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the number of latent interaction factors.
     pub fn factors(mut self, factors: usize) -> Self {
         self.factors = factors;
         self
     }
 
-    /// Set the AdaGrad base learning rate.
     pub fn learning_rate(mut self, lr: f32) -> Self {
         self.learning_rate = lr;
         self
     }
 
-    /// Set L2 regularization for linear weights `w`.
     pub fn reg_w(mut self, reg_w: f32) -> Self {
         self.reg_w = reg_w;
         self
     }
 
-    /// Set L2 regularization for latent factors `V`.
     pub fn reg_v(mut self, reg_v: f32) -> Self {
         self.reg_v = reg_v;
         self
     }
 
-    /// Set both `reg_w` and `reg_v` to the same L2 regularization value.
     pub fn regularization(mut self, reg: f32) -> Self {
         self.reg_w = reg;
         self.reg_v = reg;
         self
     }
 
-    /// Set the number of training epochs.
     pub fn iterations(mut self, iterations: usize) -> Self {
         self.iterations = iterations;
         self
     }
 
-    /// Set the deterministic PRNG seed.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    /// Fit the FM model on sparse feature matrix `features` and binary targets `y` in `{0, 1}`.
     pub fn fit(&self, features: &CsrView<'_>, y: &[f32]) -> Result<FmModel> {
         self.fit_with_progress(features, y, None)
     }
 
-    /// Fit the FM model with an optional [`ProgressObserver`].
     pub fn fit_with_progress(
         &self,
         features: &CsrView<'_>,
@@ -136,85 +114,58 @@ impl Fm {
             });
         }
 
-        // AdaGrad squared gradient accumulators.
         let mut g_w0 = 1e-8f32;
         let mut g_w = vec![1e-8f32; n_features];
         let mut g_v = vec![1e-8f32; n_features * k];
-
-        let lr = self.learning_rate;
-        let reg_w = self.reg_w;
-        let reg_v = self.reg_v;
-
         let mut order: Vec<usize> = (0..n_samples).collect();
-        let mut sum_vx = vec![0.0f32; k];
-        let mut sum_sq_vx = vec![0.0f32; k];
+        let mut vx_sum = vec![0.0f32; k];
+        let mut vx_sq_sum = vec![0.0f32; k];
 
-        for iter in 0..self.iterations {
-            let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(4099));
+        let (lr, rw, rv) = (self.learning_rate, self.reg_w, self.reg_v);
+        let (ip, ix, dt) = (features.indptr(), features.indices(), features.data());
+
+        for epoch in 0..self.iterations {
+            let mut rng = XorShift64::new(self.seed.wrapping_add(epoch as u64).wrapping_add(4099));
             rng.shuffle(&mut order);
 
-            let mut total_loss = 0.0f64;
+            let mut loss_sum = 0.0f64;
+            for &row_id in &order {
+                let lo = ip[row_id] as usize;
+                let hi = ip[row_id + 1] as usize;
+                let (cols, vals) = (&ix[lo..hi], &dt[lo..hi]);
 
-            for &s in &order {
-                let target = y[s];
-                let start = features.indptr()[s] as usize;
-                let end = features.indptr()[s + 1] as usize;
-                let cols = &features.indices()[start..end];
-                let vals = &features.data()[start..end];
-
-                sum_vx.fill(0.0);
-                sum_sq_vx.fill(0.0);
-                let mut logit = w0;
-
-                for (&col, &x_val) in cols.iter().zip(vals.iter()) {
-                    let i = col as usize;
-                    logit += w[i] * x_val;
-                    let v_i = &v[i * k..(i + 1) * k];
-                    for f in 0..k {
-                        let vx = v_i[f] * x_val;
-                        sum_vx[f] += vx;
-                        sum_sq_vx[f] += vx * vx;
-                    }
-                }
-
-                let mut cross = 0.0f32;
-                for f in 0..k {
-                    cross += sum_vx[f] * sum_vx[f] - sum_sq_vx[f];
-                }
-                logit += 0.5 * cross;
-
-                total_loss += bce_with_logits(logit, target) as f64;
+                let logit = eval_logit(w0, &w, &v, k, cols, vals, &mut vx_sum, &mut vx_sq_sum);
+                let target = y[row_id];
+                loss_sum += bce_with_logits(logit, target) as f64;
                 let err = sigmoid(logit) - target;
 
-                // Update bias w0 with AdaGrad.
                 g_w0 += err * err;
                 w0 -= lr * err / g_w0.sqrt();
 
-                // Update linear weights w and latent factors V with AdaGrad.
-                for (&col, &x_val) in cols.iter().zip(vals.iter()) {
+                for (&col, &xv) in cols.iter().zip(vals) {
                     let i = col as usize;
-                    let grad_w = err * x_val + reg_w * w[i];
-                    g_w[i] += grad_w * grad_w;
-                    w[i] -= lr * grad_w / g_w[i].sqrt();
+                    let gw = err * xv + rw * w[i];
+                    g_w[i] += gw * gw;
+                    w[i] -= lr * gw / g_w[i].sqrt();
 
-                    let v_off = i * k;
+                    let base = i * k;
                     for f in 0..k {
-                        let v_if = v[v_off + f];
-                        let grad_v = err * x_val * (sum_vx[f] - v_if * x_val) + reg_v * v_if;
-                        g_v[v_off + f] += grad_v * grad_v;
-                        v[v_off + f] -= lr * grad_v / g_v[v_off + f].sqrt();
+                        let vif = v[base + f];
+                        let gv = err * xv * (vx_sum[f] - vif * xv) + rv * vif;
+                        g_v[base + f] += gv * gv;
+                        v[base + f] -= lr * gv / g_v[base + f].sqrt();
                     }
                 }
             }
 
-            if !total_loss.is_finite() {
+            if !loss_sum.is_finite() {
                 return Err(Error::NumericalFailure(format!(
                     "Fm diverged (non-finite loss) at epoch {}",
-                    iter + 1
+                    epoch + 1
                 )));
             }
             if let Some(obs) = progress {
-                obs.on_step(iter + 1, self.iterations, "fm");
+                obs.on_step(epoch + 1, self.iterations, "fm");
             }
         }
 
@@ -228,23 +179,48 @@ impl Fm {
     }
 }
 
-/// Fitted Factorization Machine binary classifier.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_logit(
+    w0: f32,
+    w: &[f32],
+    v: &[f32],
+    k: usize,
+    cols: &[i32],
+    vals: &[f32],
+    vx_sum: &mut [f32],
+    vx_sq_sum: &mut [f32],
+) -> f32 {
+    vx_sum.fill(0.0);
+    vx_sq_sum.fill(0.0);
+    let mut logit = w0;
+    for (&col, &xv) in cols.iter().zip(vals) {
+        let i = col as usize;
+        logit += w[i] * xv;
+        let vi = &v[i * k..(i + 1) * k];
+        for f in 0..k {
+            let p = vi[f] * xv;
+            vx_sum[f] += p;
+            vx_sq_sum[f] += p * p;
+        }
+    }
+    let mut pair_term = 0.0f32;
+    for f in 0..k {
+        pair_term += vx_sum[f] * vx_sum[f] - vx_sq_sum[f];
+    }
+    logit + 0.5 * pair_term
+}
+
 #[derive(Debug, Clone)]
 pub struct FmModel {
-    /// Global bias term `w_0`.
     pub w0: f32,
-    /// Linear feature weights of length `n_features`.
     pub w: Vec<f32>,
-    /// Row-major latent factor matrix of shape `(n_features, factors)`.
     pub v: Vec<f32>,
-    /// Number of input features.
     pub n_features: usize,
-    /// Latent factor dimension.
     pub factors: usize,
 }
 
 impl FmModel {
-    /// Predict class-1 probabilities `sigmoid(y_hat)` for each row in `features`.
     pub fn predict_proba(&self, features: &CsrView<'_>) -> Result<Vec<f32>> {
         if features.n_cols() != self.n_features {
             return Err(Error::InvalidShape(format!(
@@ -255,39 +231,17 @@ impl FmModel {
         }
         let n_samples = features.n_rows();
         let k = self.factors;
-        let mut probs = Vec::with_capacity(n_samples);
-        let mut sum_vx = vec![0.0f32; k];
-        let mut sum_sq_vx = vec![0.0f32; k];
-
+        let mut out = Vec::with_capacity(n_samples);
+        let mut vx_sum = vec![0.0f32; k];
+        let mut vx_sq_sum = vec![0.0f32; k];
         for s in 0..n_samples {
             let (cols, vals) = features.row(s)?;
-            let mut logit = self.w0;
-            sum_vx.fill(0.0);
-            sum_sq_vx.fill(0.0);
-
-            for (&col, &x_val) in cols.iter().zip(vals.iter()) {
-                let i = col as usize;
-                logit += self.w[i] * x_val;
-                let v_i = &self.v[i * k..(i + 1) * k];
-                for f in 0..k {
-                    let vx = v_i[f] * x_val;
-                    sum_vx[f] += vx;
-                    sum_sq_vx[f] += vx * vx;
-                }
-            }
-
-            let mut cross = 0.0f32;
-            for f in 0..k {
-                cross += sum_vx[f] * sum_vx[f] - sum_sq_vx[f];
-            }
-            logit += 0.5 * cross;
-            probs.push(sigmoid(logit));
+            let logit = eval_logit(self.w0, &self.w, &self.v, k, cols, vals, &mut vx_sum, &mut vx_sq_sum);
+            out.push(sigmoid(logit));
         }
-
-        Ok(probs)
+        Ok(out)
     }
 
-    /// Compute average binary log-loss on `(features, y)`.
     pub fn log_loss(&self, features: &CsrView<'_>, y: &[f32]) -> Result<f64> {
         if y.len() != features.n_rows() {
             return Err(Error::InvalidShape(format!(
@@ -300,11 +254,15 @@ impl FmModel {
             return Ok(0.0);
         }
         let probs = self.predict_proba(features)?;
-        let mut sum = 0.0f64;
-        for (&t, &p) in y.iter().zip(&probs) {
-            let pc = (p as f64).clamp(1e-7, 1.0 - 1e-7);
-            sum += -(t as f64 * pc.ln() + (1.0 - t as f64) * (1.0 - pc).ln());
-        }
-        Ok(sum / y.len() as f64)
+        let total: f64 = y
+            .iter()
+            .zip(&probs)
+            .map(|(&t, &p)| {
+                let pc = (p as f64).clamp(1e-7, 1.0 - 1e-7);
+                let tf = t as f64;
+                -(tf * pc.ln() + (1.0 - tf) * (1.0 - pc).ln())
+            })
+            .sum();
+        Ok(total / y.len() as f64)
     }
 }

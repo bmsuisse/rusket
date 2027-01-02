@@ -1,15 +1,4 @@
-//! ELSA (Scalable Linear Shallow Autoencoders for Collaborative Filtering).
-//!
-//! Implements Vančura et al. (RecSys 2022), parameterizing a low-rank
-//! zero-diagonal linear autoencoder as:
-//!
-//! ```text
-//! W = A A^T - diag(A A^T) = A A^T - I   (with unit-row-normalized A)
-//! ```
-//!
-//! Requires only `O(n_items * rank)` memory and scores users in `O(n_items * rank)`
-//! time via `score(u) = A (A^T x_u) - x_u`.
-
+use ahash::AHashMap;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 #[cfg(feature = "parallel")]
@@ -18,21 +7,15 @@ use rayon::prelude::*;
 use crate::data::CsrView;
 use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
-use crate::math::scoring::{checked_csr_row, cmp_score_desc, top_k_from_scores, top_k_from_scores_masked};
+use crate::math::scoring::{checked_csr_row, cmp_score_desc, top_k_from_scores_masked};
 use crate::math::simd;
 
-/// Builder for fitting an [`ElsaModel`].
 #[derive(Debug, Clone)]
 pub struct Elsa {
-    /// Latent rank `k` of the low-rank item factor matrix `A`.
     pub factors: usize,
-    /// Number of training epochs over all users.
     pub iterations: usize,
-    /// Adam learning rate.
     pub learning_rate: f32,
-    /// Mini-batch size (number of users per gradient step).
     pub batch_size: usize,
-    /// Deterministic PRNG seed for initialization and batch shuffling.
     pub seed: u64,
 }
 
@@ -49,42 +32,36 @@ impl Default for Elsa {
 }
 
 impl Elsa {
-    /// Create a new [`Elsa`] builder with default hyperparameters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the latent rank `factors`.
     pub fn factors(mut self, factors: usize) -> Self {
         self.factors = factors;
         self
     }
 
-    /// Set the number of training epochs `iterations`.
     pub fn iterations(mut self, iterations: usize) -> Self {
         self.iterations = iterations;
         self
     }
 
-    /// Set the Adam learning rate.
     pub fn learning_rate(mut self, learning_rate: f32) -> Self {
         self.learning_rate = learning_rate;
         self
     }
 
-    /// Set the mini-batch size.
     pub fn batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size;
         self
     }
 
-    /// Set the deterministic PRNG seed.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn fit(&self, interactions: &CsrView<'_>) -> Result<ElsaModel> {
         if self.factors == 0 {
             return Err(Error::InvalidParameter("factors must be > 0".into()));
         }
@@ -94,18 +71,10 @@ impl Elsa {
         if self.batch_size == 0 {
             return Err(Error::InvalidParameter("batch_size must be > 0".into()));
         }
-        Ok(())
-    }
-
-    /// Fit an [`ElsaModel`] on `interactions` using mini-batch Adam over
-    /// normalized cosine MSE loss with unit-row projection.
-    pub fn fit(&self, interactions: &CsrView<'_>) -> Result<ElsaModel> {
-        self.validate()?;
 
         let n_users = interactions.n_rows();
         let n_items = interactions.n_cols();
         let rank = self.factors.min(n_items.max(1));
-
         if n_items == 0 || n_users == 0 {
             return Ok(ElsaModel {
                 factors: vec![0.0f32; n_items * rank],
@@ -114,40 +83,27 @@ impl Elsa {
             });
         }
 
-        let ip = interactions.indptr();
-        let ix = interactions.indices();
-        let dt = interactions.data();
-
-        // Initialize item embedding matrix A (n_items x rank, row-major) deterministically.
+        let (ip, ix, dt) = (interactions.indptr(), interactions.indices(), interactions.data());
         let mut rng = XorShift64::new(self.seed);
-        let total = n_items * rank;
-        let mut a = vec![0.0f32; total];
-        for v in &mut a {
-            *v = rng.next_f32() * 2.0 - 1.0;
-        }
-        normalize_rows_slice(&mut a, rank);
+        let n_elem = n_items * rank;
+        let mut a: Vec<f32> = (0..n_elem).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        unit_normalize_rows(&mut a, rank);
 
-        // Adam first and second moment buffers (n_items x rank, row-major).
-        let mut m1 = vec![0.0f32; total];
-        let mut m2 = vec![0.0f32; total];
-        let beta1 = 0.9f32;
-        let beta2 = 0.999f32;
-        let eps = 1e-8f32;
-        let mut step = 0u32;
-
-        // Precompute L2 row norms for each user (for cosine-normalized inputs).
-        let user_inv_norm: Vec<f32> = (0..n_users)
+        let inv_user_norm: Vec<f32> = (0..n_users)
             .map(|u| {
-                let s = ip[u] as usize;
-                let e = ip[u + 1] as usize;
-                let sq: f64 = dt[s..e].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                let sq: f64 = dt[ip[u] as usize..ip[u + 1] as usize]
+                    .iter()
+                    .map(|&v| {
+                        let d = v as f64;
+                        d * d
+                    })
+                    .sum();
                 if sq > 0.0 { (1.0 / sq.sqrt()) as f32 } else { 0.0 }
             })
             .collect();
 
-        // Active (non-empty) users only.
-        let mut order: Vec<usize> = (0..n_users).filter(|&u| user_inv_norm[u] > 0.0).collect();
-        if order.is_empty() {
+        let mut active_users: Vec<usize> = (0..n_users).filter(|&u| inv_user_norm[u] > 0.0).collect();
+        if active_users.is_empty() {
             return Ok(ElsaModel {
                 factors: a,
                 n_items,
@@ -160,122 +116,124 @@ impl Elsa {
         #[cfg(not(feature = "parallel"))]
         let par = Par::Seq;
 
-        let bs_max = self.batch_size.min(order.len());
-        let mut grad = vec![0.0f32; total];
-        let mut z = vec![0.0f32; bs_max * rank];
-        let mut t_buf = vec![0.0f32; bs_max * rank];
-        let mut g_a = vec![0.0f32; rank * rank];
-        let mut g_z = vec![0.0f32; rank * rank];
+        let max_bs = self.batch_size.min(active_users.len());
+        let mut m1 = vec![0.0f32; n_elem];
+        let mut m2 = vec![0.0f32; n_elem];
+        let mut grad = vec![0.0f32; n_elem];
+        let mut z_buf = vec![0.0f32; max_bs * rank];
+        let mut t_buf = vec![0.0f32; max_bs * rank];
+        let mut ga = vec![0.0f32; rank * rank];
+        let mut gz = vec![0.0f32; rank * rank];
 
-        for _epoch in 0..self.iterations {
-            rng.shuffle(&mut order);
+        const BETA1: f32 = 0.9;
+        const BETA2: f32 = 0.999;
+        const EPS: f32 = 1e-8;
+        let mut step = 0u32;
 
-            for chunk in order.chunks(self.batch_size) {
-                let bs = chunk.len();
+        for _ in 0..self.iterations {
+            rng.shuffle(&mut active_users);
+            for batch in active_users.chunks(self.batch_size) {
+                let bs = batch.len();
                 let inv_bs = 1.0 / bs as f32;
-                let z_slice = &mut z[..bs * rank];
-                let t_slice = &mut t_buf[..bs * rank];
+                let z = &mut z_buf[..bs * rank];
+                let t = &mut t_buf[..bs * rank];
 
-                // 1. Z = X_B * A  (bs x rank) via parallel sparse row accumulation.
-                let build_z = |(b, z_row): (usize, &mut [f32])| {
+                let project_batch = |(b, z_row): (usize, &mut [f32])| {
                     z_row.fill(0.0);
-                    let u = chunk[b];
-                    let norm = user_inv_norm[u];
-                    let s = ip[u] as usize;
-                    let e = ip[u + 1] as usize;
-                    for pos in s..e {
+                    let u = batch[b];
+                    let norm = inv_user_norm[u];
+                    for pos in ip[u] as usize..ip[u + 1] as usize {
                         let item = ix[pos] as usize;
-                        let val = dt[pos] * norm;
-                        simd::axpy(val, &a[item * rank..(item + 1) * rank], z_row);
+                        simd::axpy(dt[pos] * norm, &a[item * rank..(item + 1) * rank], z_row);
                     }
                 };
                 #[cfg(feature = "parallel")]
-                z_slice.par_chunks_exact_mut(rank).enumerate().for_each(build_z);
+                z.par_chunks_exact_mut(rank).enumerate().for_each(project_batch);
                 #[cfg(not(feature = "parallel"))]
-                z_slice.chunks_exact_mut(rank).enumerate().for_each(build_z);
+                z.chunks_exact_mut(rank).enumerate().for_each(project_batch);
 
-                // Algebraic identity eliminating the dense (bs x n_items) residual matrix:
-                //   R^T Z + X_B^T (R A) = A (Z^T Z) + X_B^T (Z (A^T A - 4 I))
-                // Complexity drops from O(bs * n_items * rank) to O(nnz_batch * rank + (bs + n_items) * rank^2).
+                // Factored ELSA gradient avoids materializing the (bs x n_items) residual matrix.
                 let a_ref = MatRef::from_row_major_slice(&a, n_items, rank);
-                let z_ref = MatRef::from_row_major_slice(z_slice, bs, rank);
+                let z_ref = MatRef::from_row_major_slice(z, bs, rank);
 
-                // 2. G_A = A^T A - 4 I  and  G_Z = Z^T Z  (rank x rank)
-                let mut g_a_mat = MatMut::from_row_major_slice_mut(&mut g_a, rank, rank);
-                matmul(g_a_mat.as_mut(), Accum::Replace, a_ref.transpose(), a_ref, 1.0f32, par);
-                for k in 0..rank {
-                    g_a[k * rank + k] -= 4.0;
+                matmul(
+                    MatMut::from_row_major_slice_mut(&mut ga, rank, rank),
+                    Accum::Replace,
+                    a_ref.transpose(),
+                    a_ref,
+                    1.0f32,
+                    par,
+                );
+                for d in 0..rank {
+                    ga[d * rank + d] -= 4.0;
                 }
-                let mut g_z_mat = MatMut::from_row_major_slice_mut(&mut g_z, rank, rank);
-                matmul(g_z_mat.as_mut(), Accum::Replace, z_ref.transpose(), z_ref, 1.0f32, par);
+                matmul(
+                    MatMut::from_row_major_slice_mut(&mut gz, rank, rank),
+                    Accum::Replace,
+                    z_ref.transpose(),
+                    z_ref,
+                    1.0f32,
+                    par,
+                );
 
-                // 3. T = Z * G_A  (bs x rank)  and  grad = inv_bs * (A * G_Z)  (n_items x rank)
-                let g_a_ref = MatRef::from_row_major_slice(&g_a, rank, rank);
-                let mut t_mat = MatMut::from_row_major_slice_mut(t_slice, bs, rank);
-                matmul(t_mat.as_mut(), Accum::Replace, z_ref, g_a_ref, 1.0f32, par);
+                matmul(
+                    MatMut::from_row_major_slice_mut(t, bs, rank),
+                    Accum::Replace,
+                    z_ref,
+                    MatRef::from_row_major_slice(&ga, rank, rank),
+                    1.0f32,
+                    par,
+                );
+                matmul(
+                    MatMut::from_row_major_slice_mut(&mut grad, n_items, rank),
+                    Accum::Replace,
+                    a_ref,
+                    MatRef::from_row_major_slice(&gz, rank, rank),
+                    inv_bs,
+                    par,
+                );
 
-                let g_z_ref = MatRef::from_row_major_slice(&g_z, rank, rank);
-                let mut grad_mat = MatMut::from_row_major_slice_mut(&mut grad, n_items, rank);
-                matmul(grad_mat.as_mut(), Accum::Replace, a_ref, g_z_ref, inv_bs, par);
-
-                // 4. Sparse accumulation: grad += inv_bs * X_B^T * T
-                for (b, &u) in chunk.iter().enumerate() {
-                    let norm = user_inv_norm[u];
-                    let s = ip[u] as usize;
-                    let e = ip[u + 1] as usize;
-                    let t_row = &t_slice[b * rank..(b + 1) * rank];
-                    for pos in s..e {
+                for (b, &u) in batch.iter().enumerate() {
+                    let scale = inv_user_norm[u] * inv_bs;
+                    let t_row = &t[b * rank..(b + 1) * rank];
+                    for pos in ip[u] as usize..ip[u + 1] as usize {
                         let item = ix[pos] as usize;
-                        let val = dt[pos] * norm * inv_bs;
-                        simd::axpy(val, t_row, &mut grad[item * rank..(item + 1) * rank]);
+                        simd::axpy(dt[pos] * scale, t_row, &mut grad[item * rank..(item + 1) * rank]);
                     }
                 }
 
-                // 5. Parallel Adam update + unit-row projection.
                 step = step.saturating_add(1);
-                let bc1 = 1.0 - beta1.powi(step as i32);
-                let bc2 = 1.0 - beta2.powi(step as i32);
-                let lr_t = self.learning_rate * (bc2.sqrt() / bc1);
-                let one_minus_b1 = 1.0 - beta1;
-                let one_minus_b2 = 1.0 - beta2;
-
+                let lr_t =
+                    self.learning_rate * (1.0 - BETA2.powi(step as i32)).sqrt() / (1.0 - BETA1.powi(step as i32));
                 type AdamRow<'a> = (&'a mut [f32], (&'a mut [f32], (&'a mut [f32], &'a [f32])));
-                let update_item = |(a_row, (m1_row, (m2_row, g_row))): AdamRow<'_>| {
-                    for k in 0..rank {
-                        let g = g_row[k];
-                        let m1_v = beta1 * m1_row[k] + one_minus_b1 * g;
-                        let m2_v = beta2 * m2_row[k] + one_minus_b2 * (g * g);
-                        m1_row[k] = m1_v;
-                        m2_row[k] = m2_v;
-                        a_row[k] -= lr_t * m1_v / (m2_v.sqrt() + eps);
+                let adam_row = |(a_row, (m1_row, (m2_row, g_row))): AdamRow<'_>| {
+                    for f in 0..rank {
+                        let g = g_row[f];
+                        m1_row[f] = BETA1 * m1_row[f] + (1.0 - BETA1) * g;
+                        m2_row[f] = BETA2 * m2_row[f] + (1.0 - BETA2) * g * g;
+                        a_row[f] -= lr_t * m1_row[f] / (m2_row[f].sqrt() + EPS);
                     }
-                    let sq = simd::dot(a_row, a_row) as f64;
-                    if sq > 1e-24 && sq.is_finite() {
-                        let inv = (1.0 / sq.sqrt()) as f32;
-                        for v in a_row.iter_mut() {
-                            *v *= inv;
-                        }
-                    }
+                    normalize_vec(a_row);
                 };
+
                 #[cfg(feature = "parallel")]
                 a.par_chunks_exact_mut(rank)
                     .zip(
                         m1.par_chunks_exact_mut(rank)
                             .zip(m2.par_chunks_exact_mut(rank).zip(grad.par_chunks_exact(rank))),
                     )
-                    .for_each(update_item);
+                    .for_each(adam_row);
                 #[cfg(not(feature = "parallel"))]
                 a.chunks_exact_mut(rank)
                     .zip(
                         m1.chunks_exact_mut(rank)
                             .zip(m2.chunks_exact_mut(rank).zip(grad.chunks_exact(rank))),
                     )
-                    .for_each(update_item);
+                    .for_each(adam_row);
             }
         }
 
-        normalize_rows_slice(&mut a, rank);
-
+        unit_normalize_rows(&mut a, rank);
         Ok(ElsaModel {
             factors: a,
             n_items,
@@ -284,37 +242,32 @@ impl Elsa {
     }
 }
 
-/// Unit-L2-normalize each row of a flat row-major slice in place.
-fn normalize_rows_slice(data: &mut [f32], n_cols: usize) {
-    let norm_row = |row: &mut [f32]| {
-        let sq = simd::dot(row, row) as f64;
-        if sq > 1e-24 && sq.is_finite() {
-            let inv = (1.0 / sq.sqrt()) as f32;
-            for v in row.iter_mut() {
-                *v *= inv;
-            }
+#[inline]
+fn normalize_vec(row: &mut [f32]) {
+    let sq = simd::dot(row, row) as f64;
+    if sq > 1e-24 && sq.is_finite() {
+        let inv = (1.0 / sq.sqrt()) as f32;
+        for v in row.iter_mut() {
+            *v *= inv;
         }
-    };
-    #[cfg(feature = "parallel")]
-    data.par_chunks_exact_mut(n_cols).for_each(norm_row);
-    #[cfg(not(feature = "parallel"))]
-    data.chunks_exact_mut(n_cols).for_each(norm_row);
+    }
 }
 
-/// Fitted ELSA low-rank linear autoencoder model.
+fn unit_normalize_rows(buf: &mut [f32], width: usize) {
+    #[cfg(feature = "parallel")]
+    buf.par_chunks_exact_mut(width).for_each(normalize_vec);
+    #[cfg(not(feature = "parallel"))]
+    buf.chunks_exact_mut(width).for_each(normalize_vec);
+}
+
 #[derive(Debug, Clone)]
 pub struct ElsaModel {
-    /// Row-major unit-normalized item factor matrix `A` of shape `(n_items, n_factors)`.
     pub factors: Vec<f32>,
-    /// Number of items.
     pub n_items: usize,
-    /// Embedding rank `n_factors`.
     pub n_factors: usize,
 }
 
 impl ElsaModel {
-    /// Score all items for a user interaction vector in `O(n_items * rank)`:
-    /// `score(u) = A (A^T x_u) - x_u`.
     pub fn recommend_items(
         &self,
         user_indices: &[i32],
@@ -322,45 +275,18 @@ impl ElsaModel {
         n: usize,
         exclude_sorted: Option<&[i32]>,
     ) -> Result<(Vec<i32>, Vec<f32>)> {
-        if user_indices.len() != user_data.len() {
-            return Err(Error::InvalidShape(format!(
-                "user_indices length {} != user_data length {}",
-                user_indices.len(),
-                user_data.len()
-            )));
-        }
-        if n == 0 || self.n_items == 0 || self.n_factors == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
-        let k = self.n_factors;
-        let mut z = vec![0.0f32; k];
-        for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
-            if i_raw < 0 || (i_raw as usize) >= self.n_items {
-                return Err(Error::InvalidIndex(format!(
-                    "item index {i_raw} out of bounds for n_items={}",
-                    self.n_items
-                )));
-            }
-            let i = i_raw as usize;
-            let row = &self.factors[i * k..(i + 1) * k];
-            simd::axpy(u_i, row, &mut z);
-        }
-
-        let mut scores = vec![0.0f32; self.n_items];
-        for (i, s) in scores.iter_mut().enumerate() {
-            let row = &self.factors[i * k..(i + 1) * k];
-            *s = simd::dot(row, &z);
-        }
-        // Subtract diagonal term (diag(A A^T) = 1).
-        for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
-            scores[i_raw as usize] -= u_i;
-        }
-
-        Ok(top_k_from_scores(&scores, n, exclude_sorted))
+        elsa_recommend_from_slice(
+            &self.factors,
+            self.n_items,
+            self.n_factors,
+            user_indices,
+            user_data,
+            n,
+            exclude_sorted,
+            None,
+        )
     }
 
-    /// Recommend top-`n` items for a batch of users from a CSR interaction matrix.
     pub fn recommend_batch(
         &self,
         interactions: &CsrView<'_>,
@@ -368,57 +294,26 @@ impl ElsaModel {
         n: usize,
         exclude_seen: bool,
     ) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
-        let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
-            let (idx, val) = interactions.row(uid)?;
-            let excl = if exclude_seen { Some(idx) } else { None };
-            self.recommend_items(idx, val, n, excl)
-        };
-
-        #[cfg(feature = "parallel")]
-        let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
-        #[cfg(not(feature = "parallel"))]
-        let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
-        out
+        elsa_recommend_batch_from_slice(
+            &self.factors,
+            self.n_items,
+            self.n_factors,
+            interactions.indptr(),
+            interactions.indices(),
+            interactions.data(),
+            user_ids,
+            n,
+            exclude_seen,
+            None,
+        )
     }
 
-    /// Return the top-`n` most similar items to `item_id` using cosine similarity
-    /// between unit-normalized rows of `A` (excluding `item_id`).
     pub fn similar_items(&self, item_id: usize, n: usize) -> Result<(Vec<i32>, Vec<f32>)> {
-        if item_id >= self.n_items {
-            return Err(Error::InvalidIndex(format!(
-                "item_id {item_id} out of bounds for n_items={}",
-                self.n_items
-            )));
-        }
-        if n == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
-        let k = self.n_factors;
-        let query = &self.factors[item_id * k..(item_id + 1) * k];
-        let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(self.n_items - 1);
-        for i in 0..self.n_items {
-            if i == item_id {
-                continue;
-            }
-            let row = &self.factors[i * k..(i + 1) * k];
-            let s = simd::dot(query, row);
-            if s.is_finite() {
-                candidates.push((i as i32, s));
-            }
-        }
-        if candidates.len() > n {
-            candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
-            candidates.truncate(n);
-        }
-        candidates.sort_unstable_by(cmp_score_desc);
-        let ids = candidates.iter().map(|&(id, _)| id).collect();
-        let vals = candidates.iter().map(|&(_, s)| s).collect();
-        Ok((ids, vals))
+        elsa_similar_items_from_slice(&self.factors, self.n_items, self.n_factors, item_id, n, None)
     }
 }
 
-fn validate_elsa_slices(factors: &[f32], n_items: usize, n_factors: usize, active_mask: Option<&[bool]>) -> Result<()> {
+fn check_elsa_dims(factors: &[f32], n_items: usize, n_factors: usize, active_mask: Option<&[bool]>) -> Result<()> {
     let expected = n_items
         .checked_mul(n_factors)
         .ok_or_else(|| Error::CapacityExceeded("factors size overflow".into()))?;
@@ -439,7 +334,6 @@ fn validate_elsa_slices(factors: &[f32], n_items: usize, n_factors: usize, activ
     Ok(())
 }
 
-/// Score all items from a borrowed ELSA factor slice (`score(u) = A (A^T x_u) - x_u`).
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_recommend_from_slice(
     factors: &[f32],
@@ -451,7 +345,7 @@ pub fn elsa_recommend_from_slice(
     exclude_sorted: Option<&[i32]>,
     active_mask: Option<&[bool]>,
 ) -> Result<(Vec<i32>, Vec<f32>)> {
-    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    check_elsa_dims(factors, n_items, n_factors, active_mask)?;
     if user_indices.len() != user_data.len() {
         return Err(Error::InvalidShape(format!(
             "user_indices length {} != user_data length {}",
@@ -463,31 +357,27 @@ pub fn elsa_recommend_from_slice(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut z = vec![0.0f32; n_factors];
-    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+    let mut latent = vec![0.0f32; n_factors];
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data) {
         if i_raw < 0 || (i_raw as usize) >= n_items {
             return Err(Error::InvalidIndex(format!(
                 "item index {i_raw} out of bounds for n_items={n_items}"
             )));
         }
         let i = i_raw as usize;
-        let row = &factors[i * n_factors..(i + 1) * n_factors];
-        simd::axpy(u_i, row, &mut z);
+        simd::axpy(u_i, &factors[i * n_factors..(i + 1) * n_factors], &mut latent);
     }
 
     let mut scores = vec![0.0f32; n_items];
-    for (i, s) in scores.iter_mut().enumerate() {
-        let row = &factors[i * n_factors..(i + 1) * n_factors];
-        *s = simd::dot(row, &z);
+    for (i, slot) in scores.iter_mut().enumerate() {
+        *slot = simd::dot(&factors[i * n_factors..(i + 1) * n_factors], &latent);
     }
-    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data) {
         scores[i_raw as usize] -= u_i;
     }
-
     Ok(top_k_from_scores_masked(&scores, n, exclude_sorted, active_mask))
 }
 
-/// Recommend top-`n` items for a batch of users from a borrowed ELSA factor slice and CSR data.
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_recommend_batch_from_slice(
     factors: &[f32],
@@ -501,7 +391,7 @@ pub fn elsa_recommend_batch_from_slice(
     exclude_seen: bool,
     active_mask: Option<&[bool]>,
 ) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
-    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    check_elsa_dims(factors, n_items, n_factors, active_mask)?;
     if fit_indices.len() != fit_data.len() {
         return Err(Error::InvalidSparseMatrix(format!(
             "fit_indices length ({}) != fit_data length ({})",
@@ -509,20 +399,17 @@ pub fn elsa_recommend_batch_from_slice(
             fit_data.len()
         )));
     }
-    let work = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
+    let run = |&uid: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
         let (idx, val) = checked_csr_row(fit_indptr, fit_indices, fit_data, uid, n_items)?;
-        let excl = if exclude_seen { Some(idx) } else { None };
+        let excl = exclude_seen.then_some(idx);
         elsa_recommend_from_slice(factors, n_items, n_factors, idx, val, n, excl, active_mask)
     };
-
     #[cfg(feature = "parallel")]
-    let out: Result<Vec<_>> = user_ids.par_iter().map(work).collect();
+    return user_ids.par_iter().map(run).collect();
     #[cfg(not(feature = "parallel"))]
-    let out: Result<Vec<_>> = user_ids.iter().map(work).collect();
-    out
+    return user_ids.iter().map(run).collect();
 }
 
-/// Return the top-`n` most similar items to `item_id` from a borrowed ELSA factor slice.
 pub fn elsa_similar_items_from_slice(
     factors: &[f32],
     n_items: usize,
@@ -531,7 +418,7 @@ pub fn elsa_similar_items_from_slice(
     n: usize,
     active_mask: Option<&[bool]>,
 ) -> Result<(Vec<i32>, Vec<f32>)> {
-    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
+    check_elsa_dims(factors, n_items, n_factors, active_mask)?;
     if item_id >= n_items {
         return Err(Error::InvalidIndex(format!(
             "item_id {item_id} out of bounds for n_items={n_items}"
@@ -542,28 +429,24 @@ pub fn elsa_similar_items_from_slice(
     }
 
     let query = &factors[item_id * n_factors..(item_id + 1) * n_factors];
-    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(n_items - 1);
+    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(n_items - 1);
     for i in 0..n_items {
         if i == item_id || active_mask.is_some_and(|m| !m[i]) {
             continue;
         }
-        let row = &factors[i * n_factors..(i + 1) * n_factors];
-        let s = simd::dot(query, row);
+        let s = simd::dot(query, &factors[i * n_factors..(i + 1) * n_factors]);
         if s.is_finite() {
-            candidates.push((i as i32, s));
+            cands.push((i as i32, s));
         }
     }
-    if candidates.len() > n {
-        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
-        candidates.truncate(n);
+    if cands.len() > n {
+        cands.select_nth_unstable_by(n - 1, cmp_score_desc);
+        cands.truncate(n);
     }
-    candidates.sort_unstable_by(cmp_score_desc);
-    let ids = candidates.iter().map(|&(id, _)| id).collect();
-    let vals = candidates.iter().map(|&(_, s)| s).collect();
-    Ok((ids, vals))
+    cands.sort_unstable_by(cmp_score_desc);
+    Ok(cands.into_iter().unzip())
 }
 
-/// Return top-`n` similar items for a batch of `item_ids` from a borrowed ELSA factor slice.
 pub fn elsa_similar_items_batch_from_slice(
     factors: &[f32],
     n_items: usize,
@@ -572,19 +455,14 @@ pub fn elsa_similar_items_batch_from_slice(
     n: usize,
     active_mask: Option<&[bool]>,
 ) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
-    validate_elsa_slices(factors, n_items, n_factors, active_mask)?;
-    let work = |&item_id: &usize| -> Result<(Vec<i32>, Vec<f32>)> {
-        elsa_similar_items_from_slice(factors, n_items, n_factors, item_id, n, active_mask)
-    };
-
+    check_elsa_dims(factors, n_items, n_factors, active_mask)?;
+    let run = |&id: &usize| elsa_similar_items_from_slice(factors, n_items, n_factors, id, n, active_mask);
     #[cfg(feature = "parallel")]
-    let out: Result<Vec<_>> = item_ids.par_iter().map(work).collect();
+    return item_ids.par_iter().map(run).collect();
     #[cfg(not(feature = "parallel"))]
-    let out: Result<Vec<_>> = item_ids.iter().map(work).collect();
-    out
+    return item_ids.iter().map(run).collect();
 }
 
-/// Compute exact ELSA scores `(x A) A^T - x` only for `candidate_ids`, preserving order and duplicates.
 pub fn elsa_score_candidates_from_slice(
     factors: &[f32],
     n_items: usize,
@@ -593,7 +471,7 @@ pub fn elsa_score_candidates_from_slice(
     user_data: &[f32],
     candidate_ids: &[i32],
 ) -> Result<Vec<f32>> {
-    validate_elsa_slices(factors, n_items, n_factors, None)?;
+    check_elsa_dims(factors, n_items, n_factors, None)?;
     if user_indices.len() != user_data.len() {
         return Err(Error::InvalidShape(format!(
             "user_indices length {} != user_data length {}",
@@ -601,50 +479,43 @@ pub fn elsa_score_candidates_from_slice(
             user_data.len()
         )));
     }
-    for &i_raw in user_indices {
-        if i_raw < 0 || (i_raw as usize) >= n_items {
-            return Err(Error::InvalidIndex(format!(
-                "item index {i_raw} out of bounds for n_items={n_items}"
-            )));
-        }
+    if let Some(&bad) = user_indices.iter().find(|&&i| i < 0 || (i as usize) >= n_items) {
+        return Err(Error::InvalidIndex(format!(
+            "item index {bad} out of bounds for n_items={n_items}"
+        )));
     }
-    for &cid in candidate_ids {
-        if cid < 0 || (cid as usize) >= n_items {
-            return Err(Error::InvalidIndex(format!(
-                "candidate item_id {cid} out of bounds for n_items={n_items}"
-            )));
-        }
+    if let Some(&bad) = candidate_ids.iter().find(|&&c| c < 0 || (c as usize) >= n_items) {
+        return Err(Error::InvalidIndex(format!(
+            "candidate item_id {bad} out of bounds for n_items={n_items}"
+        )));
     }
     if candidate_ids.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut z = vec![0.0f32; n_factors];
-    let mut user_sub: ahash::AHashMap<i32, f32> = ahash::AHashMap::with_capacity(user_indices.len());
-    for (&i_raw, &u_i) in user_indices.iter().zip(user_data.iter()) {
-        let i = i_raw as usize;
+    let mut latent = vec![0.0f32; n_factors];
+    let mut seen_sum: AHashMap<i32, f32> = AHashMap::with_capacity(user_indices.len());
+    for (&i_raw, &u_i) in user_indices.iter().zip(user_data) {
         if n_factors > 0 {
-            let row = &factors[i * n_factors..(i + 1) * n_factors];
-            simd::axpy(u_i, row, &mut z);
+            let i = i_raw as usize;
+            simd::axpy(u_i, &factors[i * n_factors..(i + 1) * n_factors], &mut latent);
         }
-        *user_sub.entry(i_raw).or_insert(0.0) += u_i;
+        *seen_sum.entry(i_raw).or_insert(0.0) += u_i;
     }
 
-    let mut out = Vec::with_capacity(candidate_ids.len());
-    for &cid in candidate_ids {
-        let i = cid as usize;
-        let mut s = if n_factors > 0 {
-            let row = &factors[i * n_factors..(i + 1) * n_factors];
-            simd::dot(row, &z)
-        } else {
-            0.0
-        };
-        if let Some(&u_sum) = user_sub.get(&cid) {
-            s -= u_sum;
-        }
-        out.push(s);
-    }
-    Ok(out)
+    let scores = candidate_ids
+        .iter()
+        .map(|&cid| {
+            let dot = if n_factors > 0 {
+                let i = cid as usize;
+                simd::dot(&factors[i * n_factors..(i + 1) * n_factors], &latent)
+            } else {
+                0.0
+            };
+            dot - seen_sum.get(&cid).copied().unwrap_or(0.0)
+        })
+        .collect();
+    Ok(scores)
 }
 
 #[cfg(test)]

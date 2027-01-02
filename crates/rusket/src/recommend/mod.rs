@@ -1,5 +1,3 @@
-//! Pure-Rust collaborative filtering, graph, matrix factorization, and content-based recommenders.
-
 pub mod als;
 pub mod bpr;
 pub mod content_based;

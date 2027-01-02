@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from rusket._rusket import lightgcn_fit  # type: ignore[attr-defined]
-
-from .._internal._type_utils import to_python_scalar
-from ..model import ImplicitRecommender
-
 if TYPE_CHECKING:
+    import numpy as np
     import pandas as pd
     import polars as pl
+
+from .. import _rusket as _rust
+from .._internal._type_utils import to_python_scalar
+from ..model import ImplicitRecommender
+from ._linear_graph_ops import ensure_nonneg_int
 
 
 class LightGCN(ImplicitRecommender):
@@ -62,7 +61,7 @@ class LightGCN(ImplicitRecommender):
         use_cuda: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        resolved = kwargs.pop("use_gpu", use_cuda)
         super().__init__(**kwargs)
         self.factors = factors
         self.k_layers = k_layers
@@ -74,23 +73,20 @@ class LightGCN(ImplicitRecommender):
         self.iterations = iterations
         self.seed = seed
         self.verbose = verbose
+
         from .._internal._config import _resolve_cuda
 
-        self.use_cuda = _resolve_cuda(_use_cuda)
-
+        self.use_cuda = _resolve_cuda(resolved)
         self._user_factors: np.ndarray | None = None
         self._item_factors: np.ndarray | None = None
-        self._user_map: dict[int, int] = {}
-        self._item_map: dict[int, int] = {}
-        self._rev_item_map: dict[int, int] = {}
-
+        self._user_map: dict[Any, int] = {}
+        self._item_map: dict[Any, int] = {}
+        self._rev_item_map: dict[int, Any] = {}
         self._fit_indptr: np.ndarray | None = None
         self._fit_indices: np.ndarray | None = None
         self._n_users: int = 0
         self._n_items: int = 0
         self.fitted: bool = False
-
-        # Pending data from from_transactions()
         self._pending_df: Any = None
         self._pending_user_col: str | None = None
         self._pending_item_col: str | None = None
@@ -135,9 +131,9 @@ class LightGCN(ImplicitRecommender):
         """
         user_col = kwargs.pop("user_col", transaction_col)
         kwargs.pop("rating_col", None)
-        model = cls(verbose=verbose, **kwargs)
-        model._prepare_transactions(data, user_col, item_col)
-        return model
+        inst = cls(verbose=verbose, **kwargs)
+        inst._prepare_transactions(data, user_col, item_col)
+        return inst
 
     def fit(self, interactions: Any = None) -> LightGCN:
         """Fit the model to a user-item interaction matrix.
@@ -153,13 +149,15 @@ class LightGCN(ImplicitRecommender):
         LightGCN
             The fitted model.
         """
+        import numpy as np
+        import scipy.sparse as sp
+
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
-        # If from_transactions() was used, fit from the stored DataFrame (legacy 0.3.2 pickle compat)
-        pending_df = getattr(self, "_pending_df", None)
-        if interactions is None and pending_df is not None:
-            self._fit_from_df(pending_df, self._pending_user_col, self._pending_item_col)
+        pending = getattr(self, "_pending_df", None)
+        if interactions is None and pending is not None:
+            self._fit_from_df(pending, self._pending_user_col, self._pending_item_col)
             self._pending_df = None
             return self
 
@@ -168,8 +166,6 @@ class LightGCN(ImplicitRecommender):
             if interactions is None:
                 raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
 
-        import scipy.sparse as sp
-
         if sp.issparse(interactions):
             csr = sp.csr_matrix(interactions, dtype=np.float32)
         elif isinstance(interactions, np.ndarray):
@@ -177,34 +173,25 @@ class LightGCN(ImplicitRecommender):
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
 
-        if not isinstance(csr, sp.csr_matrix):
-            csr = csr.tocsr()
-
         csr.sum_duplicates()
         csr.eliminate_zeros()
+        csr.sort_indices()
         assert csr.shape is not None
-        shape = csr.shape
-        n_users, n_items = int(shape[0]), int(shape[1])
+        n_users, n_items = int(csr.shape[0]), int(csr.shape[1])
 
-        # Build CSR (user → items) and CSC-as-CSR (item → users)
-        ui_csr = csr
-        ui_csr.sort_indices()
+        iu = csr.T.tocsr()
+        iu.sort_indices()
+        u_ip = csr.indptr.astype(np.int64)
+        u_ix = csr.indices.astype(np.int32)
+        i_ip = iu.indptr.astype(np.int64)
+        i_ix = iu.indices.astype(np.int32)
+        seed_val = int(self.seed) if self.seed is not None else int(np.random.randint(1 << 31))
 
-        iu_csr = ui_csr.T.tocsr()
-        iu_csr.sort_indices()
-
-        u_indptr = ui_csr.indptr.astype(np.int64)
-        u_indices = ui_csr.indices.astype(np.int32)
-        i_indptr = iu_csr.indptr.astype(np.int64)
-        i_indices = iu_csr.indices.astype(np.int32)
-
-        seed = self.seed if self.seed is not None else int(np.random.randint(1 << 31))
-
-        eu, ei = lightgcn_fit(
-            u_indptr,
-            u_indices,
-            i_indptr,
-            i_indices,
+        eu, ei = _rust.lightgcn_fit(
+            u_ip,
+            u_ix,
+            i_ip,
+            i_ix,
             n_users,
             n_items,
             self.factors,
@@ -215,17 +202,16 @@ class LightGCN(ImplicitRecommender):
             float(self.ssl_temp),
             float(self.ssl_weight),
             self.iterations,
-            int(seed),
+            seed_val,
             bool(self.verbose),
         )
-
         self._user_factors = np.asarray(eu, dtype=np.float32)
         self._item_factors = np.asarray(ei, dtype=np.float32)
         self._n_users = n_users
         self._n_items = n_items
+        self._fit_indptr = u_ip
+        self._fit_indices = u_ix
 
-        self._fit_indptr = u_indptr
-        self._fit_indices = u_indices
         if not self._user_map:
             if self._user_labels is not None and len(self._user_labels) == n_users:
                 self._user_map = {to_python_scalar(u): i for i, u in enumerate(self._user_labels)}
@@ -238,50 +224,35 @@ class LightGCN(ImplicitRecommender):
             else:
                 self._item_map = {i: i for i in range(n_items)}
                 self._rev_item_map = {i: i for i in range(n_items)}
+
         self._prepared_interactions = None
         self.fitted = True
-
         return self
 
-    def _fit_from_df(
-        self,
-        data: pd.DataFrame | pl.DataFrame | Any,
-        user_col: str | None,
-        item_col: str | None,
-    ) -> None:
+    def _fit_from_df(self, data: Any, user_col: str | None, item_col: str | None) -> None:
         """Internal: fit from a DataFrame with user/item columns."""
+        import numpy as np
         import scipy.sparse as sp
 
         if hasattr(data, "to_pandas"):
             data = data.to_pandas()
+        u_col = user_col or str(data.columns[0])
+        i_col = item_col or str(data.columns[1])
+        u_vals = np.asarray(data[u_col])
+        i_vals = np.asarray(data[i_col])
+        uniq_u = np.unique(u_vals.astype(object))
+        uniq_i = np.unique(i_vals.astype(object))
 
-        user_col = user_col or str(data.columns[0])
-        item_col = item_col or str(data.columns[1])
+        self._user_map = {u: idx for idx, u in enumerate(uniq_u)}
+        self._item_map = {it: idx for idx, it in enumerate(uniq_i)}
+        self._rev_item_map = {idx: it for it, idx in self._item_map.items()}
 
-        users = np.asarray(data[user_col])
-        items = np.asarray(data[item_col])
-
-        unique_users = np.unique(users.astype(object))
-        unique_items = np.unique(items.astype(object))
-
-        self._user_map = {u: i for i, u in enumerate(unique_users)}
-        self._item_map = {it: i for i, it in enumerate(unique_items)}
-        self._rev_item_map = {i: it for it, i in self._item_map.items()}
-
-        u_idx = np.array([self._user_map[u] for u in users], dtype=np.int32)
-        i_idx = np.array([self._item_map[it] for it in items], dtype=np.int32)
-
-        n_users = len(unique_users)
-        n_items = len(unique_items)
-
-        csr = sp.csr_matrix(
-            (np.ones(len(u_idx)), (u_idx, i_idx)),
-            shape=(n_users, n_items),
-        )
+        u_idx = np.array([self._user_map[u] for u in u_vals], dtype=np.int32)
+        i_idx = np.array([self._item_map[it] for it in i_vals], dtype=np.int32)
+        csr = sp.csr_matrix((np.ones(len(u_idx)), (u_idx, i_idx)), shape=(len(uniq_u), len(uniq_i)))
         self.fit(csr)
-
-        self._user_labels = [str(u) for u in unique_users]
-        self._item_labels = [str(it) for it in unique_items]
+        self._user_labels = [str(u) for u in uniq_u]
+        self._item_labels = [str(it) for it in uniq_i]
         self.item_names = self._item_labels
 
     def recommend_items(
@@ -291,7 +262,7 @@ class LightGCN(ImplicitRecommender):
         exclude_seen: bool = True,
         *,
         active_items: Any | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[Any, Any]:
         """Top-N items for a user.
 
         Parameters
@@ -311,92 +282,73 @@ class LightGCN(ImplicitRecommender):
             ``(item_ids, scores)`` sorted by descending score with ascending
             internal item-ID tie breaking.
         """
+        import numpy as np
+
         from .._internal._validation import top_n_finite
 
-        self._check_fitted()
-        assert self._user_factors is not None
-        assert self._item_factors is not None
-
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+        self._require_fitted()
+        assert self._user_factors is not None and self._item_factors is not None
+        limit = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        empty = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32))
+        if limit == 0 or (mask is not None and not np.any(mask)):
+            return empty
 
         uid = self._user_map.get(to_python_scalar(user_id))
         if uid is None:
-            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+            return empty
 
+        scores: np.ndarray | None = None
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
 
             gpu = get_cuda_backend_safe()
             if gpu is not None:
                 backend, lib = gpu
-                scores = gpu_score_user(
-                    self._user_factors[uid],
-                    self._item_factors,
-                    backend,
-                    lib,
-                )
-                scores = np.asarray(scores, dtype=np.float32).copy()
-                if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-                    start_idx = self._fit_indptr[uid]
-                    end_idx = self._fit_indptr[uid + 1]
-                    seen_items = self._fit_indices[start_idx:end_idx]
-                    scores[seen_items] = -np.inf
-                if active_mask is not None:
-                    scores[~active_mask] = -np.inf
-                top_idx, top_scores = top_n_finite(scores, n, index_dtype=np.intp)
-                if top_idx.size == 0:
-                    return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
-                original_ids = np.array([self._rev_item_map[int(i)] for i in top_idx])
-                return original_ids, top_scores
-
-        scores = (self._user_factors[uid] @ self._item_factors.T).astype(np.float32, copy=True)
+                scores = np.asarray(
+                    gpu_score_user(self._user_factors[uid], self._item_factors, backend, lib),
+                    dtype=np.float32,
+                ).copy()
+        if scores is None:
+            scores = (self._user_factors[uid] @ self._item_factors.T).astype(np.float32, copy=True)
 
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-            start_idx = self._fit_indptr[uid]
-            end_idx = self._fit_indptr[uid + 1]
-            seen_items = self._fit_indices[start_idx:end_idx]
-            scores[seen_items] = -np.inf
-        if active_mask is not None:
-            scores[~active_mask] = -np.inf
+            lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+            scores[self._fit_indices[lo:hi]] = -np.inf
+        if mask is not None:
+            scores[~mask] = -np.inf
 
-        top_idx, top_scores = top_n_finite(scores, n, index_dtype=np.intp)
+        top_idx, top_sc = top_n_finite(scores, limit, index_dtype=np.intp)
         if top_idx.size == 0:
-            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
-        original_ids = np.array([self._rev_item_map[int(i)] for i in top_idx])
-        return original_ids, top_scores
+            return empty
+        return np.array([self._rev_item_map[int(i)] for i in top_idx]), top_sc
 
     @property
     def user_factors(self) -> Any:
         """User factor matrix (n_users, factors)."""
-        self._check_fitted()
+        self._require_fitted()
         return self._user_factors
 
     @property
     def item_factors(self) -> Any:
         """Item factor matrix (n_items, factors)."""
-        self._check_fitted()
+        self._require_fitted()
         return self._item_factors
 
     def _restore_lookup_maps(self) -> None:
-        if not hasattr(self, "_user_map") or self._user_map is None:
-            labels = getattr(self, "_user_labels", None)
-            if labels is not None:
-                self._user_map = {to_python_scalar(u): i for i, u in enumerate(labels)}
-            else:
-                self._user_map = {i: i for i in range(int(getattr(self, "_n_users", 0)))}
-        if not hasattr(self, "_item_map") or self._item_map is None:
-            labels = getattr(self, "_item_labels", None)
-            if labels is not None:
-                self._item_map = {to_python_scalar(it): i for i, it in enumerate(labels)}
-            else:
-                self._item_map = {i: i for i in range(int(getattr(self, "_n_items", 0)))}
-        if not hasattr(self, "_rev_item_map") or self._rev_item_map is None:
-            self._rev_item_map = {i: it for it, i in self._item_map.items()}
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
+        if not getattr(self, "_user_map", None):
+            u_lbl = getattr(self, "_user_labels", None)
+            self._user_map = (
+                {to_python_scalar(u): i for i, u in enumerate(u_lbl)}
+                if u_lbl is not None
+                else {i: i for i in range(int(getattr(self, "_n_users", 0)))}
+            )
+        if not getattr(self, "_item_map", None):
+            i_lbl = getattr(self, "_item_labels", None)
+            self._item_map = (
+                {to_python_scalar(it): i for i, it in enumerate(i_lbl)}
+                if i_lbl is not None
+                else {i: i for i in range(int(getattr(self, "_n_items", 0)))}
+            )
+        if not getattr(self, "_rev_item_map", None):
+            self._rev_item_map = {idx: it for it, idx in self._item_map.items()}

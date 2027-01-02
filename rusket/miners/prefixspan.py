@@ -3,16 +3,38 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import TYPE_CHECKING, Any
+
+from .. import _rusket as _rust
+from .._internal._compat import to_dataframe
+from .._internal._dependencies import import_optional_dependency
+from .._internal._type_utils import try_import_polars
+from ..model import Miner
+from ..model._base import _reject_unknown_kwargs
+from ..model._miner import _validate_max_len, _validate_min_support
 
 if TYPE_CHECKING:
     import pandas as pd
 
-from .. import _rusket as _rust
-from .._internal._compat import to_dataframe
-from ..model import Miner
-from ..model._base import _reject_unknown_kwargs
-from ..model._miner import _validate_max_len, _validate_min_support
+
+def _lists_to_csr(sequences: list[list[int]]) -> tuple[Any, Any]:
+    import numpy as np
+
+    indptr = [0]
+    flat: list[int] = []
+    for seq in sequences:
+        flat.extend(seq)
+        indptr.append(len(flat))
+    return np.array(indptr, dtype=np.uintp), np.array(flat, dtype=np.uint32)
+
+
+def _format_seq_result(supports: Any, patterns: list[Any], pd: Any) -> pd.DataFrame:
+    return (
+        pd.DataFrame({"support": supports, "sequence": patterns})
+        .sort_values(by="support", ascending=False)
+        .reset_index(drop=True)
+    )
 
 
 class PrefixSpan(Miner):
@@ -72,6 +94,7 @@ class PrefixSpan(Miner):
         max_len : int | None, default=None
             The maximum length of the sequential patterns to mine.
         """
+        del verbose
         user_col = kwargs.pop("user_col", transaction_col)
         time_col = kwargs.pop("time_col", None)
         timestamp_col = kwargs.pop("timestamp_col", None)
@@ -83,16 +106,13 @@ class PrefixSpan(Miner):
 
         if user_col is None:
             raise ValueError("user_col (or transaction_col) is required for PrefixSpan")
-
         if time_col is None:
             raise ValueError("time_col is required for PrefixSpan")
-
         if item_col is None:
             raise ValueError("item_col is required for PrefixSpan")
 
-        sequences, mapping = sequences_from_event_log(data, user_col, time_col, item_col)
-
-        return cls(sequences, min_support, max_len, mapping)
+        seqs, mapping = sequences_from_event_log(data, user_col, time_col, item_col)
+        return cls(seqs, min_support, max_len, mapping)
 
     def mine(self, **kwargs: Any) -> pd.DataFrame:
         """Mine sequential patterns using PrefixSpan.
@@ -107,59 +127,30 @@ class PrefixSpan(Miner):
         max_len = _validate_max_len(kwargs.pop("max_len", self.max_len))
         _reject_unknown_kwargs("PrefixSpan.mine", kwargs)
 
-        from rusket._internal._dependencies import import_optional_dependency
-
         pd = import_optional_dependency("pandas")
-
-        is_csr_tuple = isinstance(self.data, tuple) and len(self.data) == 2 and hasattr(self.data[0], "dtype")
+        is_csr = isinstance(self.data, tuple) and len(self.data) == 2 and hasattr(self.data[0], "dtype")
 
         if isinstance(min_supp, float):
             _validate_min_support(min_supp)
-            n_seqs = len(self.data[0]) - 1 if is_csr_tuple else len(self.data)
+            n_seqs = len(self.data[0]) - 1 if is_csr else len(self.data)
             cand = max(1, math.ceil(min_supp * n_seqs))
             while cand > 1 and (cand - 1) / n_seqs >= min_supp:
                 cand -= 1
-            min_supp = cand
+            min_count = cand
         elif isinstance(min_supp, bool) or not isinstance(min_supp, int) or min_supp < 1:
             raise ValueError(f"`min_support` must be a positive int or a float in (0, 1]. Got {min_supp!r}.")
-
-        # If already CSR-format from our internal loader:
-        if is_csr_tuple:
-            indptr, indices = self.data
         else:
-            from typing import cast
+            min_count = min_supp
 
-            import numpy as np
+        from typing import cast
 
-            # Fallback for manual user lists
-            data_list = cast(list[list[int]], self.data)
-            indptr_list = [0]
-            indices_list = []
-            for seq in data_list:
-                indices_list.extend(seq)
-                indptr_list.append(len(indices_list))
-
-            indptr = np.array(indptr_list, dtype=np.uintp)
-            indices = np.array(indices_list, dtype=np.uint32)
-
-        supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_supp), max_len)
-
+        indptr, indices = self.data if is_csr else _lists_to_csr(cast("list[list[int]]", self.data))
+        supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_count), max_len)
         if self.item_mapping is not None:
-            mapped_patterns = []
-            for seq in patterns:
-                mapped_patterns.append([self.item_mapping.get(idx, idx) for idx in seq])
-            patterns = mapped_patterns
+            mapping = self.item_mapping
+            patterns = [[mapping.get(i, i) for i in seq] for seq in patterns]
 
-        res = (
-            pd.DataFrame(
-                {
-                    "support": supports,
-                    "sequence": patterns,
-                }
-            )
-            .sort_values(by="support", ascending=False)
-            .reset_index(drop=True)
-        )
+        res = _format_seq_result(supports, patterns, pd)
         self._result = res
         self.fitted = True
         return res
@@ -238,44 +229,16 @@ def prefixspan(
     pd.DataFrame
         A DataFrame containing 'support' and 'sequence' columns.
     """
-    import warnings
-
     warnings.warn(
         "rusket.prefixspan() is deprecated. Use PrefixSpan.from_transactions() instead.",
         DeprecationWarning,
         stacklevel=2,
     )
-
-    import numpy as np
-
-    from rusket._internal._dependencies import import_optional_dependency
-
     pd = import_optional_dependency("pandas")
-
-    indptr_list = [0]
-    indices_list = []
-    for seq in sequences:
-        indices_list.extend(seq)
-        indptr_list.append(len(indices_list))
-
-    indptr = np.array(indptr_list, dtype=np.uintp)
-    indices = np.array(indices_list, dtype=np.uint32)
-
-    if isinstance(min_support, float):
-        min_support = max(1, int(min_support * len(sequences)))
-
-    supports, patterns = _rust.prefixspan_mine_py(indptr, indices, int(min_support), max_len)
-
-    return (
-        pd.DataFrame(
-            {
-                "support": supports,
-                "sequence": patterns,
-            }
-        )
-        .sort_values(by="support", ascending=False)
-        .reset_index(drop=True)
-    )
+    indptr, indices = _lists_to_csr(sequences)
+    min_count = max(1, int(min_support * len(sequences))) if isinstance(min_support, float) else int(min_support)
+    supports, patterns = _rust.prefixspan_mine_py(indptr, indices, min_count, max_len)
+    return _format_seq_result(supports, patterns, pd)
 
 
 def sequences_from_event_log(
@@ -307,63 +270,30 @@ def sequences_from_event_log(
         - indices: Flattened item index list.
         - item_mapping: A dictionary mapping the integer IDs back to the original item labels.
     """
-    from rusket._internal._dependencies import import_optional_dependency
+    import numpy as np
 
     pd = import_optional_dependency("pandas")
-
     data = to_dataframe(df)
+    pl, has_polars = try_import_polars()
 
-    try:
-        from rusket._internal._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        is_polars = isinstance(data, pl.DataFrame)
-    except ImportError:
-        is_polars = False
-
-    if is_polars:
-        from rusket._internal._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        sorted_df = data.sort([user_col, time_col])
-        unique_items = sorted_df[item_col].unique(maintain_order=True).to_list()
-
-        item_to_idx = {item: idx for idx, item in enumerate(unique_items)}
-        idx_to_item = dict(enumerate(unique_items))
-
-        import numpy as np
-
-        # Map to integer IDs
-        mapped = sorted_df.with_columns(pl.col(item_col).replace(item_to_idx).cast(pl.UInt32).alias("_mapped_items"))
-
-        # Fast flat list representation tracking sizes straight from dataframe
+    if has_polars and pl is not None and isinstance(data, pl.DataFrame):
+        ordered = data.sort([user_col, time_col])
+        uniques = ordered[item_col].unique(maintain_order=True).to_list()
+        to_id = {v: i for i, v in enumerate(uniques)}
+        idx_to_item = dict(enumerate(uniques))
+        mapped = ordered.with_columns(pl.col(item_col).replace(to_id).cast(pl.UInt32).alias("_mapped_items"))
         indices = mapped["_mapped_items"].to_numpy()
         sizes = mapped.group_by(user_col, maintain_order=True).len()["len"].to_numpy()
-
-        indptr = np.zeros(len(sizes) + 1, dtype=np.uintp)
-        np.cumsum(sizes, out=indptr[1:])
-
-        return (indptr, indices), idx_to_item  # type: ignore
-
     elif isinstance(data, pd.DataFrame):
-        df_sorted = data.sort_values(by=[user_col, time_col])
-
-        unique_items = df_sorted[item_col].unique()
-        item_to_idx = {item: idx for idx, item in enumerate(unique_items)}
-        idx_to_item = dict(enumerate(unique_items))
-
-        import numpy as np
-
-        mapped_items = df_sorted[item_col].map(lambda x: item_to_idx[x])
-        indices = mapped_items.to_numpy(dtype=np.uint32)
-
-        sizes = df_sorted.groupby(user_col, sort=False).size().to_numpy()
-        indptr = np.zeros(len(sizes) + 1, dtype=np.uintp)
-        np.cumsum(sizes, out=indptr[1:])
-
-        return (indptr, indices), idx_to_item  # type: ignore
-
+        ordered = data.sort_values(by=[user_col, time_col])
+        uniques = ordered[item_col].unique()
+        to_id = {v: i for i, v in enumerate(uniques)}
+        idx_to_item = dict(enumerate(uniques))
+        indices = ordered[item_col].map(to_id).to_numpy(dtype=np.uint32)
+        sizes = ordered.groupby(user_col, sort=False).size().to_numpy()
     else:
         raise TypeError(f"Expected Pandas, Polars, or PySpark DataFrame, got {type(data)}")
+
+    indptr = np.zeros(len(sizes) + 1, dtype=np.uintp)
+    np.cumsum(sizes, out=indptr[1:])
+    return (indptr, indices), idx_to_item  # type: ignore

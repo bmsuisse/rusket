@@ -18,8 +18,8 @@ __all__ = ["BaseModel", "_reject_unknown_kwargs", "class_only_method", "load_mod
 def _reject_unknown_kwargs(target: str, kwargs: dict[str, Any]) -> None:
     """Raise ``TypeError`` if any unrecognized keyword arguments remain."""
     if kwargs:
-        names = ", ".join(repr(k) for k in sorted(kwargs))
-        raise TypeError(f"{target}() got unexpected keyword argument(s): {names}")
+        keys = ", ".join(repr(k) for k in sorted(kwargs))
+        raise TypeError(f"{target}() got unexpected keyword argument(s): {keys}")
 
 
 class class_only_method:
@@ -34,12 +34,11 @@ class class_only_method:
 
     def __get__(self, obj: Any, objtype: type | None = None) -> Any:
         if obj is not None:
+            name = self._func.__name__
             raise TypeError(
-                f"{self._func.__name__}() must be called on the class "
-                f"({type(obj).__name__}.{self._func.__name__}(...)), not on an instance."
+                f"{name}() must be called on the class ({type(obj).__name__}.{name}(...)), not on an instance."
             )
-        cls = objtype
-        return self._func.__get__(cls, type(cls))
+        return self._func.__get__(objtype, type(objtype))
 
 
 class BaseModel(PersistenceMixin, ABC):
@@ -66,7 +65,7 @@ class BaseModel(PersistenceMixin, ABC):
 
         Must be implemented by subclasses.
         """
-        pass
+        raise NotImplementedError
 
     @classmethod
     def from_ratings(
@@ -79,22 +78,16 @@ class BaseModel(PersistenceMixin, ABC):
         **kwargs: Any,
     ) -> Self:
         """Alias for from_transactions, specifically meant for Recommenders."""
-        if "transaction_col" not in kwargs:
-            kwargs["transaction_col"] = user_col
+        kwargs.setdefault("transaction_col", user_col)
         if rating_col is not None:
             kwargs["rating_col"] = rating_col
-        return cls.from_transactions(
-            data,
-            item_col=item_col,
-            verbose=verbose,
-            **kwargs,
-        )
+        return cls.from_transactions(data, item_col=item_col, verbose=verbose, **kwargs)
 
     def __dir__(self) -> list[str]:
         """Provides a clean public API surface for AI code assistants and REPLs.
         Filters out internal properties starting with underscores.
         """
-        return [k for k in super().__dir__() if not k.startswith("_")]
+        return [attr for attr in super().__dir__() if not attr.startswith("_")]
 
     @classmethod
     def from_pandas(

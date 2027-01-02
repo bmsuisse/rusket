@@ -8,62 +8,70 @@ single table and installs it into :data:`sys.modules` once, from
 to ``rusket.recommenders.als`` with identical behavior.
 """
 
-import importlib.util as _importlib_util
-import sys as _sys
+from __future__ import annotations
 
-#: old top-level ``rusket.<name>`` -> canonical module path.
-LEGACY_MODULE_MAP: dict[str, str] = {
-    "_config": "rusket._internal._config",
-    "_compat": "rusket._internal._compat",
-    "_dependencies": "rusket._internal._dependencies",
-    "_core": "rusket._internal._core",
-    "_validation": "rusket._internal._validation",
-    "_embedding_mixin": "rusket._internal._embedding_mixin",
-    "_type_utils": "rusket._internal._type_utils",
-    "als": "rusket.recommenders.als",
-    "bert4rec": "rusket.sequential.bert4rec",
-    "association_rules": "rusket.miners.association_rules",
-    "analytics": "rusket._internal.analytics",
-    "ann": "rusket.export.ann",
-    "bpr": "rusket.recommenders.bpr",
-    "content_based": "rusket.recommenders.content_based",
-    "ease": "rusket.recommenders.ease",
-    "eclat": "rusket.miners.eclat",
-    "cuda": "rusket.integrations.cuda",
-    "faiss_ann": "rusket.export.faiss_ann",
-    "fin": "rusket.miners.fin",
-    "fpgrowth": "rusket.miners.fpgrowth",
-    "fpmc": "rusket.sequential.fpmc",
-    "fm": "rusket.recommenders.fm",
-    "gpu": "rusket.integrations.gpu",
-    "grouped": "rusket.integrations.grouped",
-    "hupm": "rusket.miners.hupm",
-    "hybrid_embedding": "rusket.export.hybrid_embedding",
-    "hybrid": "rusket.recommenders.hybrid",
-    "item_knn": "rusket.recommenders.item_knn",
-    "incremental_pca": "rusket.viz.incremental_pca",
-    "lightgcn": "rusket.recommenders.lightgcn",
-    "model_selection": "rusket.evaluation.model_selection",
-    "lcm": "rusket.miners.lcm",
-    "negfin": "rusket.miners.negfin",
-    "optuna": "rusket.evaluation.optuna",
-    "pipeline": "rusket.evaluation.pipeline",
-    "nmf": "rusket.recommenders.nmf",
-    "popularity": "rusket.recommenders.popularity",
-    "prefixspan": "rusket.miners.prefixspan",
-    "rules": "rusket.recommenders.rules",
-    "sasrec": "rusket.sequential.sasrec",
-    "recommend": "rusket.recommenders.recommend",
-    "similarity": "rusket._internal.similarity",
-    "splitting": "rusket.evaluation.splitting",
-    "svd": "rusket.recommenders.svd",
-    "spark": "rusket.integrations.spark",
-    "streaming": "rusket.miners.streaming",
-    "typing": "rusket._internal.typing",
-    "vector_export": "rusket.export.vector_export",
-    "transactions": "rusket.miners.transactions",
-    "user_knn": "rusket.recommenders.user_knn",
-}
+import importlib
+import importlib.util
+import sys
+
+_SUBPACKAGE_SHIMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "rusket._internal",
+        (
+            "_config",
+            "_compat",
+            "_dependencies",
+            "_core",
+            "_validation",
+            "_embedding_mixin",
+            "_type_utils",
+            "analytics",
+            "similarity",
+            "typing",
+        ),
+    ),
+    (
+        "rusket.recommenders",
+        (
+            "als",
+            "bpr",
+            "content_based",
+            "ease",
+            "fm",
+            "hybrid",
+            "item_knn",
+            "lightgcn",
+            "nmf",
+            "popularity",
+            "recommend",
+            "rules",
+            "svd",
+            "user_knn",
+        ),
+    ),
+    (
+        "rusket.miners",
+        (
+            "association_rules",
+            "eclat",
+            "fin",
+            "fpgrowth",
+            "hupm",
+            "lcm",
+            "negfin",
+            "prefixspan",
+            "streaming",
+            "transactions",
+        ),
+    ),
+    ("rusket.sequential", ("bert4rec", "fpmc", "sasrec")),
+    ("rusket.evaluation", ("model_selection", "optuna", "pipeline", "splitting")),
+    ("rusket.export", ("ann", "faiss_ann", "hybrid_embedding", "vector_export")),
+    ("rusket.integrations", ("cuda", "gpu", "grouped", "spark")),
+    ("rusket.viz", ("incremental_pca",)),
+)
+
+LEGACY_MODULE_MAP: dict[str, str] = {name: f"{pkg}.{name}" for pkg, names in _SUBPACKAGE_SHIMS for name in names}
 
 
 def install() -> None:
@@ -93,55 +101,38 @@ def install() -> None:
     ``rusket.spark`` / ``import rusket.spark`` still resolve but the actual
     module body (and its heavy imports) only runs on first attribute access.
     """
-    rusket_pkg = _sys.modules.get("rusket")
-    lazy_names = set(getattr(rusket_pkg, "_LAZY_IMPORTS", ())) if rusket_pkg is not None else set()
+    pkg = sys.modules.get("rusket")
+    lazy_exports = set(getattr(pkg, "_LAZY_IMPORTS", ())) if pkg is not None else set()
+
     for old_name, canonical in LEGACY_MODULE_MAP.items():
-        full_name = f"rusket.{old_name}"
-        if full_name in _sys.modules:
+        alias = f"rusket.{old_name}"
+        if alias in sys.modules:
             continue
 
-        already_loaded = _sys.modules.get(canonical)
-        if already_loaded is not None:
-            # Cheap case: __init__.py (or something it imported) already
-            # loaded the canonical module — just alias it, no extra work.
-            _sys.modules[full_name] = already_loaded
-            if rusket_pkg is not None and old_name not in rusket_pkg.__dict__ and old_name not in lazy_names:
-                setattr(rusket_pkg, old_name, already_loaded)
+        loaded = sys.modules.get(canonical)
+        if loaded is not None:
+            sys.modules[alias] = loaded
+            if pkg is not None and old_name not in pkg.__dict__ and old_name not in lazy_exports:
+                setattr(pkg, old_name, loaded)
             continue
 
-        # Not yet imported — defer via LazyLoader so `rusket.<old_name>` and
-        # `import rusket.<old_name>` resolve, but the real (possibly heavy)
-        # module body only executes on first attribute access.
-        spec = _importlib_util.find_spec(canonical)
+        try:
+            spec = importlib.util.find_spec(canonical)
+        except ModuleNotFoundError:
+            continue
         if spec is None or spec.loader is None:
             continue
-        spec.loader = _importlib_util.LazyLoader(spec.loader)
-        module = _importlib_util.module_from_spec(spec)
-        _sys.modules[full_name] = module
-        _sys.modules.setdefault(canonical, module)
-        spec.loader.exec_module(module)  # installs the lazy proxy, doesn't run the module yet
 
-        # Registering modules directly in sys.modules (above) means Python's
-        # import system finds them there and skips its usual "bind submodule
-        # onto parent package" step. Without this, `rusket.<old_name>` (the
-        # legacy top-level alias) AND `rusket.integrations.grouped`-style
-        # attribute access on the real canonical parent package (as opposed to
-        # `import rusket.integrations.grouped`, which works either way) would
-        # raise AttributeError. Bind both ourselves, matching what a normal
-        # import statement would have done.
-        if rusket_pkg is not None and old_name not in rusket_pkg.__dict__ and old_name not in lazy_names:
-            setattr(rusket_pkg, old_name, module)
+        spec.loader = importlib.util.LazyLoader(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[alias] = mod
+        sys.modules.setdefault(canonical, mod)
+        spec.loader.exec_module(mod)
 
-        canonical_parent_name, _, canonical_base = canonical.rpartition(".")
-        if canonical_parent_name:
-            canonical_parent = _sys.modules.get(canonical_parent_name)
-            if canonical_parent is None:
-                # The intermediate package (e.g. ``rusket.integrations``) hasn't
-                # been imported yet. These are thin, docstring-only ``__init__.py``
-                # files — importing them for real is cheap and does not pull in
-                # any heavy optional deps (unlike the leaf module itself, which
-                # stays lazy via the LazyLoader above).
-                import importlib as _importlib
+        if pkg is not None and old_name not in pkg.__dict__ and old_name not in lazy_exports:
+            setattr(pkg, old_name, mod)
 
-                canonical_parent = _importlib.import_module(canonical_parent_name)
-            setattr(canonical_parent, canonical_base, module)
+        parent_name, _, leaf = canonical.rpartition(".")
+        if parent_name:
+            parent = sys.modules.get(parent_name) or importlib.import_module(parent_name)
+            setattr(parent, leaf, mod)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+
 _CUDA_ENABLED: bool = False
+_CUDA_AUTODETECT_PENDING: bool = False
 
 
 def enable_cuda() -> None:
@@ -20,9 +24,6 @@ def enable_cuda() -> None:
     """
     global _CUDA_ENABLED, _CUDA_AUTODETECT_PENDING
     _CUDA_ENABLED = True
-    # An explicit call always wins over the deferred autodetect probe — cancel
-    # it so a later `_resolve_cuda(None)`/`is_cuda_enabled()` can't silently
-    # re-run it and flip the setting the caller just made.
     _CUDA_AUTODETECT_PENDING = False
 
 
@@ -30,7 +31,6 @@ def disable_cuda() -> None:
     """Disable CUDA acceleration globally (the default)."""
     global _CUDA_ENABLED, _CUDA_AUTODETECT_PENDING
     _CUDA_ENABLED = False
-    # ponytail: same cancellation as enable_cuda() — see comment there.
     _CUDA_AUTODETECT_PENDING = False
 
 
@@ -56,12 +56,11 @@ def _resolve_cuda(use_cuda: bool | None) -> bool:
     """
     if use_cuda is not None:
         return use_cuda
-    if _CUDA_AUTODETECT_PENDING:
-        _run_pending_cuda_autodetect()
-    return _CUDA_ENABLED
+    return is_cuda_enabled()
 
 
 def _auto_detect_cuda() -> None:
+    # Only check spec presence on import; defer heavy cupy/torch imports until first resolution.
     """Probe for CuPy or PyTorch CUDA and enable globally if found.
 
     Called once at ``import rusket`` time.  Safe to call multiple times.
@@ -72,16 +71,9 @@ def _auto_detect_cuda() -> None:
     The real (heavier) import + CUDA-availability probe is deferred to
     ``_resolve_cuda()``, which only runs it once, on first use.
     """
-    import importlib.util
-
+    global _CUDA_AUTODETECT_PENDING
     if importlib.util.find_spec("cupy") is not None or importlib.util.find_spec("torch") is not None:
-        # Defer the actual (possibly slow) import + device probe until a model
-        # actually asks to resolve CUDA (see _resolve_cuda below).
-        global _CUDA_AUTODETECT_PENDING
         _CUDA_AUTODETECT_PENDING = True
-
-
-_CUDA_AUTODETECT_PENDING: bool = False
 
 
 def _run_pending_cuda_autodetect() -> None:
@@ -91,11 +83,8 @@ def _run_pending_cuda_autodetect() -> None:
         return
     _CUDA_AUTODETECT_PENDING = False
 
-    import importlib
-
     try:
         cupy = importlib.import_module("cupy")
-
         if cupy.cuda.runtime.getDeviceCount() > 0:
             enable_cuda()
             return
@@ -104,15 +93,12 @@ def _run_pending_cuda_autodetect() -> None:
 
     try:
         torch = importlib.import_module("torch")
-
         if torch.cuda.is_available():
             enable_cuda()
             return
     except Exception:
         pass
 
-
-# ── Backward compatibility aliases ──────────────────────────────────────────
 
 enable_gpu = enable_cuda
 disable_gpu = disable_cuda

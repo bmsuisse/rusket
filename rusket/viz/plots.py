@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import typing
 from typing import Any
 
@@ -9,6 +10,40 @@ if typing.TYPE_CHECKING:
     import networkx  # type: ignore
     import numpy as np
     import pandas as pd
+
+__all__ = [
+    "compute_pca_3d",
+    "plot_pca",
+    "to_networkx",
+    "to_networkxr",
+    "visualize_latent_space",
+]
+
+
+def _import_lib(pkg: str, caller: str) -> Any:
+    try:
+        return importlib.import_module(pkg)
+    except ImportError as err:
+        dist = pkg.split(".", 1)[0]
+        raise ImportError(
+            f"The '{dist}' library is required to use `{caller}()`. "
+            f"Install it via `pip install {dist}` or `uv add {dist}`."
+        ) from err
+
+
+def _populate_rule_digraph(
+    graph: Any, rows: Any, source_col: str, target_col: str, edge_attr: str | None, cast_float: bool
+) -> Any:
+    for row in rows:
+        weight = (float(row[edge_attr]) if cast_float else row[edge_attr]) if edge_attr else 1.0
+        for src in row[source_col]:
+            for dst in row[target_col]:
+                if graph.has_edge(src, dst):
+                    if graph[src][dst]["weight"] < weight:
+                        graph[src][dst]["weight"] = weight
+                else:
+                    graph.add_edge(src, dst, weight=weight)
+    return graph
 
 
 def to_networkx(
@@ -58,45 +93,15 @@ def to_networkx(
     >>> import networkx.algorithms.community as nx_comm
     >>> communities = nx_comm.greedy_modularity_communities(G.to_undirected())
     """
-    try:
-        import networkx as nx  # type: ignore
-    except ImportError as err:
-        raise ImportError(
-            "The 'networkx' library is required to use `to_networkx()`. "
-            "Install it via `pip install networkx` or `uv add networkx`."
-        ) from err
-
+    nx = _import_lib("networkx", "to_networkx")
     if rules_df.empty:
         return nx.DiGraph()
-
     if source_col not in rules_df.columns or target_col not in rules_df.columns:
         raise ValueError(f"Columns {source_col} and {target_col} must exist in the DataFrame.")
-
     if edge_attr is not None and edge_attr not in rules_df.columns:
         raise ValueError(f"Edge attribute column '{edge_attr}' not found in the DataFrame.")
-
-    G = nx.DiGraph()
-
-    for _, row in rules_df.iterrows():
-        # Rules can have multiple items in antecedents/consequents.
-        # For a graph, we create edges from every item in antecedent to every item in consequent.
-        # Note: If antecedents -> consequents is (A, B) -> (C),
-        # we create A->C and B->C with the same rule weight.
-
-        antecedents = list(row[source_col])
-        consequents = list(row[target_col])
-        weight = row[edge_attr] if edge_attr else 1.0
-
-        for ant in antecedents:
-            for con in consequents:
-                if G.has_edge(ant, con):
-                    # If multiple rules imply the same edge, keep the strongest one
-                    if G[ant][con]["weight"] < weight:
-                        G[ant][con]["weight"] = weight
-                else:
-                    G.add_edge(ant, con, weight=weight)
-
-    return G
+    rows = (row for _, row in rules_df.iterrows())
+    return _populate_rule_digraph(nx.DiGraph(), rows, source_col, target_col, edge_attr, cast_float=False)
 
 
 def to_networkxr(
@@ -143,17 +148,7 @@ def to_networkxr(
     >>> import rusket
     >>> G = rusket.viz.to_networkxr(rules, edge_attr="lift")
     """
-    import importlib
-
-    try:
-        nxr = importlib.import_module("networkxr")
-    except ImportError as err:
-        raise ImportError(
-            "The 'networkxr' library is required to use `to_networkxr()`. "
-            "Install it via `pip install networkxr` or `uv add networkxr`."
-        ) from err
-
-    records = rules
+    nxr = _import_lib("networkxr", "to_networkxr")
     if hasattr(rules, "to_dicts"):
         records = rules.to_dicts()
     elif hasattr(rules, "to_dict"):
@@ -163,37 +158,20 @@ def to_networkxr(
             records = rules.to_dict()
     elif hasattr(rules, "iterrows"):
         records = [row for _, row in rules.iterrows()]
+    else:
+        records = rules
 
     if not isinstance(records, (list, tuple)):
         records = list(records)
-
     if not records:
         return nxr.DiGraph()
 
-    first = records[0]
-    if source_col not in first or target_col not in first:
+    sample = records[0]
+    if source_col not in sample or target_col not in sample:
         raise ValueError(f"Columns {source_col} and {target_col} must exist in the data.")
-
-    if edge_attr is not None and edge_attr not in first:
+    if edge_attr is not None and edge_attr not in sample:
         raise ValueError(f"Edge attribute column '{edge_attr}' not found in the data.")
-
-    G = nxr.DiGraph()
-
-    for row in records:
-        antecedents = list(row[source_col])
-        consequents = list(row[target_col])
-        weight = float(row[edge_attr]) if edge_attr else 1.0
-
-        for ant in antecedents:
-            for con in consequents:
-                if G.has_edge(ant, con):
-                    # If multiple rules imply the same edge, keep the strongest one
-                    if G[ant][con]["weight"] < weight:
-                        G[ant][con]["weight"] = weight
-                else:
-                    G.add_edge(ant, con, weight=weight)
-
-    return G
+    return _populate_rule_digraph(nxr.DiGraph(), records, source_col, target_col, edge_attr, cast_float=True)
 
 
 def compute_pca_3d(data: np.ndarray) -> np.ndarray:
@@ -242,53 +220,30 @@ def visualize_latent_space(
     from .._internal._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
-
-    try:
-        import plotly.express as px
-    except ImportError as err:
-        raise ImportError(
-            "The 'plotly' library is required to use `visualize_latent_space()`. "
-            "Install it via `pip install plotly` or `uv add plotly`."
-        ) from err
+    px = _import_lib("plotly.express", "visualize_latent_space")
 
     factors = model.item_factors
     if n_items is not None:
         factors = factors[:n_items]
-
-    # Normalize factors for better visualization (cosine space)
     norms = np.linalg.norm(factors, axis=1, keepdims=True)
-    factors_norm = factors / np.clip(norms, a_min=1e-10, a_max=None)
+    coords = np.asarray(compute_pca_3d(factors / np.clip(norms, a_min=1e-10, a_max=None)))
 
-    pca_coords = np.asarray(compute_pca_3d(factors_norm))
-
-    df_viz = pd.DataFrame(
-        {
-            "x": pca_coords[:, 0],
-            "y": pca_coords[:, 1],
-            "z": pca_coords[:, 2],
-        }
-    )
-
-    if labels and hasattr(model, "_item_labels") and model._item_labels is not None:
-        item_labels = model._item_labels
-        if n_items is not None:
-            item_labels = item_labels[:n_items]
-        df_viz["item"] = item_labels
-        hover_data = ["item"]
-    else:
-        hover_data = None
+    frame = pd.DataFrame({"x": coords[:, 0], "y": coords[:, 1], "z": coords[:, 2]})
+    item_labels = getattr(model, "_item_labels", None)
+    hover = None
+    if labels and item_labels is not None:
+        frame["item"] = item_labels[:n_items] if n_items is not None else item_labels
+        hover = ["item"]
 
     fig = px.scatter_3d(
-        df_viz,
+        frame,
         x="x",
         y="y",
         z="z",
-        hover_data=hover_data,
+        hover_data=hover,
         template="plotly_dark",
         title="Item Latent Space (3D PCA)",
     )
-
-    # Tight layout and smaller markers for a premium look
     fig.update_traces(marker={"size": 3, "opacity": 0.8})
     fig.update_layout(
         margin={"l": 0, "r": 0, "b": 0, "t": 30},
@@ -298,7 +253,6 @@ def visualize_latent_space(
             "zaxis": {"showticklabels": False, "title": ""},
         },
     )
-
     return fig
 
 
@@ -352,47 +306,39 @@ def plot_pca(
     >>> coords = rusket.pca3(X)
     >>> fig = rusket.viz.plot_pca(coords, title="My embedding")
     """
-    try:
-        import plotly.express as px
-    except ImportError as err:
-        raise ImportError(
-            "The 'plotly' library is required to use `plot_pca()`. "
-            "Install it via `pip install plotly` or `uv add plotly`."
-        ) from err
-
     import numpy as np
 
     from .._internal._dependencies import import_optional_dependency
 
+    px = _import_lib("plotly.express", "plot_pca")
     pd = import_optional_dependency("pandas")
 
-    if hasattr(data, "data"):
-        data = data.data
-    data = np.asarray(data)
-    n_cols = data.shape[1] if data.ndim == 2 else 0
+    arr = np.asarray(data.data if hasattr(data, "data") else data)
+    n_cols = arr.shape[1] if arr.ndim == 2 else 0
+    hover = ["label"] if labels is not None else None
 
     if n_cols == 2:
-        df = pd.DataFrame({"PC1": data[:, 0], "PC2": data[:, 1]})
+        frame = pd.DataFrame({"PC1": arr[:, 0], "PC2": arr[:, 1]})
         if labels is not None:
-            df["label"] = labels
+            frame["label"] = labels
         fig = px.scatter(
-            df,
+            frame,
             x="PC1",
             y="PC2",
-            hover_data=["label"] if labels is not None else None,
+            hover_data=hover,
             template=template,
             title=title or "PCA 2D",
         )
     elif n_cols == 3:
-        df = pd.DataFrame({"PC1": data[:, 0], "PC2": data[:, 1], "PC3": data[:, 2]})
+        frame = pd.DataFrame({"PC1": arr[:, 0], "PC2": arr[:, 1], "PC3": arr[:, 2]})
         if labels is not None:
-            df["label"] = labels
+            frame["label"] = labels
         fig = px.scatter_3d(
-            df,
+            frame,
             x="PC1",
             y="PC2",
             z="PC3",
-            hover_data=["label"] if labels is not None else None,
+            hover_data=hover,
             template=template,
             title=title or "PCA 3D",
         )
@@ -404,5 +350,4 @@ def plot_pca(
 
     fig.update_traces(marker={"size": marker_size, "opacity": opacity})
     fig.update_layout(margin={"l": 20, "r": 20, "b": 20, "t": 40})
-
     return fig

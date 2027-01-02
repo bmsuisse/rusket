@@ -2,34 +2,19 @@
 
 from __future__ import annotations
 
-import typing
 from typing import Any
 
 from .. import _rusket as _rust
 from ..model import ImplicitRecommender
+from ._linear_graph_ops import ensure_nonneg_int, ensure_scalar_id, resolve_csr_matrix
 
-# ponytail: peak-memory guard for EASE.fit(). EASE builds a dense
-# n_items x n_items Gram matrix and Cholesky-inverts it -- O(n_items^2)
-# in both time and memory, which is the algorithm, not a bug. During the
-# Rust solve, two n_items x n_items f64 buffers are briefly alive at once
-# (see the `drop()` calls in `ease_compute_weights` in src/ease.rs), so
-# peak transient bytes is ~= 2 * 8 * n_items**2 = 16 * n_items**2.
-# At the real production catalog size of 46,560 items that is
-# 16 * 46560**2 / 1024**3 ~= 32.3 GiB -- before even counting the f32
-# output matrix retained afterward. Rather than let that OOM-kill the
-# process 10 minutes into a Cholesky solve, we estimate this up front and
-# fail immediately with a clear, actionable error.
-_EASE_PEAK_BYTES_PER_ITEM_SQUARED = 16.0
-# Default cap chosen so the default is safe on a typical dev machine
-# (~16-32 GB RAM) while still covering catalogs up to ~22k items
-# (16 * 22000**2 / 1024**3 ~= 8.0 GiB), comfortably above what EASE is
-# normally applied to. Pass a larger `max_memory_gb` explicitly to opt in
-# on a bigger machine.
+# Two dense (n_items, n_items) f64 buffers are briefly live during Cholesky solve.
 _EASE_DEFAULT_MAX_MEMORY_GB = 8.0
+_PEAK_BYTES_PER_SQ_ITEM = 16.0
 
 
 def _estimate_peak_bytes(n_items: int) -> float:
-    return _EASE_PEAK_BYTES_PER_ITEM_SQUARED * float(n_items) ** 2
+    return _PEAK_BYTES_PER_SQ_ITEM * float(n_items) ** 2
 
 
 class EASE(ImplicitRecommender):
@@ -60,29 +45,30 @@ class EASE(ImplicitRecommender):
         delta: float = 0.0,
         **kwargs: Any,
     ) -> None:
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        resolved = kwargs.pop("use_gpu", use_cuda)
         super().__init__(**kwargs)
         self.regularization = float(regularization)
         self.diag_max = float(diag_max) if diag_max is not None else None
         self.delta = float(delta)
         self.verbose = verbose
+
         from .._internal._config import _resolve_cuda
 
-        self.use_cuda = _resolve_cuda(_use_cuda)
-
+        self.use_cuda = _resolve_cuda(resolved)
         self.item_weights: Any = None
         self._n_users: int = 0
         self._n_items: int = 0
         self._fit_indptr: Any = None
         self._fit_indices: Any = None
         self._fit_data: Any = None
-
-        self._user_labels: list[Any] | None = None
-        self._item_labels: list[Any] | None = None
         self.fitted: bool = False
 
     def __repr__(self) -> str:
         return f"EASE(regularization={self.regularization}, diag_max={self.diag_max}, delta={self.delta})"
+
+    def _ensure_fitted(self) -> None:
+        if self.item_weights is None:
+            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
 
     def fit(
         self,
@@ -111,33 +97,14 @@ class EASE(ImplicitRecommender):
             catalogs of that size, consider ItemKNN or ALS instead, which
             don't require a dense n_items^2 matrix.
         """
-        if interactions is None:
-            interactions = getattr(self, "_prepared_interactions", None)
-            if interactions is None:
-                raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
         import numpy as np
-        from scipy import sparse as sp
 
-        if self.fitted:
-            raise RuntimeError("Model is already fitted. Create a new instance to refit.")
-
-        from .._internal._validation import canonicalize_csr
-
-        if sp.issparse(interactions):
-            csr = canonicalize_csr(interactions, dtype=np.float32)
-        elif isinstance(interactions, np.ndarray):
-            csr = sp.csr_matrix(interactions.astype(np.float32))
-            csr.eliminate_zeros()
-        else:
-            raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        n_users, n_items = typing.cast(tuple[int, int], csr.shape)
-
-        estimated_gb = _estimate_peak_bytes(n_items) / (1024**3)
-        if estimated_gb > max_memory_gb:
+        _, n_users, n_items, indptr, indices, data = resolve_csr_matrix(self, interactions)
+        est_gib = _estimate_peak_bytes(n_items) / (1024**3)
+        if est_gib > max_memory_gb:
             raise MemoryError(
                 f"EASE.fit() refused to start: {n_items} items would need an estimated "
-                f"{estimated_gb:.1f} GiB of peak memory for the dense n_items x n_items "
+                f"{est_gib:.1f} GiB of peak memory for the dense n_items x n_items "
                 f"Gram matrix and Cholesky solve, which exceeds the max_memory_gb="
                 f"{max_memory_gb:.1f} safety cap. EASE is O(n_items^2) in memory, so this "
                 "only gets worse with more items. Options: (1) reduce the item catalog "
@@ -146,18 +113,11 @@ class EASE(ImplicitRecommender):
                 "EASE at this size, pass a larger max_memory_gb explicitly to opt in."
             )
 
-        indptr = np.asarray(csr.indptr, dtype=np.int64)
-        indices = np.asarray(csr.indices, dtype=np.int32)
-        data = np.asarray(csr.data, dtype=np.float32)
-
         if self.verbose:
             print(f"EASE fitting {n_items} items via Rust (Cholesky)...")
 
         eff_delta = float(self.delta if delta is None else delta)
-        prior_arr = None
-        if content_prior is not None:
-            prior_arr = np.ascontiguousarray(content_prior, dtype=np.float32)
-
+        prior_arr = np.ascontiguousarray(content_prior, dtype=np.float32) if content_prior is not None else None
         self.item_weights = _rust.ease_fit(
             indptr,
             indices,
@@ -168,17 +128,14 @@ class EASE(ImplicitRecommender):
             prior_arr,
             eff_delta,
         )
-
         self._n_users = n_users
         self._n_items = n_items
         self._fit_indptr = indptr
         self._fit_indices = indices
         self._fit_data = data
         self.fitted = True
-
         if self.verbose:
             print("EASE fit complete.")
-
         return self
 
     def recommend_items(
@@ -192,58 +149,49 @@ class EASE(ImplicitRecommender):
         """Top-N items for a user. Set exclude_seen=False to include already-seen items."""
         import numpy as np
 
-        self._check_fitted()
-        if user_id < 0 or user_id >= self._n_users:
-            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        self._ensure_fitted()
+        uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
+        k = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        if k == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_sparse_dense_matmul
 
             gpu = get_cuda_backend_safe()
             if gpu is not None:
+                from .._internal._validation import top_n_finite
+
                 backend, lib = gpu
-                # User's interaction row (sparse) @ item_weights (dense)
-                start = self._fit_indptr[user_id]
-                end = self._fit_indptr[user_id + 1]
-                user_indices = self._fit_indices[start:end]
-                user_data = self._fit_data[start:end]
-                # Build single-row CSR
-                row_indptr = np.array([0, len(user_indices)], dtype=np.int64)
+                lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+                u_ix = self._fit_indices[lo:hi]
+                u_dt = self._fit_data[lo:hi]
                 scores = gpu_sparse_dense_matmul(
-                    user_data,
-                    user_indices,
-                    row_indptr,
+                    u_dt,
+                    u_ix,
+                    np.array([0, len(u_ix)], dtype=np.int64),
                     (1, self._n_items),
                     self.item_weights,
                     backend,
                     lib,
                 ).ravel()
                 if exclude_seen:
-                    scores[user_indices] = -np.inf
-                if active_mask is not None:
-                    scores[~active_mask] = -np.inf
-                from .._internal._validation import top_n_finite
+                    scores[u_ix] = -np.inf
+                if mask is not None:
+                    scores[~mask] = -np.inf
+                return top_n_finite(scores, k, index_dtype=np.int32)
 
-                return top_n_finite(scores, n, index_dtype=np.int32)
-
-        exc_indptr = self._fit_indptr if exclude_seen else None
-        exc_indices = self._fit_indices if exclude_seen else None
-
-        ids, scores = _rust.ease_recommend_items(  # type: ignore[call-arg]
+        ids, scores = _rust.ease_recommend_items(
             self.item_weights,
             self._fit_indptr,
             self._fit_indices,
             self._fit_data,
-            user_id,
-            n,
-            exc_indptr,
-            exc_indices,
-            active_mask,
+            uid,
+            k,
+            self._fit_indptr if exclude_seen else None,
+            self._fit_indices if exclude_seen else None,
+            mask,
         )
         return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
@@ -264,21 +212,17 @@ class EASE(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
-            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
-        uid = int(user_id)
-        if uid < 0 or uid >= self._n_users:
-            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        self._ensure_fitted()
+        uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
         cids = self._validate_candidate_ids(candidate_ids)
         if cids.size == 0:
             return np.empty(0, dtype=np.float32)
-        start, end = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
-        if start == end:
+        lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+        if lo == hi:
             return np.zeros(cids.size, dtype=np.float32)
-        u_ix = self._fit_indices[start:end]
-        u_dt = self._fit_data[start:end]
-        return np.asarray(u_dt @ self.item_weights[u_ix][:, cids], dtype=np.float32)
+        return np.asarray(
+            self._fit_data[lo:hi] @ self.item_weights[self._fit_indices[lo:hi]][:, cids], dtype=np.float32
+        )
 
     def recommend_from_items(
         self,
@@ -314,19 +258,19 @@ class EASE(ImplicitRecommender):
 
         from .._internal._validation import top_n_finite
 
-        self._check_fitted()
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        item_ids, item_weights = self._canonicalize_item_weights(items, weights)
-        if n == 0 or item_ids.size == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
-        scores = np.asarray(item_weights @ self.item_weights[item_ids], dtype=np.float32).copy()
+        self._ensure_fitted()
+        k = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        ids_in, ws_in = self._canonicalize_item_weights(items, weights)
+        if k == 0 or ids_in.size == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+        scores = np.asarray(ws_in @ self.item_weights[ids_in], dtype=np.float32).copy()
         if exclude_seen:
-            scores[item_ids] = -np.inf
-        if active_mask is not None:
-            scores[~active_mask] = -np.inf
-        return top_n_finite(scores, n, index_dtype=np.int32)
+            scores[ids_in] = -np.inf
+        if mask is not None:
+            scores[~mask] = -np.inf
+        return top_n_finite(scores, k, index_dtype=np.int32)
 
     def explain(
         self,
@@ -358,35 +302,27 @@ class EASE(ImplicitRecommender):
 
         from .graph_prior import _score_explanation_from_rust
 
-        self._check_fitted()
-        if isinstance(item_id, (bool, np.bool_)) or not isinstance(item_id, (int, np.integer)):
-            raise ValueError(f"item_id must be an integer, got {type(item_id).__name__}.")
-        if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
-            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}.")
-        iid = int(item_id)
-        if iid < 0 or iid >= self._n_items:
-            raise ValueError(f"item_id {iid} is out of bounds for model with {self._n_items} items.")
+        self._ensure_fitted()
+        iid = ensure_scalar_id(item_id, self._n_items, "item_id", bad_type=ValueError)
+        k = ensure_nonneg_int(top_k, "top_k")
 
         if isinstance(user_or_items, (int, np.integer)) and not isinstance(user_or_items, (bool, np.bool_)):
             if weights is not None:
                 raise ValueError("weights cannot be provided when explaining by user_id.")
-            uid = int(user_or_items)
-            if uid < 0 or uid >= self._n_users:
-                raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
-            s, e = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
-            hist_ids = np.ascontiguousarray(self._fit_indices[s:e], dtype=np.int32)
-            hist_weights = np.ascontiguousarray(self._fit_data[s:e], dtype=np.float32)
+            uid = ensure_scalar_id(user_or_items, self._n_users, "user_id", bad_type=ValueError)
+            lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+            hist_ids = np.ascontiguousarray(self._fit_indices[lo:hi], dtype=np.int32)
+            hist_ws = np.ascontiguousarray(self._fit_data[lo:hi], dtype=np.float32)
         else:
-            hist_ids, hist_weights = self._canonicalize_item_weights(user_or_items, weights)
+            hist_ids, hist_ws = self._canonicalize_item_weights(user_or_items, weights)
 
-        weights_flat = np.ascontiguousarray(self.item_weights.ravel(), dtype=np.float32)
-        raw = _rust.explain_dense_ease_score(  # type: ignore[attr-defined]
-            weights_flat,
+        raw = _rust.explain_dense_ease_score(
+            np.ascontiguousarray(self.item_weights.ravel(), dtype=np.float32),
             int(self._n_items),
             hist_ids,
-            hist_weights,
+            hist_ws,
             iid,
-            top_k=int(top_k),
+            top_k=k,
             bias=0.0,
             sort_by_abs=True,
         )
@@ -395,9 +331,5 @@ class EASE(ImplicitRecommender):
     @property
     def item_factors(self) -> Any:
         """Item factor matrix (n_items, n_items)."""
-        self._check_fitted()
+        self._ensure_fitted()
         return self.item_weights
-
-    def _check_fitted(self) -> None:
-        if self.item_weights is None:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")

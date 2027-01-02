@@ -9,6 +9,13 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
+def _minmax_scale(arr: Any) -> Any:
+    import numpy as np
+
+    span = np.ptp(arr)
+    return (arr - arr.min()) / span if span > 0 else arr
+
+
 class Recommender:
     """Hybrid recommender combining ALS collaborative filtering, semantic similarities, and association rules."""
 
@@ -22,11 +29,11 @@ class Recommender:
         self.rules_df = rules_df
         self.item_embeddings = item_embeddings
 
-        item_factors = getattr(self.model, "item_factors", None)
-        if self.item_embeddings is not None and item_factors is not None:
-            if self.item_embeddings.shape[0] != item_factors.shape[0]:
+        factors = getattr(self.model, "item_factors", None)
+        if self.item_embeddings is not None and factors is not None:
+            if self.item_embeddings.shape[0] != factors.shape[0]:
                 raise ValueError(
-                    f"Dimension mismatch: model has {item_factors.shape[0]} items, "
+                    f"Dimension mismatch: model has {factors.shape[0]} items, "
                     f"but embeddings matrix has {self.item_embeddings.shape[0]} items."
                 )
 
@@ -54,113 +61,76 @@ class Recommender:
             the user's most recently interacted item (if history is available)
             or falls back to pure CF.
         """
+        import numpy as np
+
+        from .._internal._validation import top_n_finite
+
         if self.model is None:
             raise ValueError("Model is not provided to the Recommender.")
 
-        import numpy as np
-
-        # 1. Get raw CF scores
-        cf_rec_tuple = self.model.recommend_items(user_id=user_id, n=n, exclude_seen=True)
-
+        cf_res = self.model.recommend_items(user_id=user_id, n=n, exclude_seen=True)
         if self.item_embeddings is None or alpha == 1.0:
-            return cf_rec_tuple
-
-        # 2. Hybrid scoring
+            return cf_res
         if not hasattr(self.model, "user_factors") or not hasattr(self.model, "item_factors"):
-            return cf_rec_tuple  # fallback if model cant do hybrid easily
+            return cf_res
 
-        # Resolve external user ID to internal row index (e.g. LightGCN uses external IDs).
-        user_idx: int = -1
-        external_id_rec = bool(getattr(self.model, "_external_id_recommend", False))
-        user_map = getattr(self.model, "_user_map", None)
-        if external_id_rec and isinstance(user_map, dict):
-            if user_id in user_map:
-                user_idx = int(user_map[user_id])
-            elif str(user_id) in user_map:
-                user_idx = int(user_map[str(user_id)])
+        ext_mode = bool(getattr(self.model, "_external_id_recommend", False))
+        u_map = getattr(self.model, "_user_map", None)
+        if ext_mode and isinstance(u_map, dict):
+            if user_id in u_map:
+                uid = int(u_map[user_id])
+            elif str(user_id) in u_map:
+                uid = int(u_map[str(user_id)])
             else:
-                return cf_rec_tuple
+                return cf_res
         else:
-            user_idx = int(user_id)
-        if user_idx < 0 or user_idx >= len(self.model.user_factors):
-            return cf_rec_tuple
+            uid = int(user_id)
+        if uid < 0 or uid >= len(self.model.user_factors):
+            return cf_res
 
-        # Calculate full CF scores for all items
-        u_factors = self.model.user_factors[user_idx]
-        cf_raw_scores = np.dot(self.model.item_factors, u_factors)
-
-        target_item = target_item_for_semantic
-        if target_item is None:
+        fit_ip = getattr(self.model, "_fit_indptr", None)
+        fit_ix = getattr(self.model, "_fit_indices", None)
+        seen: Any = None
+        if fit_ip is not None and fit_ix is not None:
             try:
-                # Naive fallback: try to find an item the user bought
-                if (
-                    getattr(self.model, "_fit_indptr", None) is not None
-                    and getattr(self.model, "_fit_indices", None) is not None
-                ):
-                    start_idx = self.model._fit_indptr[user_idx]
-                    end_idx = self.model._fit_indptr[user_idx + 1]
-                    if end_idx > start_idx:
-                        target_item = self.model._fit_indices[end_idx - 1]
+                lo, hi = int(fit_ip[uid]), int(fit_ip[uid + 1])
+                seen = fit_ix[lo:hi]
             except (AttributeError, IndexError):
-                pass
+                seen = None
 
-        if target_item is None:
-            # Cannot do semantic without a target anchor. Fallback to CF.
-            return cf_rec_tuple
+        anchor = target_item_for_semantic
+        if anchor is None and seen is not None and len(seen) > 0:
+            anchor = int(seen[-1])
+        if anchor is None:
+            return cf_res
 
-        # Compute cosine similarity
-        target_emb = self.item_embeddings[target_item]
-        norms = np.linalg.norm(self.item_embeddings, axis=1) * np.linalg.norm(target_emb)
-        norms[norms == 0] = 1e-9  # prevent div zero
-        semantic_raw_scores = np.dot(self.item_embeddings, target_emb) / norms
+        cf_scores = np.dot(self.model.item_factors, self.model.user_factors[uid])
+        anchor_vec = self.item_embeddings[anchor]
+        denom = np.linalg.norm(self.item_embeddings, axis=1) * np.linalg.norm(anchor_vec)
+        denom[denom == 0] = 1e-9
+        sem_scores = np.dot(self.item_embeddings, anchor_vec) / denom
 
-        # Normalize both to [0, 1] for blending
-        def _minmax(arr: np.ndarray) -> np.ndarray:
-            ptp = np.ptp(arr)
-            return (arr - arr.min()) / ptp if ptp > 0 else arr
+        blended = (alpha * _minmax_scale(cf_scores)) + ((1.0 - alpha) * _minmax_scale(sem_scores))
+        if seen is not None and len(seen) > 0:
+            blended[seen] = -np.inf
 
-        cf_norm = _minmax(cf_raw_scores)
-        sem_norm = _minmax(semantic_raw_scores)
-
-        hybrid_scores = (alpha * cf_norm) + ((1.0 - alpha) * sem_norm)
-
-        # Mask seen items
-        try:
-            if (
-                getattr(self.model, "_fit_indptr", None) is not None
-                and getattr(self.model, "_fit_indices", None) is not None
-            ):
-                start_idx = self.model._fit_indptr[user_idx]
-                end_idx = self.model._fit_indptr[user_idx + 1]
-                seen = self.model._fit_indices[start_idx:end_idx]
-                hybrid_scores[seen] = -np.inf
-        except (AttributeError, IndexError):
-            pass
-
-        # Get top N finite scores safely (handles n == 0, n >= n_items, and all-seen users)
-        from .._internal._validation import top_n_finite
-
-        ids, scores = top_n_finite(hybrid_scores, n, index_dtype=np.intp)
-        if external_id_rec:
-            item_labels = getattr(self.model, "_item_labels", None)
-            if item_labels is not None and len(ids) > 0:
-                ids = np.array([item_labels[int(i)] for i in ids])
+        ids, scores = top_n_finite(blended, n, index_dtype=np.intp)
+        if ext_mode:
+            labels = getattr(self.model, "_item_labels", None)
+            if labels is not None and len(ids) > 0:
+                ids = np.array([labels[int(i)] for i in ids])
         return ids, scores
 
     def predict_next_chunk(self, user_history_df: pd.DataFrame, user_col: str = "user_id", k: int = 5) -> pd.DataFrame:
         """Batch-rank the next best products for every user in *user_history_df*."""
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
-
-        recs = [
-            {
-                user_col: u,
-                "recommended_items": self.recommend_for_user(int(u), n=k)[0].tolist(),
-            }
+        rows = [
+            {user_col: u, "recommended_items": self.recommend_for_user(int(u), n=k)[0].tolist()}
             for u in user_history_df[user_col].unique()
         ]
-        return pd.DataFrame(recs)
+        return pd.DataFrame(rows)
 
     def recommend_for_cart(self, cart_items: list[int], n: int = 5) -> list[int]:
         """Suggest items to add to an active cart using association rules."""
@@ -169,22 +139,23 @@ class Recommender:
         if self.rules_df.empty:
             return []
 
-        cart_set = set(cart_items)
-        valid_rules = self.rules_df[
-            self.rules_df["antecedents"].apply(lambda ant: set(ant).issubset(cart_set))
-        ].sort_values(by=["lift", "confidence"], ascending=False)
-
-        if valid_rules.empty:
+        cart = set(cart_items)
+        matched = self.rules_df[self.rules_df["antecedents"].apply(lambda ant: set(ant).issubset(cart))].sort_values(
+            by=["lift", "confidence"], ascending=False
+        )
+        if matched.empty:
             return []
 
-        suggestions: list[int] = []
-        for consequents in valid_rules["consequents"]:
-            for item in consequents:
-                if item not in cart_set and item not in suggestions:
-                    suggestions.append(item)
-                    if len(suggestions) >= n:
-                        return suggestions
-        return suggestions
+        picked: list[int] = []
+        picked_set: set[Any] = set()
+        for cons in matched["consequents"]:
+            for item in cons:
+                if item not in cart and item not in picked_set:
+                    picked.append(item)
+                    picked_set.add(item)
+                    if len(picked) >= n:
+                        return picked
+        return picked
 
 
 NextBestAction = Recommender
@@ -199,27 +170,25 @@ def score_potential(
 
     Items the user has already interacted with are masked to ``-inf``.
     """
+    import numpy as np
+
     if not hasattr(model, "user_factors") or not hasattr(model, "item_factors"):
         raise ValueError("Model must expose `user_factors` and `item_factors` for score_potential.")
 
-    import numpy as np
+    u_mat = model.user_factors
+    i_mat = model.item_factors[target_categories] if target_categories is not None else model.item_factors
+    scores = np.dot(u_mat, i_mat.T)
 
-    u_factors = model.user_factors
-    i_factors = model.item_factors
-
-    if target_categories is not None:
-        i_factors = i_factors[target_categories]
-
-    potential_scores = np.dot(u_factors, i_factors.T)
-
-    for user_id, history in enumerate(user_history):
-        if user_id >= potential_scores.shape[0]:
+    cat_pos = {cat: idx for idx, cat in enumerate(target_categories)} if target_categories is not None else None
+    n_users, n_cols = scores.shape
+    for uid, hist in enumerate(user_history):
+        if uid >= n_users:
             break
-        for item in history:
-            if target_categories is not None:
-                if item in target_categories:
-                    potential_scores[user_id, target_categories.index(item)] = -np.inf
-            elif item < potential_scores.shape[1]:
-                potential_scores[user_id, item] = -np.inf
-
-    return potential_scores
+        for item in hist:
+            if cat_pos is not None:
+                col = cat_pos.get(item)
+                if col is not None:
+                    scores[uid, col] = -np.inf
+            elif 0 <= item < n_cols:
+                scores[uid, item] = -np.inf
+    return scores

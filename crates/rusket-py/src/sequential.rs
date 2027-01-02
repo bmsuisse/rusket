@@ -1,85 +1,123 @@
-//! PyO3 bindings for `rusket::sequential`.
-
 use ahash::AHashSet;
-use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use numpy::{IntoPyArray, PyUntypedArrayMethods};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rusket::data::Sequences;
 use rusket::math::scoring::top_k_from_scores;
 use rusket::math::simd;
-use rusket::sequential::{Bert4Rec, Bert4RecModel, Fpmc, SasRec, SasRecModel};
+use rusket::sequential::{
+    Bert4Rec, Bert4RecModel, ContextSlotMatch, Fpmc, Gru4Rec, Gru4RecModel, Gru4RecWarmStart, SasRec, SasRecModel,
+};
 
-use crate::errors::{IntoPyResult, slice1, slice2};
+use crate::common::{
+    Arr1F32, Arr2F32, Arr2I64, R1I32, R1I64, R2F32, decode_err, encode_err, invalid_state_err, pack_batch_i64_shifted,
+    pack_batch_pairs_i64, pickle_reduce, write_onnx_files,
+};
+use crate::errors::{IntoPyResult, reshape2, slice1, slice2};
 
-fn sequences_from_nested(seqs: &[Vec<usize>], timestamps: Option<&[Vec<i64>]>, n_items: usize) -> PyResult<Sequences> {
+fn nested_to_sequences(
+    seqs: &[Vec<usize>],
+    timestamps: Option<&[Vec<i64>]>,
+    n_items: usize,
+    one_based: bool,
+) -> PyResult<Sequences> {
     let n_users = seqs.len();
     let mut indptr = Vec::with_capacity(n_users + 1);
     let mut items = Vec::new();
     let mut ts_flat = timestamps.map(|_| Vec::new());
     indptr.push(0i64);
+
     for (u, seq) in seqs.iter().enumerate() {
-        for &item in seq {
-            items.push(item as i32);
-        }
-        if let (Some(ts_all), Some(flat)) = (timestamps, ts_flat.as_mut()) {
-            let ts_u = ts_all
-                .get(u)
-                .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
-            flat.extend_from_slice(ts_u);
+        let ts_row = match timestamps {
+            Some(all_ts) => {
+                let row = all_ts
+                    .get(u)
+                    .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
+                if one_based && row.len() != seq.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "timestamps[{u}] length ({}) != sequences[{u}] length ({})",
+                        row.len(),
+                        seq.len()
+                    )));
+                }
+                Some(row)
+            }
+            None => None,
+        };
+
+        if one_based {
+            for (pos, &raw) in seq.iter().enumerate() {
+                if raw == 0 || raw > n_items {
+                    continue;
+                }
+                items.push((raw - 1) as i32);
+                if let (Some(row), Some(dst)) = (ts_row, ts_flat.as_mut()) {
+                    dst.push(row[pos]);
+                }
+            }
+        } else {
+            items.extend(seq.iter().map(|&it| it as i32));
+            if let (Some(row), Some(dst)) = (ts_row, ts_flat.as_mut()) {
+                dst.extend_from_slice(row);
+            }
         }
         indptr.push(items.len() as i64);
     }
+
     Sequences::new(indptr, items, ts_flat, n_users, n_items).into_py_result()
 }
 
-fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+fn prepend_pad_row(raw: &[f32], rows: usize, dim: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * dim);
+    out.extend(std::iter::repeat_n(0.0f32, dim));
+    out.extend_from_slice(raw);
+    out
 }
 
-fn pool_and_topk(
-    item_emb: &[f32],
+#[allow(clippy::too_many_arguments)]
+fn mean_pool_topk(
+    emb: &[f32],
     n_emb_rows: usize,
-    factors: usize,
+    dim: usize,
     sequences: &[Vec<usize>],
     n_items: usize,
     max_seq: usize,
     k: usize,
     exclude_seen: bool,
-    extra_token: Option<usize>,
+    extra_tok: Option<usize>,
 ) -> (Vec<i64>, Vec<f32>) {
     let n_users = sequences.len();
     let mut out_ids = vec![-1i64; n_users * k];
     let mut out_scores = vec![f32::NEG_INFINITY; n_users * k];
     let max_item = n_items.min(n_emb_rows.saturating_sub(1));
 
+    let mut query = vec![0.0f32; dim];
+    let mut scores = vec![f32::NEG_INFINITY; max_item + 1];
+    let mut seen = AHashSet::new();
+
     for (u, seq) in sequences.iter().enumerate() {
-        let start = seq.len().saturating_sub(max_seq);
-        let window = &seq[start..];
-        let mut query = vec![0.0f32; factors];
+        query.fill(0.0);
         let mut count = 0usize;
-        let mut seen = AHashSet::new();
         if exclude_seen {
-            for &item in seq {
-                if item > 0 && item <= max_item {
-                    seen.insert(item as i32);
+            seen.clear();
+            for &it in seq {
+                if it > 0 && it <= max_item {
+                    seen.insert(it as i32);
                 }
             }
         }
-        for &item in window {
-            if item > 0 && item <= max_item {
-                let row = &item_emb[item * factors..(item + 1) * factors];
-                simd::axpy(1.0, row, &mut query);
+        let start = seq.len().saturating_sub(max_seq);
+        for &it in &seq[start..] {
+            if it > 0 && it <= max_item {
+                simd::axpy(1.0, &emb[it * dim..(it + 1) * dim], &mut query);
                 count += 1;
             }
         }
-        if let Some(tok) = extra_token
+        if let Some(tok) = extra_tok
             && tok < n_emb_rows
         {
-            let row = &item_emb[tok * factors..(tok + 1) * factors];
-            simd::axpy(1.0, row, &mut query);
+            simd::axpy(1.0, &emb[tok * dim..(tok + 1) * dim], &mut query);
             count += 1;
         }
         if count > 0 {
@@ -88,13 +126,13 @@ fn pool_and_topk(
                 *v *= inv;
             }
         }
-        let mut scores = vec![f32::NEG_INFINITY; max_item + 1];
+        scores[0] = f32::NEG_INFINITY;
         for i in 1..=max_item {
-            if exclude_seen && seen.contains(&(i as i32)) {
-                continue;
-            }
-            let row = &item_emb[i * factors..(i + 1) * factors];
-            scores[i] = simd::dot(&query, row);
+            scores[i] = if exclude_seen && seen.contains(&(i as i32)) {
+                f32::NEG_INFINITY
+            } else {
+                simd::dot(&query, &emb[i * dim..(i + 1) * dim])
+            };
         }
         let (ids, vals) = top_k_from_scores(&scores, k, None);
         for (rank, (id, s)) in ids.into_iter().zip(vals).enumerate() {
@@ -105,13 +143,16 @@ fn pool_and_topk(
     (out_ids, out_scores)
 }
 
+// --- FPMC ---
+
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, timestamps, n_users, n_items, factors, max_time_steps, learning_rate, regularization, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fpmc_fit<'py>(
     py: Python<'py>,
-    indptr: PyReadonlyArray1<'py, i64>,
-    indices: PyReadonlyArray1<'py, i32>,
-    timestamps: Option<PyReadonlyArray1<'py, i64>>,
+    indptr: R1I64<'py>,
+    indices: R1I32<'py>,
+    timestamps: Option<R1I64<'py>>,
     n_users: usize,
     n_items: usize,
     factors: usize,
@@ -122,21 +163,21 @@ pub fn fpmc_fit<'py>(
     seed: u64,
     verbose: bool,
 ) -> PyResult<(
-    Bound<'py, PyArray2<f32>>,
-    Bound<'py, PyArray2<f32>>,
-    Bound<'py, PyArray2<f32>>,
-    Bound<'py, PyArray2<f32>>,
-    Option<Bound<'py, PyArray2<f32>>>,
+    Arr2F32<'py>,
+    Arr2F32<'py>,
+    Arr2F32<'py>,
+    Arr2F32<'py>,
+    Option<Arr2F32<'py>>,
 )> {
     let _ = verbose;
     let ip = slice1(&indptr, "indptr")?.to_vec();
     let ix = slice1(&indices, "indices")?.to_vec();
-    let ts = match timestamps {
-        Some(t) => Some(slice1(&t, "timestamps")?.to_vec()),
-        None => None,
-    };
+    let ts = timestamps
+        .as_ref()
+        .map(|t| slice1(t, "timestamps").map(<[i64]>::to_vec))
+        .transpose()?;
     let seqs = Sequences::new(ip, ix, ts, n_users, n_items).into_py_result()?;
-    let model = py
+    let m = py
         .detach(|| {
             Fpmc::new(factors)
                 .with_learning_rate(learning_rate)
@@ -147,20 +188,24 @@ pub fn fpmc_fit<'py>(
                 .fit(&seqs)
         })
         .into_py_result()?;
-
-    let vu = mat2(py, model.user_factors().to_vec(), n_users, factors)?;
-    let viu = mat2(py, model.item_user_factors().to_vec(), n_items, factors)?;
-    let vil = mat2(py, model.item_next_factors().to_vec(), n_items, factors)?;
-    let vli = mat2(py, model.item_prev_factors().to_vec(), n_items, factors)?;
-    let vt = match model.time_factors() {
-        Some(t) if max_time_steps > 0 => Some(mat2(py, t.to_vec(), max_time_steps, factors)?),
+    let vt = match m.time_factors() {
+        Some(t) if max_time_steps > 0 => Some(reshape2(py, t.to_vec(), max_time_steps, factors)?),
         _ => None,
     };
-    Ok((vu, viu, vil, vli, vt))
+    Ok((
+        reshape2(py, m.user_factors().to_vec(), n_users, factors)?,
+        reshape2(py, m.item_user_factors().to_vec(), n_items, factors)?,
+        reshape2(py, m.item_next_factors().to_vec(), n_items, factors)?,
+        reshape2(py, m.item_prev_factors().to_vec(), n_items, factors)?,
+        vt,
+    ))
 }
+
+// --- Legacy flat SASRec & BERT4Rec ---
 
 #[pyfunction]
 #[pyo3(signature = (sequences, timestamps, n_items, factors, n_layers, max_seq, max_time_steps, learning_rate, lambda_, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn sasrec_fit<'py>(
     py: Python<'py>,
     sequences: Vec<Vec<usize>>,
@@ -175,10 +220,10 @@ pub fn sasrec_fit<'py>(
     iterations: usize,
     seed: u64,
     verbose: bool,
-) -> PyResult<(Bound<'py, PyArray2<f32>>, Option<Bound<'py, PyArray2<f32>>>)> {
+) -> PyResult<(Arr2F32<'py>, Option<Arr2F32<'py>>)> {
     let _ = verbose;
-    let seqs = sequences_from_nested(&sequences, timestamps.as_deref(), n_items + 1)?;
-    let model = py
+    let seqs = nested_to_sequences(&sequences, timestamps.as_deref(), n_items + 1, false)?;
+    let m = py
         .detach(|| {
             SasRec::new(factors)
                 .with_n_layers(n_layers)
@@ -191,10 +236,10 @@ pub fn sasrec_fit<'py>(
                 .fit(&seqs)
         })
         .into_py_result()?;
-    let n_rows = model.item_embeddings().len() / factors.max(1);
-    let item_emb = mat2(py, model.item_embeddings().to_vec(), n_rows, factors)?;
-    let time_emb = match model.time_embeddings() {
-        Some(te) if max_time_steps > 0 => Some(mat2(py, te.to_vec(), max_time_steps, factors)?),
+    let n_rows = m.item_embeddings().len() / factors.max(1);
+    let item_emb = reshape2(py, m.item_embeddings().to_vec(), n_rows, factors)?;
+    let time_emb = match m.time_embeddings() {
+        Some(t) if max_time_steps > 0 => Some(reshape2(py, t.to_vec(), max_time_steps, factors)?),
         _ => None,
     };
     Ok((item_emb, time_emb))
@@ -202,10 +247,11 @@ pub fn sasrec_fit<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (item_emb_matrix, time_emb_matrix, sequences, timestamps, max_seq, max_time_steps, exclude_seen, n_items, k))]
+#[allow(clippy::too_many_arguments)]
 pub fn sasrec_predict<'py>(
     py: Python<'py>,
-    item_emb_matrix: PyReadonlyArray2<'py, f32>,
-    time_emb_matrix: Option<PyReadonlyArray2<'py, f32>>,
+    item_emb_matrix: R2F32<'py>,
+    time_emb_matrix: Option<R2F32<'py>>,
     sequences: Vec<Vec<usize>>,
     timestamps: Option<Vec<Vec<i64>>>,
     max_seq: usize,
@@ -213,37 +259,19 @@ pub fn sasrec_predict<'py>(
     exclude_seen: bool,
     n_items: usize,
     k: usize,
-) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
+) -> PyResult<(Arr2I64<'py>, Arr2F32<'py>)> {
     let _ = (time_emb_matrix, timestamps, max_time_steps);
-    let (n_emb_rows, factors) = (item_emb_matrix.shape()[0], item_emb_matrix.shape()[1]);
-    let item_emb = slice2(&item_emb_matrix, "item_emb_matrix")?;
+    let (n_rows, dim) = (item_emb_matrix.shape()[0], item_emb_matrix.shape()[1]);
+    let emb = slice2(&item_emb_matrix, "item_emb_matrix")?;
     let n_users = sequences.len();
-    let (ids, scores) = py.detach(|| {
-        pool_and_topk(
-            item_emb,
-            n_emb_rows,
-            factors,
-            &sequences,
-            n_items,
-            max_seq,
-            k,
-            exclude_seen,
-            None,
-        )
-    });
-    let ids_arr = ids
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let scores_arr = scores
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((ids_arr, scores_arr))
+    let (ids, scores) =
+        py.detach(|| mean_pool_topk(emb, n_rows, dim, &sequences, n_items, max_seq, k, exclude_seen, None));
+    Ok((reshape2(py, ids, n_users, k)?, reshape2(py, scores, n_users, k)?))
 }
 
 #[pyfunction]
 #[pyo3(signature = (sequences, n_items, factors, n_layers, max_seq, mask_prob, learning_rate, lambda_, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn bert4rec_fit<'py>(
     py: Python<'py>,
     sequences: Vec<Vec<usize>>,
@@ -257,10 +285,10 @@ pub fn bert4rec_fit<'py>(
     iterations: usize,
     seed: u64,
     verbose: bool,
-) -> PyResult<Bound<'py, PyArray2<f32>>> {
+) -> PyResult<Arr2F32<'py>> {
     let _ = verbose;
-    let seqs = sequences_from_nested(&sequences, None, n_items + 1)?;
-    let model = py
+    let seqs = nested_to_sequences(&sequences, None, n_items + 1, false)?;
+    let m = py
         .detach(|| {
             Bert4Rec::new(factors)
                 .with_n_layers(n_layers)
@@ -273,39 +301,35 @@ pub fn bert4rec_fit<'py>(
                 .fit(&seqs)
         })
         .into_py_result()?;
-    let n_rows = model.item_embeddings().len() / factors.max(1);
-    let mut emb = model.item_embeddings().to_vec();
-    let expected_rows = n_items + 2;
-    if n_rows < expected_rows {
-        emb.resize(expected_rows * factors, 0.0f32);
+    let n_rows = m.item_embeddings().len() / factors.max(1);
+    let target_rows = n_rows.max(n_items + 2);
+    let mut emb = m.item_embeddings().to_vec();
+    if emb.len() < target_rows * factors {
+        emb.resize(target_rows * factors, 0.0f32);
     }
-    mat2(py, emb, n_rows.max(expected_rows), factors)
+    reshape2(py, emb, target_rows, factors)
 }
 
 #[pyfunction]
 #[pyo3(signature = (item_emb_matrix, sequences, max_seq, exclude_seen, n_items, k))]
 pub fn bert4rec_predict<'py>(
     py: Python<'py>,
-    item_emb_matrix: PyReadonlyArray2<'py, f32>,
+    item_emb_matrix: R2F32<'py>,
     sequences: Vec<Vec<usize>>,
     max_seq: usize,
     exclude_seen: bool,
     n_items: usize,
     k: usize,
-) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
-    let (n_emb_rows, factors) = (item_emb_matrix.shape()[0], item_emb_matrix.shape()[1]);
-    let item_emb = slice2(&item_emb_matrix, "item_emb_matrix")?;
+) -> PyResult<(Arr2I64<'py>, Arr2F32<'py>)> {
+    let (n_rows, dim) = (item_emb_matrix.shape()[0], item_emb_matrix.shape()[1]);
+    let emb = slice2(&item_emb_matrix, "item_emb_matrix")?;
     let n_users = sequences.len();
-    let mask_tok = if n_items + 1 < n_emb_rows {
-        Some(n_items + 1)
-    } else {
-        None
-    };
+    let mask_tok = (n_items + 1 < n_rows).then_some(n_items + 1);
     let (ids, scores) = py.detach(|| {
-        pool_and_topk(
-            item_emb,
-            n_emb_rows,
-            factors,
+        mean_pool_topk(
+            emb,
+            n_rows,
+            dim,
             &sequences,
             n_items,
             max_seq,
@@ -314,86 +338,11 @@ pub fn bert4rec_predict<'py>(
             mask_tok,
         )
     });
-    let ids_arr = ids
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let scores_arr = scores
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((ids_arr, scores_arr))
+    Ok((reshape2(py, ids, n_users, k)?, reshape2(py, scores, n_users, k)?))
 }
 
-fn sequences_1based_to_0based(
-    seqs: &[Vec<usize>],
-    timestamps: Option<&[Vec<i64>]>,
-    n_items: usize,
-) -> PyResult<Sequences> {
-    let n_users = seqs.len();
-    let mut indptr = Vec::with_capacity(n_users + 1);
-    let mut items = Vec::new();
-    let mut ts_flat = timestamps.map(|_| Vec::new());
-    indptr.push(0i64);
-    for (u, seq) in seqs.iter().enumerate() {
-        let ts_u = match timestamps {
-            Some(ts_all) => {
-                let row = ts_all
-                    .get(u)
-                    .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
-                if row.len() != seq.len() {
-                    return Err(PyValueError::new_err(format!(
-                        "timestamps[{u}] length {} must match sequences[{u}] length {}",
-                        row.len(),
-                        seq.len()
-                    )));
-                }
-                Some(row)
-            }
-            None => None,
-        };
-        for (idx, &raw_item) in seq.iter().enumerate() {
-            if raw_item == 0 || raw_item > n_items {
-                continue;
-            }
-            items.push((raw_item - 1) as i32);
-            if let (Some(row), Some(flat)) = (ts_u, ts_flat.as_mut()) {
-                flat.push(row[idx]);
-            }
-        }
-        indptr.push(items.len() as i64);
-    }
-    Sequences::new(indptr, items, ts_flat, n_users, n_items).into_py_result()
-}
+// --- Resident SASRec ---
 
-fn pack_seq_batch<'py>(
-    py: Python<'py>,
-    batch: Vec<(Vec<i32>, Vec<f32>)>,
-    k: usize,
-) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
-    let n_users = batch.len();
-    let mut out_ids = vec![-1i64; n_users * k];
-    let mut out_scores = vec![f32::NEG_INFINITY; n_users * k];
-    for (u, (ids, scores)) in batch.into_iter().enumerate() {
-        let len = ids.len().min(k);
-        for r in 0..len {
-            // Translate 0-based Rust item id back to 1-based Python item id.
-            out_ids[u * k + r] = (ids[r] as i64) + 1;
-            out_scores[u * k + r] = scores[r];
-        }
-    }
-    let ids_arr = out_ids
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let scores_arr = out_scores
-        .into_pyarray(py)
-        .reshape([n_users, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((ids_arr, scores_arr))
-}
-
-/// Fitted gSASRec Transformer model kept resident in Rust for exact causal inference.
 #[pyclass(name = "SasRecModel", module = "rusket._rusket")]
 pub struct PySasRecModel {
     inner: SasRecModel,
@@ -401,7 +350,6 @@ pub struct PySasRecModel {
 
 #[pymethods]
 impl PySasRecModel {
-    /// Generate top-`k` next-item recommendations using the full causal Transformer.
     #[pyo3(signature = (sequences, k, exclude_seen = true, timestamps = None))]
     pub fn recommend_batch<'py>(
         &self,
@@ -410,113 +358,83 @@ impl PySasRecModel {
         k: usize,
         exclude_seen: bool,
         timestamps: Option<Vec<Vec<i64>>>,
-    ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
-        let n_items = self.inner.n_items();
-        let seqs = sequences_1based_to_0based(&sequences, timestamps.as_deref(), n_items)?;
-        let batch = py
+    ) -> PyResult<(Arr2I64<'py>, Arr2F32<'py>)> {
+        let seqs = nested_to_sequences(&sequences, timestamps.as_deref(), self.inner.n_items(), true)?;
+        let rows = py
             .detach(|| self.inner.recommend_batch(&seqs, k, exclude_seen))
             .into_py_result()?;
-        pack_seq_batch(py, batch, k)
+        // Shift 0-based Rust IDs back to 1-based Python IDs.
+        pack_batch_i64_shifted(py, rows, k, 1)
     }
 
-    /// Return 1-indexed item embedding matrix of shape `(n_items + 1, factors)` (row 0 is padding).
-    pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
         let d = self.inner.factors();
-        let n_items = self.inner.n_items();
-        let mut emb = Vec::with_capacity((n_items + 1) * d);
-        emb.extend(std::iter::repeat_n(0.0f32, d));
-        emb.extend_from_slice(self.inner.item_embeddings());
-        mat2(py, emb, n_items + 1, d)
+        let rows = self.inner.n_items() + 1;
+        reshape2(py, prepend_pad_row(self.inner.item_embeddings(), rows, d), rows, d)
     }
 
-    /// Return recency-indexed positional embeddings of shape `(max_seq, factors)`.
-    pub fn position_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let d = self.inner.factors();
-        let max_seq = self.inner.max_seq();
-        mat2(py, self.inner.position_embeddings().to_vec(), max_seq, d)
+    pub fn position_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
+        reshape2(
+            py,
+            self.inner.position_embeddings().to_vec(),
+            self.inner.max_seq(),
+            self.inner.factors(),
+        )
     }
 
-    /// Return elapsed-time embeddings of shape `(max_time_steps, factors)` if enabled.
-    pub fn time_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f32>>>> {
-        let Some(slice) = self.inner.time_embeddings() else {
-            return Ok(None);
-        };
-        let d = self.inner.factors();
-        let max_t = self.inner.max_time_steps();
-        Ok(Some(mat2(py, slice.to_vec(), max_t, d)?))
-    }
-
-    /// Export this SASRec model directly to an ONNX opset-17 file.
-    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
-        let (model_bytes, _) = rusket::onnx::export_sasrec_onnx(&self.inner).into_py_result()?;
-        let p = std::path::Path::new(path);
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+    pub fn time_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Option<Arr2F32<'py>>> {
+        match self.inner.time_embeddings() {
+            Some(s) => Ok(Some(reshape2(
+                py,
+                s.to_vec(),
+                self.inner.max_time_steps(),
+                self.inner.factors(),
+            )?)),
+            None => Ok(None),
         }
-        std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        Ok(())
     }
 
-    /// Serialize model state to a UTF-8 JSON string for portable `.rusket` persistence.
+    pub fn export_onnx(&self, path: &str) -> PyResult<()> {
+        let (model_bytes, ext_bytes) = rusket::onnx::export_sasrec_onnx(&self.inner).into_py_result()?;
+        write_onnx_files(path, &model_bytes, &ext_bytes)
+    }
+
     pub fn to_json_str(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize SasRecModel: {e}")))
+        serde_json::to_string(&self.inner).map_err(|e| encode_err("SasRecModel", e))
     }
 
-    /// Restore a model from a JSON string produced by `to_json_str()`.
     #[staticmethod]
     pub fn from_json_str(s: &str) -> PyResult<Self> {
-        let inner: SasRecModel = serde_json::from_str(s)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
+        let inner: SasRecModel = serde_json::from_str(s).map_err(|e| decode_err("SasRecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("SasRecModel", e))?;
         Ok(Self { inner })
     }
 
-    /// Serialize model state to JSON bytes for Python pickle compatibility.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = serde_json::to_vec(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize SasRecModel: {e}")))?;
-        Ok(PyBytes::new(py, &bytes))
+        let raw = serde_json::to_vec(&self.inner).map_err(|e| encode_err("SasRecModel", e))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
-    /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        let inner: SasRecModel = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
-        self.inner = inner;
+        *self = Self::_from_bytes(state)?;
         Ok(())
     }
 
-    /// Helper used by `__reduce__` to reconstruct the object without calling `__init__`.
     #[staticmethod]
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
-        let inner: SasRecModel = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SasRecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid SasRecModel state: {e}")))?;
+        let inner: SasRecModel = serde_json::from_slice(state).map_err(|e| decode_err("SasRecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("SasRecModel", e))?;
         Ok(Self { inner })
     }
 
-    /// Pickle reduction returning `(SasRecModel._from_bytes, (state_bytes,))`.
     pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
-        let cls = py.get_type::<Self>();
-        let loader = cls.getattr("_from_bytes")?.unbind();
-        let state = self.__getstate__(py)?;
-        Ok((loader, (state,)))
+        pickle_reduce::<Self>(py, self.__getstate__(py)?)
     }
 }
 
-/// Fit a full gSASRec causal Transformer model and keep it resident in Rust.
 #[pyfunction]
 #[pyo3(signature = (sequences, timestamps, n_items, factors, n_layers, n_heads, max_seq, dropout, max_time_steps, learning_rate, weight_decay, n_negatives, gbce_t, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn sasrec_fit_model(
     py: Python<'_>,
     sequences: Vec<Vec<usize>>,
@@ -537,7 +455,7 @@ pub fn sasrec_fit_model(
     verbose: bool,
 ) -> PyResult<PySasRecModel> {
     let _ = verbose;
-    let seqs = sequences_1based_to_0based(&sequences, timestamps.as_deref(), n_items)?;
+    let seqs = nested_to_sequences(&sequences, timestamps.as_deref(), n_items, true)?;
     let inner = py
         .detach(|| {
             SasRec::new(factors)
@@ -558,7 +476,8 @@ pub fn sasrec_fit_model(
     Ok(PySasRecModel { inner })
 }
 
-/// Fitted Cloze BERT4Rec bidirectional Transformer model kept resident in Rust.
+// --- Resident BERT4Rec ---
+
 #[pyclass(name = "Bert4RecModel", module = "rusket._rusket")]
 pub struct PyBert4RecModel {
     inner: Bert4RecModel,
@@ -566,7 +485,6 @@ pub struct PyBert4RecModel {
 
 #[pymethods]
 impl PyBert4RecModel {
-    /// Generate top-`k` next-item recommendations using the full bidirectional Transformer.
     #[pyo3(signature = (sequences, k, exclude_seen = true))]
     pub fn recommend_batch<'py>(
         &self,
@@ -574,103 +492,70 @@ impl PyBert4RecModel {
         sequences: Vec<Vec<usize>>,
         k: usize,
         exclude_seen: bool,
-    ) -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<f32>>)> {
-        let n_items = self.inner.n_items();
-        let seqs = sequences_1based_to_0based(&sequences, None, n_items)?;
-        let batch = py
+    ) -> PyResult<(Arr2I64<'py>, Arr2F32<'py>)> {
+        let seqs = nested_to_sequences(&sequences, None, self.inner.n_items(), true)?;
+        let rows = py
             .detach(|| self.inner.recommend_batch(&seqs, k, exclude_seen))
             .into_py_result()?;
-        pack_seq_batch(py, batch, k)
+        pack_batch_i64_shifted(py, rows, k, 1)
     }
 
-    /// Return 1-indexed item embedding matrix of shape `(n_items + 2, factors)` (row 0 pad, last row `[MASK]`).
-    pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
         let d = self.inner.factors();
-        let n_items = self.inner.n_items();
-        let mut emb = Vec::with_capacity((n_items + 2) * d);
-        emb.extend(std::iter::repeat_n(0.0f32, d));
-        emb.extend_from_slice(self.inner.item_embeddings());
-        mat2(py, emb, n_items + 2, d)
+        let rows = self.inner.n_items() + 2;
+        reshape2(py, prepend_pad_row(self.inner.item_embeddings(), rows, d), rows, d)
     }
 
-    /// Return recency-indexed positional embeddings of shape `(max_seq, factors)`.
-    pub fn position_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let d = self.inner.factors();
-        let max_seq = self.inner.max_seq();
-        mat2(py, self.inner.position_embeddings().to_vec(), max_seq, d)
+    pub fn position_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
+        reshape2(
+            py,
+            self.inner.position_embeddings().to_vec(),
+            self.inner.max_seq(),
+            self.inner.factors(),
+        )
     }
 
-    /// Export this BERT4Rec model directly to an ONNX opset-17 file.
     pub fn export_onnx(&self, path: &str) -> PyResult<()> {
-        let (model_bytes, _) = rusket::onnx::export_bert4rec_onnx(&self.inner).into_py_result()?;
-        let p = std::path::Path::new(path);
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        }
-        std::fs::write(p, &model_bytes).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
-        Ok(())
+        let (model_bytes, ext_bytes) = rusket::onnx::export_bert4rec_onnx(&self.inner).into_py_result()?;
+        write_onnx_files(path, &model_bytes, &ext_bytes)
     }
 
-    /// Serialize model state to a UTF-8 JSON string for portable `.rusket` persistence.
     pub fn to_json_str(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize Bert4RecModel: {e}")))
+        serde_json::to_string(&self.inner).map_err(|e| encode_err("Bert4RecModel", e))
     }
 
-    /// Restore a model from a JSON string produced by `to_json_str()`.
     #[staticmethod]
     pub fn from_json_str(s: &str) -> PyResult<Self> {
-        let inner: Bert4RecModel = serde_json::from_str(s)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
+        let inner: Bert4RecModel = serde_json::from_str(s).map_err(|e| decode_err("Bert4RecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("Bert4RecModel", e))?;
         Ok(Self { inner })
     }
 
-    /// Serialize model state to JSON bytes for Python pickle compatibility.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = serde_json::to_vec(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize Bert4RecModel: {e}")))?;
-        Ok(PyBytes::new(py, &bytes))
+        let raw = serde_json::to_vec(&self.inner).map_err(|e| encode_err("Bert4RecModel", e))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
-    /// Restore model state from JSON bytes produced by `__getstate__`.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        let inner: Bert4RecModel = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
-        self.inner = inner;
+        *self = Self::_from_bytes(state)?;
         Ok(())
     }
 
-    /// Helper used by `__reduce__` to reconstruct the object without calling `__init__`.
     #[staticmethod]
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
-        let inner: Bert4RecModel = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize Bert4RecModel: {e}")))?;
-        inner
-            .validate()
-            .map_err(|e| PyValueError::new_err(format!("invalid Bert4RecModel state: {e}")))?;
+        let inner: Bert4RecModel = serde_json::from_slice(state).map_err(|e| decode_err("Bert4RecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("Bert4RecModel", e))?;
         Ok(Self { inner })
     }
 
-    /// Pickle reduction returning `(Bert4RecModel._from_bytes, (state_bytes,))`.
     pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
-        let cls = py.get_type::<Self>();
-        let loader = cls.getattr("_from_bytes")?.unbind();
-        let state = self.__getstate__(py)?;
-        Ok((loader, (state,)))
+        pickle_reduce::<Self>(py, self.__getstate__(py)?)
     }
 }
 
-/// Fit a full Cloze BERT4Rec bidirectional Transformer model and keep it resident in Rust.
 #[pyfunction]
 #[pyo3(signature = (sequences, n_items, factors, n_layers, n_heads, max_seq, dropout, mask_prob, learning_rate, weight_decay, n_negatives, gbce_t, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn bert4rec_fit_model(
     py: Python<'_>,
     sequences: Vec<Vec<usize>>,
@@ -690,7 +575,7 @@ pub fn bert4rec_fit_model(
     verbose: bool,
 ) -> PyResult<PyBert4RecModel> {
     let _ = verbose;
-    let seqs = sequences_1based_to_0based(&sequences, None, n_items)?;
+    let seqs = nested_to_sequences(&sequences, None, n_items, true)?;
     let inner = py
         .detach(|| {
             Bert4Rec::new(factors)
@@ -709,4 +594,336 @@ pub fn bert4rec_fit_model(
         })
         .into_py_result()?;
     Ok(PyBert4RecModel { inner })
+}
+
+// --- Resident GRU4Rec ---
+
+#[pyclass(name = "Gru4RecModel", module = "rusket._rusket")]
+pub struct PyGru4RecModel {
+    inner: Gru4RecModel,
+}
+
+#[pymethods]
+impl PyGru4RecModel {
+    #[pyo3(signature = (prefixes, k, users = None, contexts = None, exclude_seen = false, active_items = None, multi_contexts = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn recommend_batch<'py>(
+        &self,
+        py: Python<'py>,
+        prefixes: Vec<Vec<usize>>,
+        k: usize,
+        users: Option<Vec<usize>>,
+        contexts: Option<Vec<usize>>,
+        exclude_seen: bool,
+        active_items: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
+    ) -> PyResult<(Arr2I64<'py>, Arr2F32<'py>)> {
+        let active: Option<AHashSet<usize>> = active_items.map(|v| v.into_iter().collect());
+        let rows = py.detach(|| match &multi_contexts {
+            Some(mc) => self.inner.recommend_batch_multi(
+                &prefixes,
+                users.as_deref(),
+                Some(mc.as_slice()),
+                k,
+                exclude_seen,
+                active.as_ref(),
+            ),
+            None => self.inner.recommend_batch(
+                &prefixes,
+                users.as_deref(),
+                contexts.as_deref(),
+                k,
+                exclude_seen,
+                active.as_ref(),
+            ),
+        });
+        pack_batch_pairs_i64(py, rows, k)
+    }
+
+    #[pyo3(signature = (prefixes, users = None, contexts = None, multi_contexts = None))]
+    pub fn score_batch<'py>(
+        &self,
+        py: Python<'py>,
+        prefixes: Vec<Vec<usize>>,
+        users: Option<Vec<usize>>,
+        contexts: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
+    ) -> PyResult<Arr2F32<'py>> {
+        let n = prefixes.len();
+        let n_items = self.inner.n_items();
+        let logits = py.detach(|| {
+            let mut buf = vec![0.0f32; n * n_items];
+            for (i, pref) in prefixes.iter().enumerate() {
+                let u = users.as_deref().and_then(|us| us.get(i).copied()).unwrap_or(0);
+                let dst = &mut buf[i * n_items..(i + 1) * n_items];
+                match &multi_contexts {
+                    Some(mc) => {
+                        let slot_vals = mc.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                        self.inner.score_prefix_multi_into(pref, u, slot_vals, dst);
+                    }
+                    None => {
+                        let c = contexts.as_deref().and_then(|cs| cs.get(i).copied()).unwrap_or(0);
+                        self.inner.score_prefix_multi_into(pref, u, &[c], dst);
+                    }
+                }
+            }
+            buf
+        });
+        reshape2(py, logits, n, n_items)
+    }
+
+    #[pyo3(signature = (prefixes, users = None, contexts = None, multi_contexts = None))]
+    pub fn predict_end_probabilities<'py>(
+        &self,
+        py: Python<'py>,
+        prefixes: Vec<Vec<usize>>,
+        users: Option<Vec<usize>>,
+        contexts: Option<Vec<usize>>,
+        multi_contexts: Option<Vec<Vec<usize>>>,
+    ) -> PyResult<Arr1F32<'py>> {
+        if !self.inner.has_eos_head() {
+            return Err(PyRuntimeError::new_err(
+                "GRU4Rec model was trained without an EOS head (predict_end=False).",
+            ));
+        }
+        let probs = py.detach(|| match &multi_contexts {
+            Some(mc) => self
+                .inner
+                .predict_end_probabilities_batch(&prefixes, users.as_deref(), Some(mc.as_slice())),
+            None => {
+                let wrapped: Option<Vec<Vec<usize>>> = contexts.map(|cs| cs.into_iter().map(|c| vec![c]).collect());
+                self.inner
+                    .predict_end_probabilities_batch(&prefixes, users.as_deref(), wrapped.as_deref())
+            }
+        });
+        Ok(probs.into_pyarray(py))
+    }
+
+    pub fn has_eos_head(&self) -> bool {
+        self.inner.has_eos_head()
+    }
+
+    pub fn n_items(&self) -> usize {
+        self.inner.n_items()
+    }
+
+    pub fn n_aux_tokens(&self) -> usize {
+        self.inner.n_aux_tokens()
+    }
+
+    pub fn n_context_slots(&self) -> usize {
+        self.inner.n_context_slots()
+    }
+
+    pub fn is_quantized_int8(&self) -> bool {
+        self.inner.is_quantized_int8()
+    }
+
+    pub fn quantize_int8(&self) -> Self {
+        Self {
+            inner: self.inner.with_quantized_int8(),
+        }
+    }
+
+    pub fn quantize_int8_inplace(&mut self) {
+        self.inner.quantize_int8();
+    }
+
+    pub fn item_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
+        let rows = self.inner.n_items() + self.inner.n_aux_tokens() + 3;
+        reshape2(py, self.inner.item_embeddings().to_vec(), rows, self.inner.factors())
+    }
+
+    pub fn user_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
+        reshape2(
+            py,
+            self.inner.user_embeddings().to_vec(),
+            self.inner.n_users() + 1,
+            self.inner.factors(),
+        )
+    }
+
+    pub fn context_embeddings<'py>(&self, py: Python<'py>) -> PyResult<Arr2F32<'py>> {
+        reshape2(
+            py,
+            self.inner.context_embeddings().to_vec(),
+            self.inner.n_contexts() + 1,
+            self.inner.factors(),
+        )
+    }
+
+    pub fn context_slot_embeddings<'py>(&self, py: Python<'py>, slot: usize) -> PyResult<Arr2F32<'py>> {
+        let tbl = self
+            .inner
+            .context_slot_embeddings(slot)
+            .ok_or_else(|| PyValueError::new_err(format!("context slot {slot} out of range")))?;
+        let d = self.inner.factors();
+        reshape2(py, tbl.to_vec(), tbl.len() / d, d)
+    }
+
+    #[pyo3(signature = (path, quantize = None))]
+    pub fn export_onnx(&self, path: &str, quantize: Option<&str>) -> PyResult<()> {
+        let use_int8 = match quantize {
+            None => self.inner.is_quantized_int8(),
+            Some("int8") => true,
+            Some("fp32") => false,
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "Unsupported quantize mode {other:?}; expected None, 'fp32', or 'int8'."
+                )));
+            }
+        };
+        let (model_bytes, ext_bytes) = if use_int8 {
+            rusket::onnx::export_gru4rec_onnx_int8(&self.inner).into_py_result()?
+        } else {
+            rusket::onnx::export_gru4rec_onnx(&self.inner).into_py_result()?
+        };
+        write_onnx_files(path, &model_bytes, &ext_bytes)
+    }
+
+    pub fn to_json_str(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner).map_err(|e| encode_err("Gru4RecModel", e))
+    }
+
+    #[staticmethod]
+    pub fn from_json_str(s: &str) -> PyResult<Self> {
+        let inner: Gru4RecModel = serde_json::from_str(s).map_err(|e| decode_err("Gru4RecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("Gru4RecModel", e))?;
+        Ok(Self { inner })
+    }
+
+    pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let raw = serde_json::to_vec(&self.inner).map_err(|e| encode_err("Gru4RecModel", e))?;
+        Ok(PyBytes::new(py, &raw))
+    }
+
+    pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
+        *self = Self::_from_bytes(state)?;
+        Ok(())
+    }
+
+    #[staticmethod]
+    pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
+        let inner: Gru4RecModel = serde_json::from_slice(state).map_err(|e| decode_err("Gru4RecModel", e))?;
+        inner.validate().map_err(|e| invalid_state_err("Gru4RecModel", e))?;
+        Ok(Self { inner })
+    }
+
+    pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
+        pickle_reduce::<Self>(py, self.__getstate__(py)?)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    sequences,
+    n_items,
+    factors = 64,
+    max_seq = 32,
+    epochs = 10,
+    batch_size = 64,
+    learning_rate = 0.003,
+    weight_decay = 1e-4,
+    n_negatives = 256,
+    sampled_softmax_threshold = 1024,
+    unknown_dropout = 0.05,
+    context_dropout = 0.15,
+    max_grad_norm = 5.0,
+    seed = 42,
+    users = None,
+    n_users = 0,
+    contexts = None,
+    n_contexts = 0,
+    warm_start_model = None,
+    item_matches = None,
+    user_matches = None,
+    context_matches = None,
+    n_aux_tokens = 0,
+    predict_end = true,
+    multi_contexts = None,
+    context_slot_sizes = None,
+    aux_matches = None,
+    context_slot_matches = None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn gru4rec_fit_model(
+    py: Python<'_>,
+    sequences: Vec<Vec<usize>>,
+    n_items: usize,
+    factors: usize,
+    max_seq: usize,
+    epochs: usize,
+    batch_size: usize,
+    learning_rate: f32,
+    weight_decay: f32,
+    n_negatives: usize,
+    sampled_softmax_threshold: usize,
+    unknown_dropout: f32,
+    context_dropout: f32,
+    max_grad_norm: f32,
+    seed: u64,
+    users: Option<Vec<usize>>,
+    n_users: usize,
+    contexts: Option<Vec<usize>>,
+    n_contexts: usize,
+    warm_start_model: Option<&PyGru4RecModel>,
+    item_matches: Option<Vec<(usize, usize)>>,
+    user_matches: Option<Vec<(usize, usize)>>,
+    context_matches: Option<Vec<(usize, usize)>>,
+    n_aux_tokens: usize,
+    predict_end: bool,
+    multi_contexts: Option<Vec<Vec<usize>>>,
+    context_slot_sizes: Option<Vec<usize>>,
+    aux_matches: Option<Vec<(usize, usize)>>,
+    context_slot_matches: Option<Vec<ContextSlotMatch>>,
+) -> PyResult<PyGru4RecModel> {
+    let prev = warm_start_model.map(|m| m.inner.clone());
+    let i_match = item_matches.unwrap_or_default();
+    let a_match = aux_matches.unwrap_or_default();
+    let u_match = user_matches.unwrap_or_default();
+    let c_slot_match = context_slot_matches.unwrap_or_else(|| {
+        context_matches
+            .filter(|v| !v.is_empty())
+            .map(|v| vec![(0usize, 0usize, v)])
+            .unwrap_or_default()
+    });
+    let slot_sizes = context_slot_sizes.unwrap_or_else(|| vec![n_contexts]);
+    let multi_ctx = multi_contexts.or_else(|| contexts.map(|cs| cs.into_iter().map(|c| vec![c]).collect()));
+
+    let inner = py
+        .detach(|| {
+            let ws = prev.as_ref().map(|p| Gru4RecWarmStart {
+                prev: p,
+                item_matches: &i_match,
+                aux_matches: &a_match,
+                user_matches: &u_match,
+                context_slot_matches: &c_slot_match,
+            });
+            Gru4Rec::new(factors)
+                .with_max_seq(max_seq)
+                .with_epochs(epochs)
+                .with_batch_size(batch_size)
+                .with_learning_rate(learning_rate)
+                .with_weight_decay(weight_decay)
+                .with_n_negatives(n_negatives)
+                .with_sampled_softmax_threshold(sampled_softmax_threshold)
+                .with_unknown_dropout(unknown_dropout)
+                .with_context_dropout(context_dropout)
+                .with_max_grad_norm(max_grad_norm)
+                .with_predict_end(predict_end)
+                .with_seed(seed)
+                .fit_extended(
+                    &sequences,
+                    n_items,
+                    n_aux_tokens,
+                    users.as_deref(),
+                    n_users,
+                    multi_ctx.as_deref(),
+                    &slot_sizes,
+                    ws.as_ref(),
+                    &rusket::progress::NoopProgress,
+                )
+        })
+        .into_py_result()?;
+    Ok(PyGru4RecModel { inner })
 }

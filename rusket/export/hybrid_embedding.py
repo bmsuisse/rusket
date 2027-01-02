@@ -39,34 +39,20 @@ from typing import Any, Literal
 import numpy as np
 import numpy.typing as npt
 
-_STRATEGIES = ("concat", "weighted_concat", "projection")
+_FUSION_MODES = ("concat", "weighted_concat", "projection")
 
 
-# ── helpers ──────────────────────────────────────────────────────────────
-
-
-def _l2_normalise(mat: np.ndarray) -> np.ndarray:
-    """Row-wise L2 normalisation (safe for zero-norm rows)."""
+def _row_l2_normalize(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     return mat / np.clip(norms, a_min=1e-10, a_max=None)
 
 
-def _validate_inputs(
-    cf: np.ndarray,
-    sem: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Validate and coerce input embeddings."""
-    cf = np.asarray(cf, dtype=np.float32)
-    sem = np.asarray(sem, dtype=np.float32)
-
-    if cf.ndim != 2 or sem.ndim != 2:
-        raise ValueError(f"Both embedding matrices must be 2-D. Got cf.ndim={cf.ndim}, sem.ndim={sem.ndim}.")
-    if cf.shape[0] != sem.shape[0]:
-        raise ValueError(f"Number of items must match: cf has {cf.shape[0]} rows, sem has {sem.shape[0]} rows.")
-    return cf, sem
-
-
-# ── public standalone function ───────────────────────────────────────────
+def _top_k_indices(scores: np.ndarray, k: int) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float32]]:
+    if k <= 0 or scores.size == 0:
+        return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
+    picked = np.argpartition(scores, -k)[-k:]
+    picked = picked[np.argsort(-scores[picked])]
+    return picked.astype(np.intp), scores[picked].astype(np.float32)
 
 
 def fuse_embeddings(
@@ -103,42 +89,32 @@ def fuse_embeddings(
     ValueError
         If strategy is unknown or inputs have mismatched row counts.
     """
-    cf, sem = _validate_inputs(cf_embeddings, semantic_embeddings)
-
-    if strategy not in _STRATEGIES:
-        raise ValueError(f"Unknown strategy {strategy!r}. Must be one of {_STRATEGIES}.")
-
+    cf = np.asarray(cf_embeddings, dtype=np.float32)
+    sem = np.asarray(semantic_embeddings, dtype=np.float32)
+    if cf.ndim != 2 or sem.ndim != 2:
+        raise ValueError(f"Both embedding matrices must be 2-D. Got cf.ndim={cf.ndim}, sem.ndim={sem.ndim}.")
+    if cf.shape[0] != sem.shape[0]:
+        raise ValueError(f"Number of items must match: cf has {cf.shape[0]} rows, sem has {sem.shape[0]} rows.")
+    if strategy not in _FUSION_MODES:
+        raise ValueError(f"Unknown strategy {strategy!r}. Must be one of {_FUSION_MODES}.")
     if not 0.0 <= alpha <= 1.0:
         raise ValueError(f"alpha must be in [0, 1], got {alpha}.")
 
-    cf_norm = _l2_normalise(cf)
-    sem_norm = _l2_normalise(sem)
+    cf_u = _row_l2_normalize(cf)
+    sem_u = _row_l2_normalize(sem)
 
     if strategy == "concat":
-        fused = np.hstack([cf_norm, sem_norm])
-
+        fused = np.hstack([cf_u, sem_u])
     elif strategy == "weighted_concat":
-        fused = np.hstack([alpha * cf_norm, (1.0 - alpha) * sem_norm])
-
-    elif strategy == "projection":
-        concat = np.hstack([cf_norm, sem_norm])
-        dim = projection_dim or min(concat.shape[1], 64)
-        dim = min(dim, concat.shape[1], concat.shape[0])  # clamp
-
-        # Centre
-        mean = concat.mean(axis=0)
-        centred = concat - mean
-
-        # SVD-based PCA (no sklearn dependency)
-        _u, _s, vt = np.linalg.svd(centred, full_matrices=False)
-        fused = centred @ vt[:dim].T
+        fused = np.hstack([alpha * cf_u, (1.0 - alpha) * sem_u])
     else:
-        raise ValueError(f"Unknown strategy {strategy!r}.")  # pragma: no cover
+        combined = np.hstack([cf_u, sem_u])
+        target_dim = min(projection_dim or min(combined.shape[1], 64), combined.shape[1], combined.shape[0])
+        centered = combined - combined.mean(axis=0)
+        _u, _s, vt = np.linalg.svd(centered, full_matrices=False)
+        fused = centered @ vt[:target_dim].T
 
     return fused.astype(np.float32)
-
-
-# ── index class ──────────────────────────────────────────────────────────
 
 
 class HybridEmbeddingIndex:
@@ -188,20 +164,15 @@ class HybridEmbeddingIndex:
             alpha=alpha,
             projection_dim=projection_dim,
         )
-        self._fused_normed = _l2_normalise(self._fused)
+        self._fused_unit = _row_l2_normalize(self._fused)
         self._n_items = self._fused.shape[0]
 
     def __repr__(self) -> str:
-        d_cf = self._cf.shape[1]
-        d_sem = self._sem.shape[1]
-        d_fused = self._fused.shape[1]
         return (
             f"HybridEmbeddingIndex(n_items={self._n_items}, "
-            f"d_cf={d_cf}, d_sem={d_sem}, d_fused={d_fused}, "
+            f"d_cf={self._cf.shape[1]}, d_sem={self._sem.shape[1]}, d_fused={self._fused.shape[1]}, "
             f"strategy={self.strategy!r}, alpha={self.alpha})"
         )
-
-    # ── properties ───────────────────────────────────────────────────
 
     @property
     def fused_embeddings(self) -> npt.NDArray[np.float32]:
@@ -226,11 +197,9 @@ class HybridEmbeddingIndex:
             ``{"cf": cf_normed, "semantic": sem_normed}``.
         """
         return {
-            "cf": _l2_normalise(self._cf),
-            "semantic": _l2_normalise(self._sem),
+            "cf": _row_l2_normalize(self._cf),
+            "semantic": _row_l2_normalize(self._sem),
         }
-
-    # ── query ────────────────────────────────────────────────────────
 
     def query(
         self,
@@ -254,17 +223,9 @@ class HybridEmbeddingIndex:
         """
         if item_id < 0 or item_id >= self._n_items:
             raise ValueError(f"item_id {item_id} out of bounds for {self._n_items} items.")
-
-        scores = self._fused_normed @ self._fused_normed[item_id]
-        scores[item_id] = -np.inf  # exclude self
-
-        n = min(n, self._n_items - 1)
-        if n <= 0:
-            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
-
-        top = np.argpartition(scores, -n)[-n:]
-        top = top[np.argsort(-scores[top])]
-        return top.astype(np.intp), scores[top].astype(np.float32)
+        scores = self._fused_unit @ self._fused_unit[item_id]
+        scores[item_id] = -np.inf
+        return _top_k_indices(scores, min(n, self._n_items - 1))
 
     def query_vector(
         self,
@@ -286,20 +247,11 @@ class HybridEmbeddingIndex:
             ``(item_ids, cosine_scores)`` sorted by descending similarity.
         """
         vec = np.asarray(vector, dtype=np.float32)
-        vec_norm = np.linalg.norm(vec)
-        if vec_norm < 1e-10:
+        mag = np.linalg.norm(vec)
+        if mag < 1e-10:
             return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
-        vec = vec / vec_norm
-
-        scores = self._fused_normed @ vec
-        n = min(n, self._n_items)
-        if n <= 0 or self._n_items == 0:
-            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
-        top = np.argpartition(scores, -n)[-n:]
-        top = top[np.argsort(-scores[top])]
-        return top.astype(np.intp), scores[top].astype(np.float32)
-
-    # ── ANN index ────────────────────────────────────────────────────
+        scores = self._fused_unit @ (vec / mag)
+        return _top_k_indices(scores, min(n, self._n_items))
 
     def build_ann_index(
         self,
@@ -328,19 +280,12 @@ class HybridEmbeddingIndex:
         if backend == "native":
             from .ann import ApproximateNearestNeighbors
 
-            ann = ApproximateNearestNeighbors(**kwargs)
-            ann.fit(self._fused)
-            return ann
-        elif backend == "faiss":
+            return ApproximateNearestNeighbors(**kwargs).fit(self._fused)
+        if backend == "faiss":
             from .faiss_ann import FAISSIndex
 
-            idx = FAISSIndex(index_type=index_type, **kwargs)
-            idx.build(self._fused)
-            return idx
-        else:
-            raise ValueError(f"Unknown backend {backend!r}. Use 'native' or 'faiss'.")
-
-    # ── export ───────────────────────────────────────────────────────
+            return FAISSIndex(index_type=index_type, **kwargs).build(self._fused)
+        raise ValueError(f"Unknown backend {backend!r}. Use 'native' or 'faiss'.")
 
     def export_vectors(
         self,
@@ -385,7 +330,6 @@ class HybridEmbeddingIndex:
             from .vector_export import export_multi_vectors
 
             return export_multi_vectors(self.named_embeddings, client=client, **kwargs)
-
         from .vector_export import export_vectors
 
         return export_vectors(self._fused, client=client, **kwargs)

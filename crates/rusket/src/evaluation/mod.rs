@@ -1,5 +1,3 @@
-//! Ranking metrics, dataset splitting, cross-validation, and multi-stage pipelines.
-
 pub mod cross_validate;
 pub mod metrics;
 pub mod pipeline;

@@ -11,10 +11,20 @@ import typing
 from typing import TYPE_CHECKING, Any
 
 from .. import _rusket as _rust
+from .._internal._dependencies import import_optional_dependency
+from ..model._miner import _validate_max_len, _validate_min_support
 
 if TYPE_CHECKING:
     import numpy as np
     import pandas as pd
+
+_STREAM_METHODS = {
+    "fpgrowth": "mine_fpgrowth",
+    "eclat": "mine_eclat",
+    "fin": "mine_fin",
+    "negfin": "mine_negfin",
+    "lcm": "mine_lcm",
+}
 
 
 class FPMiner:
@@ -55,13 +65,15 @@ class FPMiner:
             try:
                 import psutil
 
-                available_mb = psutil.virtual_memory().available // (1024 * 1024)
-                max_ram_mb = max(100, int(available_mb * 0.90))
+                avail_mb = psutil.virtual_memory().available // (1024 * 1024)
+                max_ram_mb = max(100, int(avail_mb * 0.90))
             except ImportError:
                 max_ram_mb = 4000
 
         self._inner: Any = _rust.FPMiner(n_items, max_ram_mb, hint_n_transactions)
         self._n_rows: int = 0
+        self._result: pd.DataFrame | None = None
+        self.fitted: bool = False
 
     @property
     def max_ram_mb(self) -> int | None:
@@ -83,11 +95,7 @@ class FPMiner:
         """Number of distinct items (columns)."""
         return self._inner.n_items
 
-    def add_chunk(
-        self,
-        txn_ids: np.ndarray,
-        item_ids: np.ndarray,
-    ) -> FPMiner:
+    def add_chunk(self, txn_ids: np.ndarray, item_ids: np.ndarray) -> FPMiner:
         """Feed a chunk of (transaction_id, item_id) pairs.
 
         Parameters
@@ -103,20 +111,19 @@ class FPMiner:
         """
         import numpy as np
 
-        txn = np.asarray(txn_ids, dtype=np.int64)
-        item = np.asarray(item_ids, dtype=np.int32)
-        self._inner.add_chunk(txn, item)
-        self._n_rows += len(txn)
+        txns = np.asarray(txn_ids, dtype=np.int64)
+        items = np.asarray(item_ids, dtype=np.int32)
+        self._inner.add_chunk(txns, items)
+        self._n_rows += len(txns)
         return self
 
     def add_arrow_batch(self, batch: Any, txn_col: str, item_col: str) -> FPMiner:
         """Feed a PyArrow RecordBatch directly into the miner.
         Zero-copy extraction is used if types match (Int64/Int32).
         """
-        txn_array = batch.column(txn_col).to_numpy(zero_copy_only=False)
-        item_array = batch.column(item_col).to_numpy(zero_copy_only=False)
-
-        return self.add_chunk(txn_array, item_array)
+        txns = batch.column(txn_col).to_numpy(zero_copy_only=False)
+        items = batch.column(item_col).to_numpy(zero_copy_only=False)
+        return self.add_chunk(txns, items)
 
     def add_arrow_stream(self, table_or_reader: Any, txn_col: str, item_col: str) -> FPMiner:
         """Feed an Arrow Table, RecordBatchReader, or PyCapsule stream directly into Rust.
@@ -124,9 +131,9 @@ class FPMiner:
         Handles null values cleanly in Rust by skipping rows where either
         ``txn_col`` or ``item_col`` is null.
         """
-        n_before = self._inner.n_rows
+        before = int(self._inner.n_rows)
         self._inner.add_arrow_stream(table_or_reader, txn_col, item_col)
-        self._n_rows += int(self._inner.n_rows) - int(n_before)
+        self._n_rows += int(self._inner.n_rows) - before
         return self
 
     def mine(
@@ -160,20 +167,15 @@ class FPMiner:
         pd.DataFrame
             Columns ``support`` and ``itemsets``.
         """
-        from ..model._miner import _validate_max_len, _validate_min_support
-
         min_support = _validate_min_support(min_support)
         max_len = _validate_max_len(max_len)
 
-        valid_methods = ("fpgrowth", "eclat", "fin", "negfin", "lcm")
-        if method not in valid_methods:
-            raise ValueError(f"Unknown method {method!r}. Expected one of {valid_methods}.")
+        rust_fn = _STREAM_METHODS.get(method)
+        if rust_fn is None:
+            raise ValueError(f"Unknown method {method!r}. Expected one of {tuple(_STREAM_METHODS)}.")
 
         if self._n_rows == 0:
-            from rusket._internal._dependencies import import_optional_dependency
-
             pd = import_optional_dependency("pandas")
-
             return pd.DataFrame(columns=["support", "itemsets"])
 
         import numpy as np
@@ -183,35 +185,21 @@ class FPMiner:
             print(f"[{time.strftime('%X')}] FPMiner: Mining ({method})...")
             t0 = time.perf_counter()
 
-        chosen_method = method
-        if method == "fpgrowth":
-            result_tuple = self._inner.mine_fpgrowth(min_support, max_len)
-        elif method == "eclat":
-            result_tuple = self._inner.mine_eclat(min_support, max_len)
-        elif method == "fin":
-            result_tuple = self._inner.mine_fin(min_support, max_len)
-        elif method == "negfin":
-            result_tuple = self._inner.mine_negfin(min_support, max_len)
-        else:
-            result_tuple = self._inner.mine_lcm(min_support, max_len)
-
+        n_txn, counts, offsets, items = getattr(self._inner, rust_fn)(min_support, max_len)
         if verbose:
-            t1 = time.perf_counter()
-            print(f"[{time.strftime('%X')}] FPMiner: Mining ({chosen_method}) completed in {t1 - t0:.2f}s.")
+            print(f"[{time.strftime('%X')}] FPMiner: Mining ({method}) completed in {time.perf_counter() - t0:.2f}s.")
 
-        n_txn = result_tuple[0]
         raw = (
-            np.asarray(result_tuple[1], dtype=np.uint64),
-            np.asarray(result_tuple[2], dtype=np.uint32),
-            np.asarray(result_tuple[3], dtype=np.uint32),
+            np.asarray(counts, dtype=np.uint64),
+            np.asarray(offsets, dtype=np.uint32),
+            np.asarray(items, dtype=np.uint32),
         )
         from .._internal._core import _build_result
 
-        col_names = column_names or [str(i) for i in range(self.n_items)]
-
+        names = column_names or [str(i) for i in range(self.n_items)]
         if verbose:
             print(f"[{time.strftime('%X')}] FPMiner: Assembling result DataFrame...")
-        return _build_result(raw, n_txn, min_support, col_names, use_colnames)
+        return _build_result(raw, n_txn, min_support, names, use_colnames)
 
     def reset(self) -> None:
         """Free all accumulated data."""
@@ -239,7 +227,7 @@ class FPMiner:
         pd.DataFrame
             The frequent itemsets.
         """
-        if not hasattr(self, "_result") or self._result is None or kwargs:
+        if self._result is None or kwargs:
             self.fit(**kwargs)
         assert self._result is not None
         return self._result
@@ -264,18 +252,17 @@ def mine_duckdb(
     """
     miner = FPMiner(n_items=n_items)
     if hasattr(con, "sql") and type(con).__module__.startswith(("_duckdb", "duckdb")):
-        rel = con.sql(query)
-        miner.add_arrow_stream(rel, txn_col, item_col)
+        miner.add_arrow_stream(con.sql(query), txn_col, item_col)
     else:
         res = con.execute(query)
         if hasattr(res, "__arrow_c_stream__"):
             miner.add_arrow_stream(res, txn_col, item_col)
         else:
-            arrow_reader = res.fetch_record_batch(chunk_size=chunk_size)
-            if hasattr(arrow_reader, "__arrow_c_stream__"):
-                miner.add_arrow_stream(arrow_reader, txn_col, item_col)
+            reader = res.fetch_record_batch(chunk_size=chunk_size)
+            if hasattr(reader, "__arrow_c_stream__"):
+                miner.add_arrow_stream(reader, txn_col, item_col)
             else:
-                for batch in arrow_reader:
+                for batch in reader:
                     miner.add_arrow_batch(batch, txn_col, item_col)
 
     return miner.mine(
@@ -307,33 +294,26 @@ def mine_spark(
     selected = spark_df.select(txn_col, item_col)
 
     try:
-        arrow_data = selected.toArrow()
-        if hasattr(arrow_data, "to_batches"):
-            miner.add_arrow_stream(arrow_data, txn_col, item_col)
+        arrow_obj = selected.toArrow()
+        if hasattr(arrow_obj, "to_batches"):
+            miner.add_arrow_stream(arrow_obj, txn_col, item_col)
         else:
-            for batch in arrow_data:
+            for batch in arrow_obj:
                 miner.add_arrow_batch(batch, txn_col, item_col)
     except Exception:
-        txn_buf: list[int] = []
-        item_buf: list[int] = []
+        t_buf: list[int] = []
+        i_buf: list[int] = []
         for row in selected.toLocalIterator():
-            t = row[txn_col]
-            it = row[item_col]
+            t, it = row[txn_col], row[item_col]
             if t is None or it is None:
                 continue
-            txn_buf.append(int(t))
-            item_buf.append(int(it))
-            if len(txn_buf) >= batch_size:
-                miner.add_chunk(
-                    np.asarray(txn_buf, dtype=np.int64),
-                    np.asarray(item_buf, dtype=np.int32),
-                )
-                txn_buf.clear()
-                item_buf.clear()
-        if txn_buf:
-            miner.add_chunk(
-                np.asarray(txn_buf, dtype=np.int64),
-                np.asarray(item_buf, dtype=np.int32),
-            )
+            t_buf.append(int(t))
+            i_buf.append(int(it))
+            if len(t_buf) >= batch_size:
+                miner.add_chunk(np.asarray(t_buf, dtype=np.int64), np.asarray(i_buf, dtype=np.int32))
+                t_buf.clear()
+                i_buf.clear()
+        if t_buf:
+            miner.add_chunk(np.asarray(t_buf, dtype=np.int64), np.asarray(i_buf, dtype=np.int32))
 
     return miner.mine(min_support=min_support, max_len=max_len)

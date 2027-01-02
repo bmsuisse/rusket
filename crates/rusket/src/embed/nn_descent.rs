@@ -1,5 +1,3 @@
-//! NN-Descent approximate k-NN graph construction (Dong et al. 2011).
-
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -7,160 +5,133 @@ use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
 use crate::math::simd;
 
-/// Approximate k-NN graph returned by [`nn_descent_build`].
 #[derive(Debug, Clone)]
 pub struct NnDescentResult {
-    /// Row-major neighbor indices of shape `(n, k)`, padded with `u32::MAX` if fewer exist.
     pub indices: Vec<u32>,
-    /// Row-major squared Euclidean distances of shape `(n, k)`, padded with `f32::INFINITY`.
     pub distances: Vec<f32>,
-    /// Number of points.
     pub n: usize,
-    /// Number of neighbors per point.
     pub k: usize,
 }
 
 #[derive(Clone, Copy)]
-struct HeapItem {
+struct Entry {
     dist: f32,
-    idx: u32,
-    is_new: bool,
+    id: u32,
+    fresh: bool,
 }
 
-/// Fixed-capacity max-heap for maintaining the k nearest neighbors of one point.
+// Fixed-capacity max-heap keeping the k smallest squared Euclidean distances for one point.
 #[derive(Clone)]
-struct KnnHeap {
-    items: Vec<HeapItem>,
-    k: usize,
+struct NeighborHeap {
+    buf: Vec<Entry>,
+    cap: usize,
 }
 
-impl KnnHeap {
-    fn new(k: usize) -> Self {
+impl NeighborHeap {
+    fn new(cap: usize) -> Self {
         Self {
-            items: Vec::with_capacity(k),
-            k,
+            buf: Vec::with_capacity(cap),
+            cap,
         }
     }
 
     #[inline]
-    fn worst_dist(&self) -> f32 {
-        if self.items.is_empty() {
+    fn threshold(&self) -> f32 {
+        if self.buf.len() < self.cap {
             f32::INFINITY
         } else {
-            self.items[0].dist
+            self.buf[0].dist
         }
     }
 
     #[inline]
-    fn is_better(a: f32, b: f32) -> bool {
-        a.total_cmp(&b).is_lt()
-    }
-
-    #[inline]
-    fn insert(&mut self, dist: f32, idx: u32) -> bool {
+    fn push(&mut self, dist: f32, id: u32) -> bool {
         if !dist.is_finite() {
             return false;
         }
-        if self.items.len() == self.k && !Self::is_better(dist, self.worst_dist()) {
+        if self.buf.len() == self.cap && !dist.total_cmp(&self.buf[0].dist).is_lt() {
             return false;
         }
-        for item in &self.items {
-            if item.idx == idx {
-                return false;
-            }
+        if self.buf.iter().any(|e| e.id == id) {
+            return false;
         }
-        if self.items.len() < self.k {
-            self.items.push(HeapItem {
-                dist,
-                idx,
-                is_new: true,
-            });
-            self.sift_up(self.items.len() - 1);
+        let item = Entry { dist, id, fresh: true };
+        if self.buf.len() < self.cap {
+            let pos = self.buf.len();
+            self.buf.push(item);
+            self.bubble_up(pos);
         } else {
-            self.items[0] = HeapItem {
-                dist,
-                idx,
-                is_new: true,
-            };
-            self.sift_down(0);
+            self.buf[0] = item;
+            self.bubble_down(0);
         }
         true
     }
 
-    fn sorted_pairs(&self) -> Vec<(f32, u32)> {
-        let mut pairs: Vec<(f32, u32)> = self.items.iter().map(|h| (h.dist, h.idx)).collect();
-        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        pairs
-    }
-
-    fn drain_new(&mut self) -> (Vec<u32>, Vec<u32>) {
-        let mut new = Vec::new();
+    fn take_fresh_and_old(&mut self) -> (Vec<u32>, Vec<u32>) {
+        let mut fresh = Vec::new();
         let mut old = Vec::new();
-        for item in &mut self.items {
-            if item.is_new {
-                new.push(item.idx);
-                item.is_new = false;
+        for e in &mut self.buf {
+            if e.fresh {
+                fresh.push(e.id);
+                e.fresh = false;
             } else {
-                old.push(item.idx);
+                old.push(e.id);
             }
         }
-        (new, old)
+        (fresh, old)
     }
 
-    #[inline]
-    fn sift_up(&mut self, mut idx: usize) {
-        while idx > 0 {
-            let parent = (idx - 1) / 2;
-            if self.items[idx].dist.total_cmp(&self.items[parent].dist).is_gt() {
-                self.items.swap(idx, parent);
-                idx = parent;
+    fn into_sorted(self) -> Vec<(f32, u32)> {
+        let mut out: Vec<(f32, u32)> = self.buf.into_iter().map(|e| (e.dist, e.id)).collect();
+        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
+    fn bubble_up(&mut self, mut i: usize) {
+        while i > 0 {
+            let p = (i - 1) >> 1;
+            if self.buf[i].dist.total_cmp(&self.buf[p].dist).is_gt() {
+                self.buf.swap(i, p);
+                i = p;
             } else {
                 break;
             }
         }
     }
 
-    #[inline]
-    fn sift_down(&mut self, mut idx: usize) {
-        let len = self.items.len();
+    fn bubble_down(&mut self, mut i: usize) {
+        let len = self.buf.len();
         loop {
-            let mut largest = idx;
-            let left = 2 * idx + 1;
-            let right = 2 * idx + 2;
-            if left < len && self.items[left].dist.total_cmp(&self.items[largest].dist).is_gt() {
-                largest = left;
+            let left = (i << 1) + 1;
+            let right = left + 1;
+            let mut max_i = i;
+            if left < len && self.buf[left].dist.total_cmp(&self.buf[max_i].dist).is_gt() {
+                max_i = left;
             }
-            if right < len && self.items[right].dist.total_cmp(&self.items[largest].dist).is_gt() {
-                largest = right;
+            if right < len && self.buf[right].dist.total_cmp(&self.buf[max_i].dist).is_gt() {
+                max_i = right;
             }
-            if largest == idx {
+            if max_i == i {
                 break;
             }
-            self.items.swap(idx, largest);
-            idx = largest;
+            self.buf.swap(i, max_i);
+            i = max_i;
         }
     }
 }
 
-/// Cap a candidate slice to at most `max_candidates` entries via deterministic partial shuffle.
-#[inline]
-fn sample_cap(list: &mut Vec<u32>, max_candidates: usize, rng: &mut XorShift64) {
-    if max_candidates == 0 || list.len() <= max_candidates {
+fn reservoir_cap(ids: &mut Vec<u32>, limit: usize, rng: &mut XorShift64) {
+    if limit == 0 || ids.len() <= limit {
         return;
     }
-    let len = list.len();
-    for i in 0..max_candidates {
+    let len = ids.len();
+    for i in 0..limit {
         let j = i + rng.next_usize(len - i);
-        list.swap(i, j);
+        ids.swap(i, j);
     }
-    list.truncate(max_candidates);
+    ids.truncate(limit);
 }
 
-/// Build an approximate k-NN graph using NN-Descent.
-///
-/// Properly evaluates both `new × new` (with `u < v` to avoid duplication) and
-/// `new × old_only` (without discarding half of the pairs due to ordering).
-/// Applies `max_candidates` (ρ-sampling) to bound hub expansion per node.
 #[allow(clippy::too_many_arguments)]
 pub fn nn_descent_build(
     data: &[f32],
@@ -173,9 +144,7 @@ pub fn nn_descent_build(
     seed: u64,
 ) -> Result<NnDescentResult> {
     if n < 2 {
-        return Err(Error::InvalidParameter(
-            "NN-Descent requires at least 2 data points".into(),
-        ));
+        return Err(Error::InvalidParameter("NN-Descent requires at least 2 points".into()));
     }
     if d == 0 {
         return Err(Error::InvalidShape("feature dimension d must be >= 1".into()));
@@ -184,10 +153,7 @@ pub fn nn_descent_build(
         .checked_mul(d)
         .ok_or_else(|| Error::CapacityExceeded("data matrix size overflows usize".into()))?;
     if data.len() != expected {
-        return Err(Error::InvalidShape(format!(
-            "data length {} != {n} * {d} ({expected})",
-            data.len()
-        )));
+        return Err(Error::InvalidShape(format!("data length {} != {n} * {d}", data.len())));
     }
     if k == 0 || k >= n {
         return Err(Error::InvalidParameter(format!("k must be in [1, {n}), got {k}")));
@@ -215,74 +181,68 @@ pub(crate) fn nn_descent_inner(
 ) -> (Vec<u32>, Vec<f32>) {
     let cap = if max_candidates == 0 { k.min(60) } else { max_candidates };
 
-    // 1. Random initialization.
-    let init_one = |i: usize| -> KnnHeap {
+    let seed_heap = |i: usize| -> NeighborHeap {
         let mut rng = XorShift64::new(seed.wrapping_add((i as u64).wrapping_mul(0x5851_f42d_4c95_7f2d)));
-        let mut heap = KnnHeap::new(k);
-        let mut attempts = 0;
-        let max_attempts = k.saturating_mul(10).max(n.min(64));
-        while heap.items.len() < k && attempts < max_attempts {
+        let mut heap = NeighborHeap::new(k);
+        let row_i = &data[i * d..(i + 1) * d];
+        let limit = k.saturating_mul(10).max(n.min(64));
+        for _ in 0..limit {
+            if heap.buf.len() >= k {
+                break;
+            }
             let j = rng.next_usize(n);
             if j != i {
-                let dist = simd::dist_sq(&data[i * d..(i + 1) * d], &data[j * d..(j + 1) * d]);
-                heap.insert(dist, j as u32);
+                heap.push(simd::dist_sq(row_i, &data[j * d..(j + 1) * d]), j as u32);
             }
-            attempts += 1;
         }
         heap
     };
 
     #[cfg(feature = "parallel")]
-    let mut heaps: Vec<KnnHeap> = (0..n).into_par_iter().map(init_one).collect();
+    let mut heaps: Vec<NeighborHeap> = (0..n).into_par_iter().map(seed_heap).collect();
     #[cfg(not(feature = "parallel"))]
-    let mut heaps: Vec<KnnHeap> = (0..n).map(init_one).collect();
+    let mut heaps: Vec<NeighborHeap> = (0..n).map(seed_heap).collect();
 
-    // 2. Iterative local joins.
-    let convergence_threshold = (delta * n as f32 * k as f32) as usize;
+    let stop_threshold = (delta * n as f32 * k as f32) as usize;
 
     for iter in 0..max_iters {
-        let mut new_fwd: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut old_fwd: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut new_rev: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut old_rev: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut new_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut old_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
 
         for (i, heap) in heaps.iter_mut().enumerate() {
-            let (new_items, old_items) = heap.drain_new();
-            for &j in &new_items {
-                new_fwd[i].push(j);
-                new_rev[j as usize].push(i as u32);
+            let (fresh, old) = heap.take_fresh_and_old();
+            for j in fresh {
+                new_adj[i].push(j);
+                new_adj[j as usize].push(i as u32);
             }
-            for &j in &old_items {
-                old_fwd[i].push(j);
-                old_rev[j as usize].push(i as u32);
+            for j in old {
+                old_adj[i].push(j);
+                old_adj[j as usize].push(i as u32);
             }
         }
 
-        let iter_seed = seed.wrapping_add((iter as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let iter_salt = seed.wrapping_add((iter as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
 
-        let join_one = |i: usize| -> Vec<(u32, f32, u32)> {
-            let mut rng = XorShift64::new(iter_seed ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        let local_join = |i: usize| -> Vec<(u32, f32, u32)> {
+            let mut rng = XorShift64::new(iter_salt ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
 
-            let mut new_union: Vec<u32> = Vec::with_capacity(new_fwd[i].len() + new_rev[i].len());
-            new_union.extend_from_slice(&new_fwd[i]);
-            new_union.extend_from_slice(&new_rev[i]);
-            new_union.retain(|&x| x as usize != i);
-            new_union.sort_unstable();
-            new_union.dedup();
+            let mut fresh = new_adj[i].clone();
+            fresh.retain(|&x| x as usize != i);
+            fresh.sort_unstable();
+            fresh.dedup();
 
-            let mut old_only: Vec<u32> = Vec::with_capacity(old_fwd[i].len() + old_rev[i].len());
-            old_only.extend_from_slice(&old_fwd[i]);
-            old_only.extend_from_slice(&old_rev[i]);
-            old_only.retain(|&x| x as usize != i);
-            old_only.sort_unstable();
-            old_only.dedup();
-            // Exclude elements already present in new_union BEFORE shuffling via sample_cap.
-            old_only.retain(|x| new_union.binary_search(x).is_err());
-            sample_cap(&mut new_union, cap, &mut rng);
-            sample_cap(&mut old_only, cap, &mut rng);
+            let mut old = old_adj[i].clone();
+            old.retain(|&x| x as usize != i);
+            old.sort_unstable();
+            old.dedup();
+            // Exclude entries already in `fresh` before rho-sampling shrinks either list.
+            old.retain(|x| fresh.binary_search(x).is_err());
 
-            let mut local_updates = Vec::new();
-            let mut push_pair = |u: usize, v: usize| {
+            reservoir_cap(&mut fresh, cap, &mut rng);
+            reservoir_cap(&mut old, cap, &mut rng);
+
+            let mut proposals = Vec::new();
+            let mut eval_pair = |u: usize, v: usize| {
                 if u == v {
                     return;
                 }
@@ -290,65 +250,51 @@ pub(crate) fn nn_descent_inner(
                 if !dist.is_finite() {
                     return;
                 }
-                let hu = &heaps[u];
-                if hu.items.len() < hu.k || KnnHeap::is_better(dist, hu.items[0].dist) {
-                    local_updates.push((u as u32, dist, v as u32));
+                if dist.total_cmp(&heaps[u].threshold()).is_lt() {
+                    proposals.push((u as u32, dist, v as u32));
                 }
-                let hv = &heaps[v];
-                if hv.items.len() < hv.k || KnnHeap::is_better(dist, hv.items[0].dist) {
-                    local_updates.push((v as u32, dist, u as u32));
+                if dist.total_cmp(&heaps[v].threshold()).is_lt() {
+                    proposals.push((v as u32, dist, u as u32));
                 }
             };
 
-            // (a) new × new: only evaluate each unordered pair once (a < b).
-            for a in 0..new_union.len() {
-                let u = new_union[a] as usize;
-                for &vb in &new_union[a + 1..] {
-                    push_pair(u, vb as usize);
-                }
-            }
-
-            // (b) new × old_only: evaluate ALL pairs (NO u >= v skip!).
-            for &ua in &new_union {
+            for (pos, &ua) in fresh.iter().enumerate() {
                 let u = ua as usize;
-                for &vb in &old_only {
-                    push_pair(u, vb as usize);
+                for &vb in &fresh[pos + 1..] {
+                    eval_pair(u, vb as usize);
+                }
+                for &vb in &old {
+                    eval_pair(u, vb as usize);
                 }
             }
-
-            local_updates
+            proposals
         };
 
         #[cfg(feature = "parallel")]
-        let updates: Vec<Vec<(u32, f32, u32)>> = (0..n).into_par_iter().map(join_one).collect();
+        let batches: Vec<Vec<(u32, f32, u32)>> = (0..n).into_par_iter().map(local_join).collect();
         #[cfg(not(feature = "parallel"))]
-        let updates: Vec<Vec<(u32, f32, u32)>> = (0..n).map(join_one).collect();
+        let batches: Vec<Vec<(u32, f32, u32)>> = (0..n).map(local_join).collect();
 
-        let mut n_updates = 0usize;
-        for batch in &updates {
-            for &(point, dist, neighbor) in batch {
-                if heaps[point as usize].insert(dist, neighbor) {
-                    n_updates += 1;
+        let mut updates = 0usize;
+        for batch in batches {
+            for (pt, dist, nb) in batch {
+                if heaps[pt as usize].push(dist, nb) {
+                    updates += 1;
                 }
             }
         }
-
-        if n_updates <= convergence_threshold {
+        if updates <= stop_threshold {
             break;
         }
     }
 
-    // 3. Extract sorted results.
     let mut indices = vec![u32::MAX; n * k];
     let mut distances = vec![f32::INFINITY; n * k];
-    for (i, heap) in heaps.iter().enumerate() {
-        let sorted = heap.sorted_pairs();
-        let actual_k = sorted.len().min(k);
-        for (j, &(dist, idx)) in sorted.iter().take(actual_k).enumerate() {
-            indices[i * k + j] = idx;
-            distances[i * k + j] = dist;
+    for (i, heap) in heaps.into_iter().enumerate() {
+        for (slot, (dist, id)) in heap.into_sorted().into_iter().take(k).enumerate() {
+            indices[i * k + slot] = id;
+            distances[i * k + slot] = dist;
         }
     }
-
     (indices, distances)
 }

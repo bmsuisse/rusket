@@ -8,6 +8,9 @@ import numpy as np
 import numpy.typing as npt
 
 from .._rusket import RustIncrementalPCA
+from .pca import _as_2d_f32
+
+__all__ = ["IncrementalPCA"]
 
 
 class IncrementalPCA:
@@ -48,18 +51,18 @@ class IncrementalPCA:
     def __init__(self, n_components: int, batch_size: int | None = None) -> None:
         self.n_components = n_components
         self.batch_size = batch_size
-        self._ipca: RustIncrementalPCA | None = None
+        self._state: RustIncrementalPCA | None = None
         self.n_samples_seen_: int = 0
 
     def __repr__(self) -> str:
         return f"IncrementalPCA(n_components={self.n_components}, batch_size={self.batch_size})"
 
-    def _check_fitted(self) -> RustIncrementalPCA:
-        if self._ipca is None or self.n_samples_seen_ == 0:
+    def _require_state(self) -> RustIncrementalPCA:
+        if self._state is None or self.n_samples_seen_ == 0:
             raise RuntimeError("IncrementalPCA has not been fitted yet. Call .fit() or .partial_fit() first.")
-        return self._ipca
+        return self._state
 
-    def partial_fit(self, X: npt.NDArray[Any], y: Any = None) -> IncrementalPCA:  # noqa: ARG002
+    def partial_fit(self, X: npt.NDArray[Any], y: Any = None) -> IncrementalPCA:
         """Incremental fit with ``X``. All of ``X`` is processed as a single batch.
 
         Parameters
@@ -74,19 +77,14 @@ class IncrementalPCA:
         self : IncrementalPCA
             Returns the instance itself.
         """
-        arr = np.ascontiguousarray(X, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
-        n_features = arr.shape[1]
-
-        if self._ipca is None:
-            self._ipca = RustIncrementalPCA(self.n_components, n_features)
-
-        self._ipca.partial_fit(arr)
-        self.n_samples_seen_ = int(self._ipca.n_samples_seen)
+        batch = _as_2d_f32(X)
+        if self._state is None:
+            self._state = RustIncrementalPCA(self.n_components, batch.shape[1])
+        self._state.partial_fit(batch)
+        self.n_samples_seen_ = int(self._state.n_samples_seen)
         return self
 
-    def fit(self, X: npt.NDArray[Any], y: Any = None) -> IncrementalPCA:  # noqa: ARG002
+    def fit(self, X: npt.NDArray[Any], y: Any = None) -> IncrementalPCA:
         """Fit the model with ``X``, using minibatches of size ``batch_size``.
 
         Parameters
@@ -104,12 +102,10 @@ class IncrementalPCA:
         arr = np.asarray(X)
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
-        n_samples, n_features = arr.shape
-        batch_size = self.batch_size or max(5 * n_features, 1024)
-
-        for i in range(0, n_samples, batch_size):
-            self.partial_fit(arr[i : i + batch_size])
-
+        n_rows, n_cols = arr.shape
+        step = self.batch_size or max(5 * n_cols, 1024)
+        for start in range(0, n_rows, step):
+            self.partial_fit(arr[start : start + step])
         return self
 
     def transform(self, X: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
@@ -125,11 +121,9 @@ class IncrementalPCA:
         X_new : np.ndarray of shape (n_samples, n_components)
             Projected data.
         """
-        self._check_fitted()
-        arr = np.ascontiguousarray(X, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
-        return np.dot(arr - self.mean_, self.components_.T)
+        state = self._require_state()
+        mat = _as_2d_f32(X)
+        return np.dot(mat - state.mean, state.components.T)
 
     def fit_transform(self, X: npt.NDArray[Any], y: Any = None) -> npt.NDArray[np.float32]:
         """Fit the model with ``X`` and apply dimensionality reduction on ``X``.
@@ -151,24 +145,24 @@ class IncrementalPCA:
     @property
     def components_(self) -> npt.NDArray[np.float32]:
         """Principal axes in feature space, representing the directions of maximum variance."""
-        return self._check_fitted().components
+        return self._require_state().components
 
     @property
     def singular_values_(self) -> npt.NDArray[np.float32]:
         """Singular values corresponding to each of the selected components."""
-        return self._check_fitted().singular_values
+        return self._require_state().singular_values
 
     @property
     def mean_(self) -> npt.NDArray[np.float32]:
         """Per-feature empirical mean estimated from the training set."""
-        return self._check_fitted().mean
+        return self._require_state().mean
 
     @property
     def explained_variance_(self) -> npt.NDArray[np.float32]:
         """Variance explained by each of the selected components."""
-        return self._check_fitted().explained_variance
+        return self._require_state().explained_variance
 
     @property
     def explained_variance_ratio_(self) -> npt.NDArray[np.float32]:
         """Fraction of total variance explained by each of the selected components."""
-        return self._check_fitted().explained_variance_ratio
+        return self._require_state().explained_variance_ratio

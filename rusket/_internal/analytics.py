@@ -25,12 +25,12 @@ def find_substitutes(rules_df: pd.DataFrame, max_lift: float = 0.8) -> pd.DataFr
     -------
     pd.DataFrame sorted ascending by lift (most severe cannibalization first).
     """
-    substitutes = rules_df[
-        (rules_df["antecedents"].apply(len) == 1)
-        & (rules_df["consequents"].apply(len) == 1)
+    mask = (
+        (rules_df["antecedents"].map(len) == 1)
+        & (rules_df["consequents"].map(len) == 1)
         & (rules_df["lift"] < max_lift)
-    ].copy()
-    return substitutes.sort_values(by=["lift", "confidence"]).reset_index(drop=True)
+    )
+    return rules_df.loc[mask].sort_values(by=["lift", "confidence"]).reset_index(drop=True)
 
 
 def customer_saturation(
@@ -56,24 +56,18 @@ def customer_saturation(
     -------
     pd.DataFrame with ``unique_count``, ``saturation_pct``, and ``decile`` columns.
     """
-    if category_col is None and item_col is None:
+    target_col = category_col or item_col
+    if target_col is None:
         raise ValueError("Must provide either category_col or item_col.")
 
     from ._dependencies import import_optional_dependency
 
     pd = import_optional_dependency("pandas")
 
-    target_col = category_col or item_col
-    assert target_col is not None  # narrowing for type checker
-
-    user_stats = df.groupby(user_col)[target_col].nunique().reset_index()
-    user_stats.rename(columns={target_col: "unique_count"}, inplace=True)
-
+    stats = df.groupby(user_col)[target_col].nunique().reset_index()
+    stats = stats.rename(columns={target_col: "unique_count"})
     total_unique = df[target_col].nunique()
-    user_stats["saturation_pct"] = user_stats["unique_count"] / total_unique
-
-    user_stats["rank"] = user_stats["unique_count"].rank(method="first", ascending=False)
-    user_stats["decile"] = pd.qcut(user_stats["rank"], q=10, labels=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-    user_stats.drop(columns=["rank"], inplace=True)
-
-    return user_stats.sort_values(by="saturation_pct", ascending=False).reset_index(drop=True)
+    stats["saturation_pct"] = stats["unique_count"] / total_unique
+    ranks = stats["unique_count"].rank(method="first", ascending=False)
+    stats["decile"] = pd.qcut(ranks, q=10, labels=list(range(1, 11)))
+    return stats.sort_values(by="saturation_pct", ascending=False).reset_index(drop=True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 from rusket._internal._dependencies import import_optional_dependency
@@ -12,6 +13,39 @@ def _is_spark(df: Any) -> bool:
 
 def _is_polars(df: Any) -> bool:
     return getattr(type(df), "__module__", "").startswith("polars")
+
+
+def _unwrap_key(key: Any) -> Any:
+    return key[0] if isinstance(key, tuple) else key
+
+
+def _run_grouped_pandas_worker(
+    df: Any,
+    group_col: str,
+    worker: Callable[[Any, Any], Any],
+    empty_pandas_cols: list[str],
+    empty_polars_schema_fn: Callable[[Any], dict[str, Any]],
+) -> Any:
+    if _is_polars(df):
+        pl = import_optional_dependency("polars")
+        parts = []
+        for raw_key, gdf in df.group_by(group_col):
+            name = _unwrap_key(raw_key)
+            res = worker(name, gdf.to_pandas())
+            if res is not None and not res.empty:
+                res.insert(0, group_col, name)
+                parts.append(pl.from_pandas(res))
+        return pl.concat(parts) if parts else pl.DataFrame(schema=empty_polars_schema_fn(pl))
+
+    pd = import_optional_dependency("pandas")
+    parts = []
+    for raw_key, gdf in df.groupby(group_col):
+        name = _unwrap_key(raw_key)
+        res = worker(name, gdf)
+        if res is not None and not res.empty:
+            res.insert(0, group_col, name)
+            parts.append(res)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=empty_pandas_cols)
 
 
 def mine_grouped(
@@ -32,38 +66,42 @@ def mine_grouped(
 
     if _is_polars(df):
         pl = import_optional_dependency("polars")
-
-        res_dfs = []
-        for name, group_df in df.group_by(group_col):
-            if isinstance(name, tuple):
-                name = name[0]
-            drop_df = group_df.drop(group_col)
-            freq = mine(drop_df, min_support=min_support, max_len=max_len, method=method, use_colnames=use_colnames)
+        parts = []
+        for raw_key, gdf in df.group_by(group_col):
+            name = _unwrap_key(raw_key)
+            freq = mine(
+                gdf.drop(group_col),
+                min_support=min_support,
+                max_len=max_len,
+                method=method,
+                use_colnames=use_colnames,
+            )
             if not freq.is_empty():
-                orig_cols = list(freq.columns)
-                res_dfs.append(
+                cols = list(freq.columns)
+                parts.append(
                     freq.with_columns(pl.lit(name, dtype=df.schema[group_col]).alias(group_col)).select(
-                        [group_col, *orig_cols]
+                        [group_col, *cols]
                     )
                 )
-        if res_dfs:
-            return pl.concat(res_dfs)
+        if parts:
+            return pl.concat(parts)
         return pl.DataFrame(schema={group_col: pl.Utf8, "support": pl.Float64, "itemsets": pl.List(pl.Utf8)})
 
     pd = import_optional_dependency("pandas")
-
-    res_dfs = []
-    for name, group_df in df.groupby(group_col):
-        if isinstance(name, tuple):
-            name = name[0]
-        drop_df = group_df.drop(columns=[group_col])
-        freq = mine(drop_df, min_support=min_support, max_len=max_len, method=method, use_colnames=use_colnames)
+    parts = []
+    for raw_key, gdf in df.groupby(group_col):
+        name = _unwrap_key(raw_key)
+        freq = mine(
+            gdf.drop(columns=[group_col]),
+            min_support=min_support,
+            max_len=max_len,
+            method=method,
+            use_colnames=use_colnames,
+        )
         if not freq.empty:
             freq.insert(0, group_col, name)
-            res_dfs.append(freq)
-    if res_dfs:
-        return pd.concat(res_dfs, ignore_index=True)
-    return pd.DataFrame(columns=[group_col, "support", "itemsets"])
+            parts.append(freq)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=[group_col, "support", "itemsets"])
 
 
 def rules_grouped(
@@ -81,44 +119,22 @@ def rules_grouped(
 
     from ..miners.association_rules import association_rules
 
-    if _is_polars(df):
-        pl = import_optional_dependency("polars")
-
-        res_dfs = []
-        for name, group_df in df.group_by(group_col):
-            if isinstance(name, tuple):
-                name = name[0]
-            n_tx = num_itemsets.get(name, 0) if isinstance(num_itemsets, dict) else num_itemsets
-            # Convert internally to pandas since association_rules expects pandas from mine natively under the hood
-            res = association_rules(group_df.to_pandas(), num_itemsets=n_tx, metric=metric, min_threshold=min_threshold)
-            if not res.empty:
-                res.insert(0, group_col, name)
-                res_dfs.append(pl.from_pandas(res))
-        if res_dfs:
-            return pl.concat(res_dfs)
-        return pl.DataFrame(
-            schema={
-                group_col: pl.Utf8,
-                "antecedents": pl.List(pl.Utf8),
-                "consequents": pl.List(pl.Utf8),
-                metric: pl.Float64,
-            }
-        )
-
-    pd = import_optional_dependency("pandas")
-
-    res_dfs = []
-    for name, group_df in df.groupby(group_col):
-        if isinstance(name, tuple):
-            name = name[0]
+    def _work(name: Any, gdf: Any) -> Any:
         n_tx = num_itemsets.get(name, 0) if isinstance(num_itemsets, dict) else num_itemsets
-        res = association_rules(group_df, num_itemsets=n_tx, metric=metric, min_threshold=min_threshold)
-        if not res.empty:
-            res.insert(0, group_col, name)
-            res_dfs.append(res)
-    if res_dfs:
-        return pd.concat(res_dfs, ignore_index=True)
-    return pd.DataFrame(columns=[group_col, "antecedents", "consequents", metric])
+        return association_rules(gdf, num_itemsets=n_tx, metric=metric, min_threshold=min_threshold)
+
+    return _run_grouped_pandas_worker(
+        df,
+        group_col,
+        _work,
+        [group_col, "antecedents", "consequents", metric],
+        lambda pl: {
+            group_col: pl.Utf8,
+            "antecedents": pl.List(pl.Utf8),
+            "consequents": pl.List(pl.Utf8),
+            metric: pl.Float64,
+        },
+    )
 
 
 def prefixspan_grouped(
@@ -138,50 +154,23 @@ def prefixspan_grouped(
 
     from ..miners.prefixspan import PrefixSpan
 
-    if _is_polars(df):
-        pl = import_optional_dependency("polars")
-
-        res_dfs = []
-        for name, group_df in df.group_by(group_col):
-            if isinstance(name, tuple):
-                name = name[0]
-            model = PrefixSpan.from_transactions(
-                group_df,
-                user_col=user_col,
-                time_col=time_col,
-                item_col=item_col,
-                min_support=min_support,
-                max_len=max_len,
-            )
-            res = model.mine()
-            if not res.empty:
-                res.insert(0, group_col, name)
-                res_dfs.append(pl.from_pandas(res))
-        if res_dfs:
-            return pl.concat(res_dfs)
-        return pl.DataFrame(schema={group_col: pl.Utf8, "support": pl.Int64, "sequence": pl.List(pl.Utf8)})
-
-    pd = import_optional_dependency("pandas")
-
-    res_dfs = []
-    for name, group_df in df.groupby(group_col):
-        if isinstance(name, tuple):
-            name = name[0]
-        model = PrefixSpan.from_transactions(
-            group_df,
+    def _work(_name: Any, gdf: Any) -> Any:
+        return PrefixSpan.from_transactions(
+            gdf,
             user_col=user_col,
             time_col=time_col,
             item_col=item_col,
             min_support=min_support,
             max_len=max_len,
-        )
-        res = model.mine()
-        if not res.empty:
-            res.insert(0, group_col, name)
-            res_dfs.append(res)
-    if res_dfs:
-        return pd.concat(res_dfs, ignore_index=True)
-    return pd.DataFrame(columns=[group_col, "support", "sequence"])
+        ).mine()
+
+    return _run_grouped_pandas_worker(
+        df,
+        group_col,
+        _work,
+        [group_col, "support", "sequence"],
+        lambda pl: {group_col: pl.Utf8, "support": pl.Int64, "sequence": pl.List(pl.Utf8)},
+    )
 
 
 def hupm_grouped(
@@ -201,50 +190,23 @@ def hupm_grouped(
 
     from ..miners.hupm import HUPM
 
-    if _is_polars(df):
-        pl = import_optional_dependency("polars")
-
-        res_dfs = []
-        for name, group_df in df.group_by(group_col):
-            if isinstance(name, tuple):
-                name = name[0]
-            model = HUPM.from_transactions(
-                group_df,
-                transaction_col=transaction_col,
-                item_col=item_col,
-                utility_col=utility_col,
-                min_utility=min_utility,
-                max_len=max_len,
-            )
-            res = model.mine()
-            if not res.empty:
-                res.insert(0, group_col, name)
-                res_dfs.append(pl.from_pandas(res))
-        if res_dfs:
-            return pl.concat(res_dfs)
-        return pl.DataFrame(schema={group_col: pl.Utf8, "utility": pl.Float64, "itemset": pl.List(pl.Int64)})
-
-    pd = import_optional_dependency("pandas")
-
-    res_dfs = []
-    for name, group_df in df.groupby(group_col):
-        if isinstance(name, tuple):
-            name = name[0]
-        model = HUPM.from_transactions(
-            group_df,
+    def _work(_name: Any, gdf: Any) -> Any:
+        return HUPM.from_transactions(
+            gdf,
             transaction_col=transaction_col,
             item_col=item_col,
             utility_col=utility_col,
             min_utility=min_utility,
             max_len=max_len,
-        )
-        res = model.mine()
-        if not res.empty:
-            res.insert(0, group_col, name)
-            res_dfs.append(res)
-    if res_dfs:
-        return pd.concat(res_dfs, ignore_index=True)
-    return pd.DataFrame(columns=[group_col, "utility", "itemset"])
+        ).mine()
+
+    return _run_grouped_pandas_worker(
+        df,
+        group_col,
+        _work,
+        [group_col, "utility", "itemset"],
+        lambda pl: {group_col: pl.Utf8, "utility": pl.Float64, "itemset": pl.List(pl.Int64)},
+    )
 
 
 def recommend_batches(
@@ -262,15 +224,60 @@ def recommend_batches(
     try:
         from ..recommenders.recommend import Recommender
 
-        recommender = model if isinstance(model, Recommender) else Recommender(model=model)
+        rec = model if isinstance(model, Recommender) else Recommender(model=model)
     except Exception:
-        recommender = model  # Trust duck-typing
+        rec = model
 
     if _is_polars(df):
-        res_df = recommender.predict_next_chunk(df.to_pandas(), user_col=user_col, k=k)
         pl = import_optional_dependency("polars")
-        return pl.from_pandas(res_df)
-    return recommender.predict_next_chunk(df, user_col=user_col, k=k)
+        return pl.from_pandas(rec.predict_next_chunk(df.to_pandas(), user_col=user_col, k=k))
+    return rec.predict_next_chunk(df, user_col=user_col, k=k)
+
+
+def _fit_als_group_df(
+    group_df: Any,
+    user_col: str,
+    item_col: str,
+    rating_col: str | None,
+    factors: int,
+    regularization: float,
+    alpha: float,
+    iterations: int,
+    k: int,
+    kwargs: dict[str, Any],
+) -> Any:
+    pd = import_optional_dependency("pandas")
+    from ..recommenders.als import ALS
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        model = ALS(
+            factors=factors,
+            regularization=regularization,
+            alpha=alpha,
+            iterations=iterations,
+            **kwargs,
+        )
+        model.fit_transactions(data=group_df, user_col=user_col, item_col=item_col, rating_col=rating_col)
+
+    u_labels = model._user_labels or list(range(model._n_users))
+    all_uids = [str(u) for u in u_labels]
+
+    bdf = model.batch_recommend(n=k, format="pandas")
+    if bdf.empty:
+        by_user: dict[str, list[str]] = {}
+    else:
+        by_user = {
+            str(uid): [str(x) for x in items]
+            for uid, items in bdf.groupby("user_id", sort=False)["item_id"].apply(list).items()
+        }
+
+    return pd.DataFrame(
+        {
+            user_col: all_uids,
+            "recommended_items": [by_user.get(uid, []) for uid in all_uids],
+        }
+    )
 
 
 def als_grouped(
@@ -299,71 +306,15 @@ def als_grouped(
             df, group_col, user_col, item_col, rating_col, factors, regularization, alpha, iterations, k, **kwargs
         )
 
-    is_pl = _is_polars(df)
-    pd = import_optional_dependency("pandas")
-    from ..recommenders.als import ALS
-
-    res_dfs = []
-
-    def process_group(name: Any, group_df: Any) -> Any:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            model = ALS(
-                factors=factors,
-                regularization=regularization,
-                alpha=alpha,
-                iterations=iterations,
-                **kwargs,
-            )
-            model.fit_transactions(
-                data=group_df,
-                user_col=user_col,
-                item_col=item_col,
-                rating_col=rating_col,
-            )
-
-        user_labels = model._user_labels or list(range(model._n_users))
-        all_user_ids = [str(u) for u in user_labels]
-
-        bdf = model.batch_recommend(n=k, format="pandas")
-        if bdf.empty:
-            recommended_by_user: dict[str, list[str]] = {}
-        else:
-            recommended_by_user = {
-                str(uid): [str(x) for x in items]
-                for uid, items in bdf.groupby("user_id", sort=False)["item_id"].apply(list).items()
-            }
-
-        res_df = pd.DataFrame(
-            {
-                user_col: all_user_ids,
-                "recommended_items": [recommended_by_user.get(uid, []) for uid in all_user_ids],
-            }
+    def _work(_name: Any, gdf: Any) -> Any:
+        return _fit_als_group_df(
+            gdf, user_col, item_col, rating_col, factors, regularization, alpha, iterations, k, kwargs
         )
-        if not res_df.empty:
-            res_df.insert(0, group_col, name)
-            return res_df
-        return None
 
-    if is_pl:
-        pl = import_optional_dependency("polars")
-
-        for name, group_df in df.group_by(group_col):
-            if isinstance(name, tuple):
-                name = name[0]
-            res_df = process_group(name, group_df.to_pandas())
-            if res_df is not None:
-                res_dfs.append(pl.from_pandas(res_df))
-        if res_dfs:
-            return pl.concat(res_dfs)
-        return pl.DataFrame(schema={group_col: pl.Utf8, user_col: pl.Utf8, "recommended_items": pl.List(pl.Utf8)})
-
-    for name, group_df in df.groupby(group_col):
-        if isinstance(name, tuple):
-            name = name[0]
-        res_df = process_group(name, group_df)
-        if res_df is not None:
-            res_dfs.append(res_df)
-    if res_dfs:
-        return pd.concat(res_dfs, ignore_index=True)
-    return pd.DataFrame(columns=[group_col, user_col, "recommended_items"])
+    return _run_grouped_pandas_worker(
+        df,
+        group_col,
+        _work,
+        [group_col, user_col, "recommended_items"],
+        lambda pl: {group_col: pl.Utf8, user_col: pl.Utf8, "recommended_items": pl.List(pl.Utf8)},
+    )

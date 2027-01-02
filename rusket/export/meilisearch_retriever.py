@@ -9,42 +9,42 @@ from typing import TYPE_CHECKING, Any
 from .meilisearch import (
     _DEFAULT_SEMANTIC_ID_FIELD,
     _DEFAULT_TIMEOUT_MS,
-    _coerce_finite_matrix,
-    _coerce_finite_vector_1d,
-    _coerce_ids,
-    _is_real_array,
-    _prepare_dual_cf_vectors,
-    _sync_docs_and_settings,
+    _as_finite_1d,
+    _as_finite_2d,
+    _build_dual_cf_spaces,
+    _is_array_like,
+    _normalize_ids,
+    _write_meilisearch_sync,
 )
 
 if TYPE_CHECKING:
     import numpy as np
 
 
-def _safe_factor_attr(obj: Any, attr: str) -> Any:
-    if obj is None:
+def _optional_model_attr(model: Any, attr: str) -> Any:
+    if model is None:
         return None
     try:
-        return getattr(obj, attr, None)
+        return getattr(model, attr, None)
     except (AttributeError, NotImplementedError):
         return None
 
 
-def _extract_hits(response: Any) -> list[dict[str, Any]]:
-    raw = response.get("hits", ()) if isinstance(response, Mapping) else getattr(response, "hits", ())
+def _hits_from_response(resp: Any) -> list[dict[str, Any]]:
+    raw = resp.get("hits", ()) if isinstance(resp, Mapping) else getattr(resp, "hits", ())
     return [dict(h) for h in raw] if raw is not None else []
 
 
-def _stable_rank_desc(positions: Sequence[int], scores: Sequence[float]) -> list[int]:
-    indexed = [
+def _order_by_score_desc(positions: Sequence[int], scores: Sequence[float]) -> list[int]:
+    rows = [
         (float(s) if math.isfinite(float(s)) else float("-inf"), idx, pos)
         for idx, (pos, s) in enumerate(zip(positions, scores, strict=True))
     ]
-    indexed.sort(key=lambda item: (-item[0], item[1]))
-    return [pos for _, _, pos in indexed]
+    rows.sort(key=lambda item: (-item[0], item[1]))
+    return [pos for _, _, pos in rows]
 
 
-def _make_search_leg(
+def _search_leg_payload(
     index_name: str,
     query: str,
     limit: int,
@@ -54,16 +54,16 @@ def _make_search_leg(
     embedder: str | None = None,
     semantic_ratio: float | None = None,
 ) -> dict[str, Any]:
-    leg: dict[str, Any] = {"indexUid": index_name, "q": query, "limit": limit}
+    body: dict[str, Any] = {"indexUid": index_name, "q": query, "limit": limit}
     if filter_expr is not None:
-        leg["filter"] = filter_expr
+        body["filter"] = filter_expr
     if vector is not None and embedder is not None:
-        leg["vector"] = vector
+        body["vector"] = vector
         hybrid: dict[str, Any] = {"embedder": embedder}
         if semantic_ratio is not None:
             hybrid["semanticRatio"] = semantic_ratio
-        leg["hybrid"] = hybrid
-    return leg
+        body["hybrid"] = hybrid
+    return body
 
 
 class MeilisearchRetriever:
@@ -135,16 +135,7 @@ class MeilisearchRetriever:
         if not self.id_to_item_idx and self.item_idx_to_id:
             self.id_to_item_idx = {str(doc_id): idx for idx, doc_id in self.item_idx_to_id.items()}
 
-    def _default_ids(self, ids: Sequence[Any] | np.ndarray | None, n_rows: int) -> list[Any]:
-        if ids is None and len(self.item_idx_to_id) == n_rows and all(i in self.item_idx_to_id for i in range(n_rows)):
-            ids = [self.item_idx_to_id[i] for i in range(n_rows)]
-        return _coerce_ids(n_rows, ids)
-
-    def _register_id_mapping(self, ids_list: list[Any]) -> None:
-        self.item_idx_to_id = dict(enumerate(ids_list))
-        self.id_to_item_idx = {str(doc_id): idx for idx, doc_id in enumerate(ids_list)}
-
-    def _map_doc_to_idx(self, doc_id: Any) -> int | None:
+    def _doc_id_to_index(self, doc_id: Any) -> int | None:
         if doc_id is None:
             return None
         if self.id_to_item_idx:
@@ -153,42 +144,44 @@ class MeilisearchRetriever:
             return doc_id if doc_id >= 0 else None
         return int(doc_id) if isinstance(doc_id, str) and doc_id.isdigit() else None
 
-    def _resolve_seen_items(self, user_id_or_history: Any) -> tuple[set[int], set[str]]:
+    def _seen_items_for(self, user_id_or_history: Any) -> tuple[set[int], set[str]]:
         seen_idx: set[int] = set()
         seen_keys: set[str] = set()
         if user_id_or_history is None or isinstance(user_id_or_history, (str, bytes)):
             return seen_idx, seen_keys
-        is_1d_arr = (
+        is_1d = (
             hasattr(user_id_or_history, "tolist")
             and isinstance(getattr(user_id_or_history, "ndim", None), int)
             and user_id_or_history.ndim == 1
         )
-        if isinstance(user_id_or_history, (Sequence, set, frozenset)) or is_1d_arr:
-            for item in user_id_or_history:
-                key = str(item)
+        if isinstance(user_id_or_history, (Sequence, set, frozenset)) or is_1d:
+            for elem in user_id_or_history:
+                key = str(elem)
                 seen_keys.add(key)
-                if isinstance(item, int) and not isinstance(item, bool):
-                    seen_idx.add(item)
+                if isinstance(elem, int) and not isinstance(elem, bool):
+                    seen_idx.add(elem)
                 elif key in self.id_to_item_idx:
                     seen_idx.add(self.id_to_item_idx[key])
             return seen_idx, seen_keys
         if isinstance(user_id_or_history, int) and not isinstance(user_id_or_history, bool) and self.model is not None:
-            indptr, indices = getattr(self.model, "_fit_indptr", None), getattr(self.model, "_fit_indices", None)
+            indptr = getattr(self.model, "_fit_indptr", None)
+            indices = getattr(self.model, "_fit_indices", None)
             if (
                 indptr is not None
                 and indices is not None
-                and _is_real_array(indptr, ndim=1)
-                and _is_real_array(indices, ndim=1)
+                and _is_array_like(indptr, ndim=1)
+                and _is_array_like(indices, ndim=1)
                 and 0 <= user_id_or_history < len(indptr) - 1
             ):
-                for raw_idx in indices[int(indptr[user_id_or_history]) : int(indptr[user_id_or_history + 1])]:
-                    idx = int(raw_idx)
+                lo, hi = int(indptr[user_id_or_history]), int(indptr[user_id_or_history + 1])
+                for raw in indices[lo:hi]:
+                    idx = int(raw)
                     seen_idx.add(idx)
                     if idx in self.item_idx_to_id:
                         seen_keys.add(str(self.item_idx_to_id[idx]))
         return seen_idx, seen_keys
 
-    def _score_candidates(
+    def _cf_scores_for(
         self, candidate_indices: list[int], user_id_or_history: Any | None, user_vector: Any | None
     ) -> list[float] | None:
         import numpy as np
@@ -196,20 +189,20 @@ class MeilisearchRetriever:
         if not candidate_indices:
             return None
         if user_vector is not None:
-            factors = _safe_factor_attr(self.model, "item_factors")
-            if factors is None or not _is_real_array(factors, ndim=2):
+            factors = _optional_model_attr(self.model, "item_factors")
+            if not _is_array_like(factors, ndim=2):
                 raise ValueError("user_vector reranking requires a model with item_factors.")
-            u_vec = _coerce_finite_vector_1d(user_vector, "user_vector", expected_len=int(factors.shape[1]))
+            u_vec = _as_finite_1d(user_vector, "user_vector", expected_len=int(factors.shape[1]))
             idx_arr = np.asarray(candidate_indices, dtype=np.int64)
             scores = np.asarray(factors[idx_arr], dtype=np.float32) @ u_vec
-            biases = _safe_factor_attr(self.model, "item_biases")
-            if biases is not None and _is_real_array(biases, ndim=1):
+            biases = _optional_model_attr(self.model, "item_biases")
+            if _is_array_like(biases, ndim=1):
                 scores = scores + np.asarray(biases, dtype=np.float32)[idx_arr]
             return scores.tolist()
         if user_id_or_history is not None and self.model is not None:
-            score_fn = getattr(self.model, "score_candidates", None)
-            if callable(score_fn):
-                scores = np.asarray(score_fn(user_id_or_history, candidate_indices), dtype=np.float32)
+            scorer = getattr(self.model, "score_candidates", None)
+            if callable(scorer):
+                scores = np.asarray(scorer(user_id_or_history, candidate_indices), dtype=np.float32)
                 if scores.ndim != 1 or scores.shape[0] != len(candidate_indices):
                     raise ValueError(
                         f"model.score_candidates returned shape {scores.shape}; expected ({len(candidate_indices)},)."
@@ -255,45 +248,47 @@ class MeilisearchRetriever:
         dict[str, Any]
             Summary with ``count``, ``embedders``, and optional CF metadata.
         """
-        eff_model = self.model if model is None else model
+        target_model = self.model if model is None else model
         if model is not None:
             self.model = model
         named_vectors: dict[str, np.ndarray] = {}
         cf_meta: dict[str, Any] = {}
         n_rows: int | None = None
 
-        item_factors = _safe_factor_attr(eff_model, "item_factors")
-        if item_factors is not None and _is_real_array(item_factors, ndim=2):
+        factors = _optional_model_attr(target_model, "item_factors")
+        if _is_array_like(factors, ndim=2):
             if self.cf_mips_embedder == self.cf_cos_embedder:
                 raise ValueError("cf_mips_embedder and cf_cos_embedder must be distinct.")
-            model_biases = _safe_factor_attr(eff_model, "item_biases")
+            model_biases = _optional_model_attr(target_model, "item_biases")
             eff_biases = (
                 item_biases
                 if item_biases is not None
-                else (model_biases if model_biases is not None and _is_real_array(model_biases, ndim=1) else None)
+                else (model_biases if _is_array_like(model_biases, ndim=1) else None)
             )
-            cf_mips, cf_cos, m_norm, has_bias = _prepare_dual_cf_vectors(
-                item_factors, item_biases=eff_biases, max_norm=max_norm, headroom=headroom
+            cf_mips, cf_cos, bound, has_bias = _build_dual_cf_spaces(
+                factors, item_biases=eff_biases, max_norm=max_norm, headroom=headroom
             )
-            named_vectors[self.cf_mips_embedder], named_vectors[self.cf_cos_embedder] = cf_mips, cf_cos
-            self._has_bias, self._max_norm, n_rows = has_bias, m_norm, int(cf_mips.shape[0])
+            named_vectors[self.cf_mips_embedder] = cf_mips
+            named_vectors[self.cf_cos_embedder] = cf_cos
+            self._has_bias, self._max_norm = has_bias, bound
+            n_rows = int(cf_mips.shape[0])
             cf_meta = {
-                "max_norm": m_norm,
+                "max_norm": bound,
                 "cf_mips_dim": int(cf_mips.shape[1]),
                 "cf_cos_dim": int(cf_cos.shape[1]),
                 "has_bias": has_bias,
             }
 
         if text_vectors is not None:
-            text_arr = _coerce_finite_matrix(text_vectors, text_embedder)
-            named_vectors[text_embedder] = text_arr
+            text_mat = _as_finite_2d(text_vectors, text_embedder)
+            named_vectors[text_embedder] = text_mat
             if self.text_embedder is None:
                 self.text_embedder = text_embedder
             if n_rows is None:
-                n_rows = int(text_arr.shape[0])
-            elif int(text_arr.shape[0]) != n_rows:
+                n_rows = int(text_mat.shape[0])
+            elif int(text_mat.shape[0]) != n_rows:
                 raise ValueError(
-                    f"Row count mismatch: expected {n_rows} rows for '{text_embedder}', got {text_arr.shape[0]}."
+                    f"Row count mismatch: expected {n_rows} rows for '{text_embedder}', got {text_mat.shape[0]}."
                 )
 
         if not named_vectors and semantic_id_tokens is None:
@@ -304,11 +299,15 @@ class MeilisearchRetriever:
         if n_rows is None:
             assert semantic_id_tokens is not None
             if isinstance(semantic_id_tokens, (str, bytes)):
-                raise TypeError("semantic_id_tokens must be a sequence of token sequences, not a string or bytes.")
+                raise TypeError("semantic_id_tokens must be a sequence of token sequences, not str or bytes.")
             n_rows = len(semantic_id_tokens)
 
-        eff_ids = self._default_ids(ids, n_rows)
-        count = _sync_docs_and_settings(
+        if ids is None and len(self.item_idx_to_id) == n_rows and all(i in self.item_idx_to_id for i in range(n_rows)):
+            eff_ids = _normalize_ids(n_rows, [self.item_idx_to_id[i] for i in range(n_rows)])
+        else:
+            eff_ids = _normalize_ids(n_rows, ids)
+
+        count = _write_meilisearch_sync(
             self.client,
             self.index_name,
             n_rows,
@@ -327,7 +326,8 @@ class MeilisearchRetriever:
             semantic_id_field=_DEFAULT_SEMANTIC_ID_FIELD,
         )
         if ids is not None or not self.id_to_item_idx:
-            self._register_id_mapping(eff_ids)
+            self.item_idx_to_id = dict(enumerate(eff_ids))
+            self.id_to_item_idx = {str(doc_id): idx for idx, doc_id in enumerate(eff_ids)}
         summary: dict[str, Any] = {"count": count, "embedders": list(named_vectors.keys()), **cf_meta}
         if semantic_id_tokens is not None:
             summary["semantic_id_field"] = _DEFAULT_SEMANTIC_ID_FIELD
@@ -386,68 +386,70 @@ class MeilisearchRetriever:
 
         from .alignment import rrf_fuse
 
-        seen_idx, seen_keys = self._resolve_seen_items(user_id_or_history) if exclude_seen else (set(), set())
-        active_raw = set(active_items) if active_items is not None else None
-        active_keys = {str(x) for x in active_items} if active_items is not None else None
-        pos_to_doc_id: list[Any] = []
-        pos_to_hit: dict[int, dict[str, Any]] = {}
-        doc_key_to_pos: dict[str, int] = {}
+        seen_idx, seen_keys = self._seen_items_for(user_id_or_history) if exclude_seen else (set(), set())
+        allow_raw = set(active_items) if active_items is not None else None
+        allow_keys = {str(x) for x in active_items} if active_items is not None else None
 
-        def _collect_leg(hits: Sequence[dict[str, Any]]) -> list[int]:
+        pos_to_id: list[Any] = []
+        pos_to_hit: dict[int, dict[str, Any]] = {}
+        key_to_pos: dict[str, int] = {}
+
+        def _ingest_leg(hits: Sequence[dict[str, Any]]) -> list[int]:
             ranking: list[int] = []
-            seen_in_leg: set[int] = set()
+            seen_leg: set[int] = set()
             for hit in hits:
                 doc_id = hit.get(self.primary_key)
                 if doc_id is None:
                     continue
-                key, idx = str(doc_id), self._map_doc_to_idx(doc_id)
+                key = str(doc_id)
+                idx = self._doc_id_to_index(doc_id)
                 if key in seen_keys or (idx is not None and idx in seen_idx):
                     continue
-                if active_raw is not None and active_keys is not None:
-                    if doc_id not in active_raw and key not in active_keys and (idx is None or idx not in active_raw):
+                if allow_raw is not None and allow_keys is not None:
+                    if doc_id not in allow_raw and key not in allow_keys and (idx is None or idx not in allow_raw):
                         continue
-                pos = doc_key_to_pos.get(key)
+                pos = key_to_pos.get(key)
                 if pos is None:
-                    pos = len(pos_to_doc_id)
-                    doc_key_to_pos[key] = pos
-                    pos_to_doc_id.append(doc_id)
+                    pos = len(pos_to_id)
+                    key_to_pos[key] = pos
+                    pos_to_id.append(doc_id)
                     pos_to_hit[pos] = hit
-                if pos not in seen_in_leg:
-                    seen_in_leg.add(pos)
+                if pos not in seen_leg:
+                    seen_leg.add(pos)
                     ranking.append(pos)
             return ranking
 
         if strategy == "rerank":
-            search_opt: dict[str, Any] = {"limit": candidate_k}
+            opts: dict[str, Any] = {"limit": candidate_k}
             if filter is not None:
-                search_opt["filter"] = filter
+                opts["filter"] = filter
             if query_text_vector is not None:
                 if self.text_embedder is None:
                     raise ValueError("query_text_vector requires text_embedder to be configured.")
-                search_opt["vector"] = _coerce_finite_vector_1d(query_text_vector, "query_text_vector").tolist()
-                search_opt["hybrid"] = {"embedder": self.text_embedder}
-            search_ranking = _collect_leg(_extract_hits(self.client.index(self.index_name).search(query, search_opt)))
-            if not search_ranking:
+                opts["vector"] = _as_finite_1d(query_text_vector, "query_text_vector").tolist()
+                opts["hybrid"] = {"embedder": self.text_embedder}
+            search_rank = _ingest_leg(_hits_from_response(self.client.index(self.index_name).search(query, opts)))
+            if not search_rank:
                 return []
             cand_pos: list[int] = []
             cand_idx: list[int] = []
-            for pos in search_ranking:
-                idx = self._map_doc_to_idx(pos_to_doc_id[pos])
+            for pos in search_rank:
+                idx = self._doc_id_to_index(pos_to_id[pos])
                 if idx is not None:
                     cand_pos.append(pos)
                     cand_idx.append(idx)
-            rankings = [search_ranking]
-            cf_scores = self._score_candidates(cand_idx, user_id_or_history, user_vector)
+            rankings = [search_rank]
+            cf_scores = self._cf_scores_for(cand_idx, user_id_or_history, user_vector)
             if cf_scores is not None:
-                rankings.append(_stable_rank_desc(cand_pos, cf_scores))
+                rankings.append(_order_by_score_desc(cand_pos, cf_scores))
         else:
-            queries = [_make_search_leg(self.index_name, query, candidate_k, filter_expr=filter)]
+            legs = [_search_leg_payload(self.index_name, query, candidate_k, filter_expr=filter)]
             if query_text_vector is not None:
                 if self.text_embedder is None:
                     raise ValueError("query_text_vector requires text_embedder to be configured.")
-                text_q = _coerce_finite_vector_1d(query_text_vector, "query_text_vector").tolist()
-                queries.append(
-                    _make_search_leg(
+                text_q = _as_finite_1d(query_text_vector, "query_text_vector").tolist()
+                legs.append(
+                    _search_leg_payload(
                         self.index_name,
                         "",
                         candidate_k,
@@ -457,34 +459,31 @@ class MeilisearchRetriever:
                         semantic_ratio=1.0,
                     )
                 )
-            eff_user_vec = user_vector
+            u_vec = user_vector
             if (
-                eff_user_vec is None
+                u_vec is None
                 and isinstance(user_id_or_history, int)
                 and not isinstance(user_id_or_history, bool)
                 and self.model is not None
             ):
-                u_factors = _safe_factor_attr(self.model, "user_factors")
-                if (
-                    u_factors is not None
-                    and _is_real_array(u_factors, ndim=2)
-                    and 0 <= user_id_or_history < u_factors.shape[0]
-                ):
-                    eff_user_vec = u_factors[user_id_or_history]
-            if eff_user_vec is not None:
+                u_factors = _optional_model_attr(self.model, "user_factors")
+                if _is_array_like(u_factors, ndim=2) and 0 <= user_id_or_history < u_factors.shape[0]:
+                    u_vec = u_factors[user_id_or_history]
+            if u_vec is not None:
                 from .alignment import mips_to_cosine_queries
 
-                u_vec_1d = _coerce_finite_vector_1d(eff_user_vec, "user_vector")
+                u_1d = _as_finite_1d(u_vec, "user_vector")
                 has_bias = (
                     self._has_bias
                     if self._has_bias is not None
                     else (
-                        self.model is not None and _is_real_array(_safe_factor_attr(self.model, "item_biases"), ndim=1)
+                        self.model is not None
+                        and _is_array_like(_optional_model_attr(self.model, "item_biases"), ndim=1)
                     )
                 )
-                q_mips = mips_to_cosine_queries(u_vec_1d.reshape(1, -1), has_bias=bool(has_bias))[0]
-                queries.append(
-                    _make_search_leg(
+                q_mips = mips_to_cosine_queries(u_1d.reshape(1, -1), has_bias=bool(has_bias))[0]
+                legs.append(
+                    _search_leg_payload(
                         self.index_name,
                         "",
                         candidate_k,
@@ -494,9 +493,11 @@ class MeilisearchRetriever:
                         semantic_ratio=1.0,
                     )
                 )
-            ms_res = self.client.multi_search(queries)
-            raw_results = ms_res.get("results", ()) if isinstance(ms_res, Mapping) else getattr(ms_res, "results", ())
-            rankings = [_collect_leg(_extract_hits(leg_res)) for leg_res in raw_results]
+            ms_resp = self.client.multi_search(legs)
+            leg_results = (
+                ms_resp.get("results", ()) if isinstance(ms_resp, Mapping) else getattr(ms_resp, "results", ())
+            )
+            rankings = [_ingest_leg(_hits_from_response(res)) for res in leg_results]
             if not any(rankings):
                 return []
 
@@ -506,7 +507,7 @@ class MeilisearchRetriever:
             )
         fused_ids, fused_scores = rrf_fuse(rankings, weights=rrf_weights, rrf_k=self.rrf_k, top_n=n)
         return [
-            {"id": pos_to_doc_id[int(pos)], "score": float(score), "hit": pos_to_hit[int(pos)]}
+            {"id": pos_to_id[int(pos)], "score": float(score), "hit": pos_to_hit[int(pos)]}
             for pos, score in zip(fused_ids, fused_scores, strict=True)
         ]
 
@@ -541,18 +542,18 @@ class MeilisearchRetriever:
         ValueError
             If *embedder* equals ``self.cf_mips_embedder``.
         """
-        eff_embedder = self.cf_cos_embedder if embedder is None else embedder
-        if eff_embedder == self.cf_mips_embedder:
+        target_embedder = self.cf_cos_embedder if embedder is None else embedder
+        if target_embedder == self.cf_mips_embedder:
             raise ValueError(
                 f"Cannot use MIPS embedder '{self.cf_mips_embedder}' for /similar; "
                 f"use L2-normalized cosine embedder '{self.cf_cos_embedder}' instead."
             )
         if n <= 0:
             return []
-        params: dict[str, Any] = {"id": str(item_id), "embedder": eff_embedder, "limit": n}
+        params: dict[str, Any] = {"id": str(item_id), "embedder": target_embedder, "limit": n}
         if filter is not None:
             params["filter"] = filter
-        hits = _extract_hits(self.client.index(self.index_name).get_similar_documents(params))
+        hits = _hits_from_response(self.client.index(self.index_name).get_similar_documents(params))
         return [
             {"id": hit.get(self.primary_key), "score": float(hit.get("_rankingScore", 0.0)), "hit": hit} for hit in hits
         ]

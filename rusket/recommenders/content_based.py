@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from .. import _rusket as _rust
 from ..model import BaseModel
@@ -35,7 +36,6 @@ class ContentBased(BaseModel):
         _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self.max_features = max_features
         self.ngram_range = ngram_range
-
         self._item_ids: list[Any] | None = None
         self._item_id_to_idx: dict[Any, int] | None = None
         self._tfidf_matrix: Any = None
@@ -45,8 +45,6 @@ class ContentBased(BaseModel):
 
     def __repr__(self) -> str:
         return f"ContentBased(max_features={self.max_features}, ngram_range={self.ngram_range})"
-
-    # ── construction ──────────────────────────────────────────────────
 
     @classmethod
     def from_transactions(
@@ -94,11 +92,9 @@ class ContentBased(BaseModel):
         ContentBased
             A ready-to-fit model instance.
         """
-        from rusket._internal._dependencies import import_optional_dependency
+        from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
-
-        # Convert Polars → Pandas if needed
         if not isinstance(df, pd.DataFrame):
             if hasattr(df, "to_pandas"):
                 df = df.to_pandas()
@@ -106,13 +102,11 @@ class ContentBased(BaseModel):
                 raise TypeError(f"Expected a Pandas or Polars DataFrame, got {type(df)}")
 
         model = cls(**kwargs)
-        item_ids = df[item_col].tolist()
-        model._item_ids = item_ids
-        model._item_id_to_idx = {item: idx for idx, item in enumerate(item_ids)}
+        ids = df[item_col].tolist()
+        model._item_ids = ids
+        model._item_id_to_idx = {val: i for i, val in enumerate(ids)}
         model._texts = df[text_col].fillna("").astype(str).tolist()
         return model
-
-    # ── fit ────────────────────────────────────────────────────────────
 
     def fit(self) -> ContentBased:  # type: ignore[override]
         """Compute TF-IDF vectors and the pairwise cosine similarity matrix (Rust-accelerated).
@@ -124,7 +118,6 @@ class ContentBased(BaseModel):
         """
         if self._texts is None:
             raise ValueError("No text data. Use ContentBased.from_dataframe() first.")
-
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
@@ -134,11 +127,8 @@ class ContentBased(BaseModel):
             self.ngram_range[0],
             self.ngram_range[1],
         )
-
         self.fitted = True
         return self
-
-    # ── recommend ──────────────────────────────────────────────────────
 
     def recommend_similar(
         self,
@@ -159,31 +149,30 @@ class ContentBased(BaseModel):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, similarity_scores)`` sorted by descending similarity.
         """
-        self._check_fitted()
+        import numpy as np
+
+        self._require_fitted()
         assert self._similarity_matrix is not None
         assert self._item_id_to_idx is not None
         assert self._item_ids is not None
 
-        if item not in self._item_id_to_idx:
+        idx = self._item_id_to_idx.get(item)
+        if idx is None:
             raise ValueError(f"Item {item!r} not found in the item catalogue.")
 
-        idx = self._item_id_to_idx[item]
-        sim_scores = self._similarity_matrix[idx].copy()
-        sim_scores[idx] = -np.inf
-        order = np.argsort(sim_scores)[::-1]
-        order = order[order != idx][:n]
-        item_ids = np.array([self._item_ids[i] for i in order])
-        return item_ids, self._similarity_matrix[idx][order]
+        row = self._similarity_matrix[idx].copy()
+        row[idx] = -np.inf
+        order = np.argsort(row)[::-1]
+        picked = order[order != idx][:n]
+        return np.array([self._item_ids[i] for i in picked]), self._similarity_matrix[idx][picked]
 
-    # ── helpers ────────────────────────────────────────────────────────
-
-    def _check_fitted(self) -> None:
+    def _require_fitted(self) -> None:
         if not self.fitted:
             raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
 
     @property
     def similarity_matrix(self) -> np.ndarray:
         """Full pairwise cosine similarity matrix (n_items × n_items)."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._similarity_matrix is not None
         return self._similarity_matrix

@@ -1,27 +1,63 @@
-//! Frequent itemset, closed itemset, sequential pattern, high-utility mining, and association rules.
-
-mod common;
-pub mod eclat;
-pub mod fin;
-pub mod fpgrowth;
 pub mod hupm;
-pub mod lcm;
-pub mod negfin;
+mod itemsets;
 pub mod prefixspan;
 pub mod result;
 pub mod rules;
 pub mod streaming;
 
-pub use eclat::{Eclat, mine_eclat_csr};
-pub use fin::{Fin, mine_fin_csr};
-pub use fpgrowth::{FpGrowth, mine_fpgrowth_csr};
-pub use hupm::{Efim, Hupm, UtilityItemsets};
-pub use lcm::{Lcm, mine_lcm_csr};
-pub use negfin::{NegFin, mine_negfin_csr};
+pub mod eclat {
+    pub use super::itemsets::{Eclat, mine_eclat_csr};
+}
+pub mod fin {
+    pub use super::itemsets::{Fin, mine_fin_csr};
+}
+pub mod fpgrowth {
+    pub use super::itemsets::{FpGrowth, mine_fpgrowth_csr};
+}
+pub mod lcm {
+    pub use super::itemsets::{Lcm, mine_lcm_csr};
+}
+pub mod negfin {
+    pub use super::itemsets::{NegFin, mine_negfin_csr};
+}
+
+pub use hupm::{Efim, Hupm};
+pub use itemsets::{
+    Eclat, Fin, FpGrowth, Lcm, NegFin, mine_eclat_csr, mine_fin_csr, mine_fpgrowth_csr, mine_lcm_csr, mine_negfin_csr,
+};
 pub use prefixspan::PrefixSpan;
-pub use result::{AssociationRuleSet, FrequentItemsets, Rule};
+pub use result::{AssociationRuleSet, FrequentItemsets, Rule, UtilityItemsets};
 pub use rules::{AssociationRules, METRIC_NAMES};
 pub use streaming::StreamingMiner;
+
+use crate::error::{Error, Result};
+
+pub(crate) fn check_max_len(max_len: Option<usize>) -> Result<()> {
+    if max_len == Some(0) {
+        return Err(Error::InvalidParameter("max_len must be >= 1 when specified".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn threshold_to_count(n_txns: usize, min_support: f64, explicit_count: Option<u64>) -> Result<u64> {
+    if let Some(mc) = explicit_count {
+        if mc == 0 {
+            return Err(Error::InvalidParameter("min_count must be at least 1".into()));
+        }
+        return Ok(mc);
+    }
+    if !min_support.is_finite() || min_support <= 0.0 || min_support > 1.0 {
+        return Err(Error::InvalidParameter(format!(
+            "min_support must be in (0.0, 1.0], got {min_support}"
+        )));
+    }
+    let n_f = n_txns as f64;
+    let mut c = (min_support * n_f).ceil() as u64;
+    while c > 1 && (c - 1) as f64 / n_f >= min_support {
+        c -= 1;
+    }
+    Ok(c.max(1))
+}
 
 #[cfg(test)]
 mod tests {

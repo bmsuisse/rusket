@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-# Re-export everything from the new cuda module
-from ..integrations.cuda import (  # noqa: F401
+from .cuda import (
     _get_cuda_backend as _get_gpu_backend,
 )
-from ..integrations.cuda import (
+from .cuda import (
     check_cuda_available as check_gpu_available,
 )
-from ..integrations.cuda import (
+from .cuda import (
     get_cuda_backend_safe as get_gpu_backend_safe,
 )
-from ..integrations.cuda import (
+from .cuda import (
     gpu_batch_recommend,
     gpu_cholesky_inverse,
     gpu_gramian,

@@ -1,5 +1,3 @@
-//! Exact score attribution explanations and unordered/weighted set completion.
-
 use std::cmp::Ordering;
 
 use ahash::{AHashMap, AHashSet};
@@ -8,65 +6,42 @@ use crate::error::{Error, Result};
 use crate::math::scoring::{checked_csr_row, cmp_score_desc};
 use crate::recommend::graph_prior::SparsePrior;
 
-/// Per-history-item additive contribution to a sparse or dense item-item score.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemContribution {
-    /// Contributing history item ID.
     pub item_id: i32,
-    /// Aggregated user/session weight on `item_id`.
     pub history_weight: f32,
-    /// Model edge weight `W[item_id, target_item]`.
     pub edge_weight: f32,
-    /// Additive contribution `history_weight * edge_weight`.
     pub contribution: f32,
-    /// Optional typed prior relation provenance `(relation_id, weight)` for `(item_id, target_item)`.
     pub relations: Vec<(u32, f32)>,
 }
 
-/// Per-latent-factor additive contribution to a factor-model dot product score.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorContribution {
-    /// Latent factor index.
     pub factor_idx: usize,
-    /// User factor coordinate value.
     pub user_val: f32,
-    /// Item factor coordinate value.
     pub item_val: f32,
-    /// Additive contribution `user_val * item_val`.
     pub contribution: f32,
 }
 
-/// Exact additive explanation of a predicted item score in terms of history items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoreExplanation {
-    /// Explained target item ID.
     pub target_item: i32,
-    /// Total predicted score before top-`k` truncation of contributions.
     pub total_score: f32,
-    /// Additive bias term (`0.0` for pure item-item linear models).
     pub bias: f32,
-    /// Remainder so `total_score ≈ bias + sum(contributions) + residual`.
     pub residual: f32,
-    /// Top-`k` contributing history items in ranked order.
     pub contributions: Vec<ItemContribution>,
 }
 
-/// Exact additive explanation of a predicted item score in terms of latent factors.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactorExplanation {
-    /// Explained target item ID.
     pub target_item: i32,
-    /// Total predicted score (`bias + sum_f user_vec[f] * item_vec[f]`).
     pub total_score: f32,
-    /// Combined additive bias (`global_bias + user_bias + item_bias`).
     pub bias: f32,
-    /// Remainder so `total_score ≈ bias + sum(contributions) + residual`.
     pub residual: f32,
-    /// Top-`k` contributing latent factors in ranked order.
     pub contributions: Vec<FactorContribution>,
 }
 
-fn validate_indptr_len(indptr: &[i64], n_items: usize, name: &str) -> Result<()> {
+fn check_indptr_size(indptr: &[i64], n_items: usize, name: &str) -> Result<()> {
     let expected = n_items
         .checked_add(1)
         .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflows usize".into()))?;
@@ -79,51 +54,77 @@ fn validate_indptr_len(indptr: &[i64], n_items: usize, name: &str) -> Result<()>
     Ok(())
 }
 
-fn aggregate_history(history_ids: &[i32], history_vals: &[f32], n_items: usize) -> Result<Vec<(i32, f64)>> {
-    if history_ids.len() != history_vals.len() {
+fn sum_history_weights(ids: &[i32], vals: &[f32], n_items: usize) -> Result<Vec<(i32, f64)>> {
+    if ids.len() != vals.len() {
         return Err(Error::InvalidShape(format!(
             "history_ids length ({}) != history_vals length ({})",
-            history_ids.len(),
-            history_vals.len()
+            ids.len(),
+            vals.len()
         )));
     }
-    let mut acc: AHashMap<i32, f64> = AHashMap::with_capacity(history_ids.len());
-    for (&id, &val) in history_ids.iter().zip(history_vals.iter()) {
+    let mut totals: AHashMap<i32, f64> = AHashMap::with_capacity(ids.len());
+    for (&id, &w) in ids.iter().zip(vals) {
         if id < 0 || (id as usize) >= n_items {
             return Err(Error::InvalidIndex(format!(
                 "history item {id} out of bounds for n_items={n_items}"
             )));
         }
-        if !val.is_finite() {
+        if !w.is_finite() {
             return Err(Error::NumericalFailure(format!(
-                "non-finite history weight {val} for item {id}"
+                "non-finite history weight {w} for item {id}"
             )));
         }
-        *acc.entry(id).or_insert(0.0) += val as f64;
+        *totals.entry(id).or_insert(0.0) += w as f64;
     }
-    let mut items: Vec<(i32, f64)> = acc.into_iter().collect();
-    items.sort_unstable_by_key(|&(id, _)| id);
-    Ok(items)
+    let mut out: Vec<(i32, f64)> = totals.into_iter().collect();
+    out.sort_unstable_by_key(|&(id, _)| id);
+    Ok(out)
 }
 
 #[inline]
-fn cmp_contrib_desc(a_val: f32, a_id: usize, b_val: f32, b_id: usize, sort_by_abs: bool) -> Ordering {
-    let ka = if sort_by_abs { a_val.abs() } else { a_val };
-    let kb = if sort_by_abs { b_val.abs() } else { b_val };
+fn order_contrib(a_val: f32, a_key: usize, b_val: f32, b_key: usize, by_abs: bool) -> Ordering {
+    let ka = if by_abs { a_val.abs() } else { a_val };
+    let kb = if by_abs { b_val.abs() } else { b_val };
     match (ka.is_finite(), kb.is_finite()) {
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
-        (false, false) => a_id.cmp(&b_id),
-        (true, true) => kb.total_cmp(&ka).then_with(|| a_id.cmp(&b_id)),
+        (false, false) => a_key.cmp(&b_key),
+        (true, true) => kb.total_cmp(&ka).then_with(|| a_key.cmp(&b_key)),
     }
 }
 
-/// Explain the predicted score `(x * W)[target_item]` for a sparse CSR item-item matrix.
-///
-/// Duplicate `history_ids` are aggregated by summing their weights (consistent with `x * W`).
-/// Only rows of `W` referenced by `history_ids` are inspected via [`checked_csr_row`].
-/// When `prior_provenance` is provided, each contribution's `relations` field is populated
-/// with the typed edge provenance from `(item_id, target_item)`.
+fn finalize_item_explanation(
+    target_i32: i32,
+    total_score: f64,
+    mut contributions: Vec<ItemContribution>,
+    top_k: usize,
+    sort_by_abs: bool,
+) -> Result<ScoreExplanation> {
+    if !total_score.is_finite() {
+        return Err(Error::NumericalFailure(format!(
+            "non-finite total score for target_item {target_i32}"
+        )));
+    }
+    contributions.sort_unstable_by(|a, b| {
+        order_contrib(
+            a.contribution,
+            a.item_id as usize,
+            b.contribution,
+            b.item_id as usize,
+            sort_by_abs,
+        )
+    });
+    contributions.truncate(top_k);
+    let shown: f64 = contributions.iter().map(|c| c.contribution as f64).sum();
+    Ok(ScoreExplanation {
+        target_item: target_i32,
+        total_score: total_score as f32,
+        bias: 0.0,
+        residual: (total_score - shown) as f32,
+        contributions,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn explain_csr_score(
     w_indptr: &[i64],
@@ -137,7 +138,7 @@ pub fn explain_csr_score(
     sort_by_abs: bool,
     prior_provenance: Option<&SparsePrior>,
 ) -> Result<ScoreExplanation> {
-    validate_indptr_len(w_indptr, n_items, "w_indptr")?;
+    check_indptr_size(w_indptr, n_items, "w_indptr")?;
     if target_item >= n_items {
         return Err(Error::InvalidIndex(format!(
             "target_item {target_item} out of bounds for n_items={n_items}"
@@ -154,9 +155,9 @@ pub fn explain_csr_score(
         )));
     }
 
-    let history = aggregate_history(history_ids, history_vals, n_items)?;
-    let mut total_score = 0.0_f64;
-    let mut contributions: Vec<ItemContribution> = Vec::new();
+    let history = sum_history_weights(history_ids, history_vals, n_items)?;
+    let mut total_score = 0.0f64;
+    let mut contributions = Vec::new();
 
     for (item_id, x_i) in history {
         let row = item_id as usize;
@@ -164,10 +165,10 @@ pub fn explain_csr_score(
         if x_i == 0.0 {
             continue;
         }
-        let mut edge_w = 0.0_f64;
-        for (&col, &val) in cols.iter().zip(vals.iter()) {
-            if col == target_i32 {
-                edge_w += val as f64;
+        let mut edge_w = 0.0f64;
+        for (&c, &v) in cols.iter().zip(vals) {
+            if c == target_i32 {
+                edge_w += v as f64;
             }
         }
         if edge_w == 0.0 {
@@ -192,35 +193,9 @@ pub fn explain_csr_score(
         });
     }
 
-    if !total_score.is_finite() {
-        return Err(Error::NumericalFailure(format!(
-            "non-finite total score for target_item {target_item}"
-        )));
-    }
-
-    contributions.sort_unstable_by(|a, b| {
-        cmp_contrib_desc(
-            a.contribution,
-            a.item_id as usize,
-            b.contribution,
-            b.item_id as usize,
-            sort_by_abs,
-        )
-    });
-    contributions.truncate(top_k);
-    let displayed_sum: f64 = contributions.iter().map(|c| c.contribution as f64).sum();
-    let residual = (total_score - displayed_sum) as f32;
-
-    Ok(ScoreExplanation {
-        target_item: target_i32,
-        total_score: total_score as f32,
-        bias: 0.0,
-        residual,
-        contributions,
-    })
+    finalize_item_explanation(target_i32, total_score, contributions, top_k, sort_by_abs)
 }
 
-/// Explain the predicted score `(x * W)[target_item]` for a dense row-major EASE weight matrix.
 #[allow(clippy::too_many_arguments)]
 pub fn explain_dense_ease_score(
     weights: &[f32],
@@ -248,9 +223,9 @@ pub fn explain_dense_ease_score(
     let target_i32 = i32::try_from(target_item)
         .map_err(|_| Error::CapacityExceeded(format!("target_item ({target_item}) exceeds i32::MAX")))?;
 
-    let history = aggregate_history(history_ids, history_vals, n_items)?;
-    let mut total_score = 0.0_f64;
-    let mut contributions: Vec<ItemContribution> = Vec::new();
+    let history = sum_history_weights(history_ids, history_vals, n_items)?;
+    let mut total_score = 0.0f64;
+    let mut contributions = Vec::new();
 
     for (item_id, x_i) in history {
         let edge_w = weights[item_id as usize * n_items + target_item];
@@ -262,7 +237,7 @@ pub fn explain_dense_ease_score(
         if x_i == 0.0 || edge_w == 0.0 {
             continue;
         }
-        let contrib = x_i * (edge_w as f64);
+        let contrib = x_i * edge_w as f64;
         if !contrib.is_finite() {
             return Err(Error::NumericalFailure(format!(
                 "non-finite contribution for ({item_id}, {target_item})"
@@ -278,35 +253,9 @@ pub fn explain_dense_ease_score(
         });
     }
 
-    if !total_score.is_finite() {
-        return Err(Error::NumericalFailure(format!(
-            "non-finite total score for target_item {target_item}"
-        )));
-    }
-
-    contributions.sort_unstable_by(|a, b| {
-        cmp_contrib_desc(
-            a.contribution,
-            a.item_id as usize,
-            b.contribution,
-            b.item_id as usize,
-            sort_by_abs,
-        )
-    });
-    contributions.truncate(top_k);
-    let displayed_sum: f64 = contributions.iter().map(|c| c.contribution as f64).sum();
-    let residual = (total_score - displayed_sum) as f32;
-
-    Ok(ScoreExplanation {
-        target_item: target_i32,
-        total_score: total_score as f32,
-        bias: 0.0,
-        residual,
-        contributions,
-    })
+    finalize_item_explanation(target_i32, total_score, contributions, top_k, sort_by_abs)
 }
 
-/// Explain a latent factor model score `global_bias + user_bias + item_bias + dot(user_vec, item_vec)`.
 #[allow(clippy::too_many_arguments)]
 pub fn explain_factor_score(
     user_vec: &[f32],
@@ -331,11 +280,11 @@ pub fn explain_factor_score(
         return Err(Error::InvalidParameter("bias terms must be finite".into()));
     }
 
-    let bias_f64 = global_bias as f64 + user_bias as f64 + item_bias as f64;
-    let mut dot_f64 = 0.0_f64;
+    let bias_sum = global_bias as f64 + user_bias as f64 + item_bias as f64;
+    let mut dot_sum = 0.0f64;
     let mut contributions = Vec::with_capacity(user_vec.len());
 
-    for (factor_idx, (&u, &v)) in user_vec.iter().zip(item_vec.iter()).enumerate() {
+    for (factor_idx, (&u, &v)) in user_vec.iter().zip(item_vec).enumerate() {
         if !u.is_finite() || !v.is_finite() {
             return Err(Error::NumericalFailure(format!(
                 "non-finite factor value at index {factor_idx}"
@@ -347,7 +296,7 @@ pub fn explain_factor_score(
                 "non-finite factor contribution at index {factor_idx}"
             )));
         }
-        dot_f64 += contrib;
+        dot_sum += contrib;
         contributions.push(FactorContribution {
             factor_idx,
             user_val: u,
@@ -356,36 +305,28 @@ pub fn explain_factor_score(
         });
     }
 
-    let total_f64 = bias_f64 + dot_f64;
-    if !total_f64.is_finite() {
+    let total = bias_sum + dot_sum;
+    if !total.is_finite() {
         return Err(Error::NumericalFailure(format!(
             "non-finite total factor score for target_item {target_item}"
         )));
     }
 
     contributions.sort_unstable_by(|a, b| {
-        cmp_contrib_desc(a.contribution, a.factor_idx, b.contribution, b.factor_idx, sort_by_abs)
+        order_contrib(a.contribution, a.factor_idx, b.contribution, b.factor_idx, sort_by_abs)
     });
     contributions.truncate(top_k);
-    let displayed_sum: f64 = contributions.iter().map(|c| c.contribution as f64).sum();
-    let residual = (total_f64 - bias_f64 - displayed_sum) as f32;
+    let shown: f64 = contributions.iter().map(|c| c.contribution as f64).sum();
 
     Ok(FactorExplanation {
         target_item: target_i32,
-        total_score: total_f64 as f32,
-        bias: bias_f64 as f32,
-        residual,
+        total_score: total as f32,
+        bias: bias_sum as f32,
+        residual: (total - bias_sum - shown) as f32,
         contributions,
     })
 }
 
-/// Recommend top-`n` completion items from an unordered basket or weighted item history on a CSR graph.
-///
-/// - When `item_weights` is `None`, duplicate `item_ids` are deduplicated and each receives weight `1.0`.
-/// - When `item_weights` is `Some(ws)`, duplicate `item_ids` sum their finite weights.
-/// - Only rows referenced by `item_ids` are accessed via [`checked_csr_row`].
-/// - When `positive_only` is `false`, exact zero and negative scores are eligible and ranked
-///   deterministically with ascending-item-ID tie breaking (matching dense `x * W` scoring).
 #[allow(clippy::too_many_arguments)]
 pub fn recommend_from_items_csr(
     w_indptr: &[i64],
@@ -399,7 +340,7 @@ pub fn recommend_from_items_csr(
     active_mask: Option<&[bool]>,
     positive_only: bool,
 ) -> Result<(Vec<i32>, Vec<f32>)> {
-    validate_indptr_len(w_indptr, n_items, "w_indptr")?;
+    check_indptr_size(w_indptr, n_items, "w_indptr")?;
     if let Some(ws) = item_weights
         && ws.len() != item_ids.len()
     {
@@ -418,7 +359,7 @@ pub fn recommend_from_items_csr(
         )));
     }
 
-    let mut input_weights: AHashMap<i32, f64> = AHashMap::with_capacity(item_ids.len());
+    let mut input_map: AHashMap<i32, f64> = AHashMap::with_capacity(item_ids.len());
     match item_weights {
         None => {
             for &id in item_ids {
@@ -427,11 +368,11 @@ pub fn recommend_from_items_csr(
                         "item_id {id} out of bounds for n_items={n_items}"
                     )));
                 }
-                input_weights.entry(id).or_insert(1.0);
+                input_map.entry(id).or_insert(1.0);
             }
         }
         Some(ws) => {
-            for (&id, &w) in item_ids.iter().zip(ws.iter()) {
+            for (&id, &w) in item_ids.iter().zip(ws) {
                 if id < 0 || (id as usize) >= n_items {
                     return Err(Error::InvalidIndex(format!(
                         "item_id {id} out of bounds for n_items={n_items}"
@@ -442,94 +383,84 @@ pub fn recommend_from_items_csr(
                         "non-finite item weight {w} for item {id}"
                     )));
                 }
-                *input_weights.entry(id).or_insert(0.0) += w as f64;
+                *input_map.entry(id).or_insert(0.0) += w as f64;
             }
         }
     }
 
-    if n == 0 || n_items == 0 || input_weights.is_empty() {
+    if n == 0 || n_items == 0 || input_map.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Iterate in ascending item ID order for deterministic accumulation.
-    let mut unique_inputs: Vec<(i32, f64)> = input_weights.iter().map(|(&id, &w)| (id, w)).collect();
-    unique_inputs.sort_unstable_by_key(|&(id, _)| id);
+    let mut ordered_inputs: Vec<(i32, f64)> = input_map.iter().map(|(&id, &w)| (id, w)).collect();
+    ordered_inputs.sort_unstable_by_key(|&(id, _)| id);
 
-    let mut scores: AHashMap<i32, f64> = AHashMap::new();
-    for (item_id, x_i) in unique_inputs {
+    let mut acc: AHashMap<i32, f64> = AHashMap::new();
+    for (item_id, x_i) in ordered_inputs {
         let (cols, vals) = checked_csr_row(w_indptr, w_indices, w_data, item_id as usize, n_items)?;
         if x_i == 0.0 {
             continue;
         }
-        for (&col, &val) in cols.iter().zip(vals.iter()) {
-            *scores.entry(col).or_insert(0.0) += x_i * (val as f64);
+        for (&col, &val) in cols.iter().zip(vals) {
+            *acc.entry(col).or_insert(0.0) += x_i * val as f64;
         }
     }
 
-    let is_eligible = |id: i32| -> bool {
-        if exclude_input && input_weights.contains_key(&id) {
-            return false;
-        }
-        active_mask.is_none_or(|m| m[id as usize])
+    let eligible = |id: i32| -> bool {
+        !(exclude_input && input_map.contains_key(&id)) && active_mask.is_none_or(|m| m[id as usize])
     };
 
     let mut pos: Vec<(i32, f32)> = Vec::new();
     let mut neg: Vec<(i32, f32)> = Vec::new();
-    let mut touched_nonzero_or_nonfinite: AHashSet<i32> = AHashSet::new();
-    for (&id, &s) in &scores {
-        if !is_eligible(id) {
+    let mut non_zero_or_bad: AHashSet<i32> = AHashSet::new();
+
+    for (&id, &raw) in &acc {
+        if !eligible(id) {
             continue;
         }
-        let sf = s as f32;
-        if !sf.is_finite() {
-            touched_nonzero_or_nonfinite.insert(id);
-            continue;
-        }
-        if sf > 0.0 {
-            touched_nonzero_or_nonfinite.insert(id);
-            pos.push((id, sf));
-        } else if !positive_only && sf < 0.0 {
-            touched_nonzero_or_nonfinite.insert(id);
-            neg.push((id, sf));
+        let s = raw as f32;
+        if !s.is_finite() {
+            non_zero_or_bad.insert(id);
+        } else if s > 0.0 {
+            non_zero_or_bad.insert(id);
+            pos.push((id, s));
+        } else if !positive_only && s < 0.0 {
+            non_zero_or_bad.insert(id);
+            neg.push((id, s));
         }
     }
 
-    let mut result: Vec<(i32, f32)>;
     if positive_only || pos.len() >= n {
         if pos.len() > n {
             pos.select_nth_unstable_by(n - 1, cmp_score_desc);
             pos.truncate(n);
         }
         pos.sort_unstable_by(cmp_score_desc);
-        result = pos;
-    } else {
-        // Need zero-scored (untouched or cancelled) and possibly negative items to fill n.
-        pos.sort_unstable_by(cmp_score_desc);
-        result = pos;
-        let remaining = n - result.len();
-        let mut zeros_added = 0usize;
-        for idx in 0..n_items {
-            if zeros_added >= remaining {
-                break;
-            }
-            let id = idx as i32;
-            if is_eligible(id) && !touched_nonzero_or_nonfinite.contains(&id) {
-                result.push((id, 0.0));
-                zeros_added += 1;
-            }
-        }
-        if result.len() < n && !neg.is_empty() {
-            let need = n - result.len();
-            if neg.len() > need {
-                neg.select_nth_unstable_by(need - 1, cmp_score_desc);
-                neg.truncate(need);
-            }
-            neg.sort_unstable_by(cmp_score_desc);
-            result.extend(neg);
-        }
+        return Ok(pos.into_iter().unzip());
     }
 
-    Ok(result.into_iter().unzip())
+    pos.sort_unstable_by(cmp_score_desc);
+    let mut chosen = pos;
+    for idx in 0..n_items {
+        if chosen.len() >= n {
+            break;
+        }
+        let id = idx as i32;
+        if eligible(id) && !non_zero_or_bad.contains(&id) {
+            chosen.push((id, 0.0));
+        }
+    }
+    if chosen.len() < n && !neg.is_empty() {
+        let rem = n - chosen.len();
+        if neg.len() > rem {
+            neg.select_nth_unstable_by(rem - 1, cmp_score_desc);
+            neg.truncate(rem);
+        }
+        neg.sort_unstable_by(cmp_score_desc);
+        chosen.extend(neg);
+    }
+
+    Ok(chosen.into_iter().unzip())
 }
 
 #[cfg(test)]

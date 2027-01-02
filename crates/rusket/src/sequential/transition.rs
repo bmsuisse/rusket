@@ -1,84 +1,45 @@
-//! Pure-Rust multi-order transition next-item predictor with cold-start profiles.
-//!
-//! Combines:
-//! - Distance-decayed Markov transitions over the latest `window` items (`1 / distance^decay`).
-//! - Optional position-specific first-item anchor transitions `(position, first_item) -> next`.
-//! - Recurring item & user group eligibility filtering (`min_item_groups`, `min_user_groups`).
-//! - Context, global start, and popularity priors with deterministic tie-breaking.
-//! - Hierarchical recency-decayed cold-start backoff profiles (`2^(-(cutoff - ts) / half_life)`)
-//!   plus Reciprocal-Rank Fusion (RRF) secondary context boosts for empty prefixes (`[]`).
-//! - Active-catalog filtering at inference time.
-//! - Empirical sequence termination estimator (`predict_end_probability`) from length and
-//!   last-item hazard tables.
-//!
-//! Zero `unsafe` code; optional Rayon parallelism.
-
 use std::cmp::Ordering;
+use std::hash::Hash;
 
 use ahash::{AHashMap, AHashSet};
-
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
-
 #[cfg(feature = "serde")]
 use crate::math::serde_helpers::{serde_amap, serde_nested_amap, serde_opt_aset};
 
-/// A single recency-decayed cold-start backoff tier.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColdStartTier {
-    /// Minimum number of training observations required for a key to be retained.
     pub min_count: usize,
-    /// Map from composite key string to ranked top-K item IDs.
     #[cfg_attr(feature = "serde", serde(with = "serde_amap"))]
     pub rankings: AHashMap<String, Vec<usize>>,
 }
 
-/// A secondary cold-start profile blended via Reciprocal-Rank Fusion (RRF).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoostProfile {
-    /// RRF blend weight added as `weight / rank`.
     pub weight: f32,
-    /// Minimum number of training observations required for a key to be retained.
     pub min_count: usize,
-    /// Map from key string to ranked top-K item IDs.
     #[cfg_attr(feature = "serde", serde(with = "serde_amap"))]
     pub rankings: AHashMap<String, Vec<usize>>,
 }
 
-/// Configuration and trainer for [`NextItemTransitionModel`].
 #[derive(Debug, Clone)]
 pub struct NextItemTransition {
-    /// Look-back window length for Markov transitions (default `4`).
     pub window: usize,
-    /// Distance decay exponent `p` in `1 / distance^p` (default `1.0`).
     pub distance_decay: f32,
-    /// Weight for `(position, first_item) -> next` anchor transitions (default `0.0`).
     pub first_item_weight: f32,
-    /// Number of positions after position 0 where first-item anchors apply (default `3`).
     pub anchor_positions: usize,
-    /// Weight on user start-item distribution prior (default `0.50`).
     pub user_weight: f32,
-    /// Weight on user full-history purchase-share lift over transition candidates (default `0.0`).
-    ///
-    /// Only populated in the fitted model when `user_purchase_weight > 0.0`.
     pub user_purchase_weight: f32,
-    /// Weight on context start-item distribution prior (default `0.20`).
     pub context_weight: f32,
-    /// Weight on global start-item distribution prior (default `0.05`).
     pub start_weight: f32,
-    /// Weight on global item popularity prior (default `0.01`).
     pub popularity_weight: f32,
-    /// Minimum distinct groups an item must appear in to be eligible (default `1`).
     pub min_item_groups: usize,
-    /// Minimum distinct groups a user must appear in to be eligible (default `1`).
     pub min_user_groups: usize,
-    /// Recency half-life for cold-start profile decay in the same units as timestamps (default `90.0`).
     pub recency_half_life: f64,
-    /// Maximum items stored per cold-start profile key and per context prior cache (default `20`).
     pub profile_top_k: usize,
 }
 
@@ -103,90 +64,75 @@ impl Default for NextItemTransition {
 }
 
 impl NextItemTransition {
-    /// Create a new [`NextItemTransition`] trainer with default parameters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the look-back transition window.
     pub fn with_window(mut self, window: usize) -> Self {
         self.window = window.max(1);
         self
     }
 
-    /// Set the distance decay exponent `p` in `1 / distance^p`.
     pub fn with_distance_decay(mut self, decay: f32) -> Self {
         self.distance_decay = decay;
         self
     }
 
-    /// Set the first-item anchor transition weight.
     pub fn with_first_item_weight(mut self, weight: f32) -> Self {
         self.first_item_weight = weight;
         self
     }
 
-    /// Set the number of follow-up positions covered by first-item anchors.
     pub fn with_anchor_positions(mut self, positions: usize) -> Self {
         self.anchor_positions = positions;
         self
     }
 
-    /// Set the user start-item prior weight.
     pub fn with_user_weight(mut self, weight: f32) -> Self {
         self.user_weight = weight;
         self
     }
 
-    /// Set the user full-history purchase-share lift weight.
     pub fn with_user_purchase_weight(mut self, weight: f32) -> Self {
         self.user_purchase_weight = weight;
         self
     }
 
-    /// Set the context start-item prior weight.
     pub fn with_context_weight(mut self, weight: f32) -> Self {
         self.context_weight = weight;
         self
     }
 
-    /// Set the global start-item prior weight.
     pub fn with_start_weight(mut self, weight: f32) -> Self {
         self.start_weight = weight;
         self
     }
 
-    /// Set the global popularity prior weight.
     pub fn with_popularity_weight(mut self, weight: f32) -> Self {
         self.popularity_weight = weight;
         self
     }
 
-    /// Set the minimum distinct groups required for an item to be eligible.
     pub fn with_min_item_groups(mut self, min_groups: usize) -> Self {
         self.min_item_groups = min_groups.max(1);
         self
     }
 
-    /// Set the minimum distinct groups required for a user to be eligible.
     pub fn with_min_user_groups(mut self, min_groups: usize) -> Self {
         self.min_user_groups = min_groups.max(1);
         self
     }
 
-    /// Set the recency decay half-life (same units as `timestamps`, e.g. days).
     pub fn with_recency_half_life(mut self, half_life: f64) -> Self {
         self.recency_half_life = half_life;
         self
     }
 
-    /// Set the maximum number of items cached per cold-start profile key.
     pub fn with_profile_top_k(mut self, top_k: usize) -> Self {
         self.profile_top_k = top_k.max(1);
         self
     }
 
-    /// Fit a [`NextItemTransitionModel`] from 0-based item sequences and optional metadata.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn fit(
         &self,
@@ -208,35 +154,33 @@ impl NextItemTransition {
                 "user_purchase_weight must be finite and >= 0".into(),
             ));
         }
-        let check_len = |len: usize, name: &str| -> Result<()> {
-            if len != sequences.len() {
+        let n_seq = sequences.len();
+        for (opt_len, name) in [
+            (users.map(<[usize]>::len), "users"),
+            (contexts.map(<[usize]>::len), "contexts"),
+            (groups.map(<[usize]>::len), "groups"),
+            (timestamps.map(<[f64]>::len), "timestamps"),
+        ] {
+            if opt_len.is_some_and(|l| l != n_seq) {
                 return Err(Error::InvalidShape(format!(
                     "{name} length must match sequences length"
                 )));
             }
-            Ok(())
-        };
-        if let Some(u) = users {
-            check_len(u.len(), "users")?;
-        }
-        if let Some(c) = contexts {
-            check_len(c.len(), "contexts")?;
-        }
-        if let Some(g) = groups {
-            check_len(g.len(), "groups")?;
-        }
-        if let Some(ts) = timestamps {
-            check_len(ts.len(), "timestamps")?;
         }
 
-        // Determine eligible items based on min_item_groups.
         let mut item_groups: AHashMap<usize, AHashSet<usize>> = AHashMap::new();
-        for (s_idx, seq) in sequences.iter().enumerate() {
-            let gid = groups.and_then(|g| g.get(s_idx).copied()).unwrap_or(s_idx);
+        let mut user_groups: AHashMap<usize, AHashSet<usize>> = AHashMap::new();
+        for (sid, seq) in sequences.iter().enumerate() {
+            let gid = groups.and_then(|g| g.get(sid).copied()).unwrap_or(sid);
             for &it in seq {
                 if it < n_items {
                     item_groups.entry(it).or_default().insert(gid);
                 }
+            }
+            if let Some(u) = users.and_then(|us| us.get(sid).copied())
+                && u > 0
+            {
+                user_groups.entry(u).or_default().insert(gid);
             }
         }
         let eligible_set: AHashSet<usize> = item_groups
@@ -246,69 +190,63 @@ impl NextItemTransition {
         let mut eligible_items: Vec<usize> = eligible_set.iter().copied().collect();
         eligible_items.sort_unstable();
 
-        // Determine eligible users based on min_user_groups.
-        let mut user_groups: AHashMap<usize, AHashSet<usize>> = AHashMap::new();
-        if let Some(us) = users {
-            for (s_idx, &u) in us.iter().enumerate() {
-                if u > 0 {
-                    let gid = groups.and_then(|g| g.get(s_idx).copied()).unwrap_or(s_idx);
-                    user_groups.entry(u).or_default().insert(gid);
-                }
-            }
-        }
         let eligible_users: AHashSet<usize> = user_groups
             .into_iter()
             .filter_map(|(u, gs)| (gs.len() >= self.min_user_groups).then_some(u))
             .collect();
 
         let mut starts: AHashMap<usize, f32> = AHashMap::new();
-        let mut context_starts: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
+        let mut ctx_starts: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
         let mut user_starts: AHashMap<(usize, usize), AHashMap<usize, f32>> = AHashMap::new();
         let mut user_purchases: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
         let mut popularity: AHashMap<usize, f32> = AHashMap::new();
-        let mut trans_raw: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
-        let mut first_raw: AHashMap<(usize, usize), AHashMap<usize, f32>> = AHashMap::new();
+        let mut raw_trans: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
+        let mut raw_first: AHashMap<(usize, usize), AHashMap<usize, f32>> = AHashMap::new();
 
-        // Termination hazard statistics.
         let mut reached_by_len: Vec<u64> = Vec::new();
         let mut ended_by_len: Vec<u64> = Vec::new();
         let mut ctx_reached_by_len: AHashMap<usize, Vec<u64>> = AHashMap::new();
         let mut ctx_ended_by_len: AHashMap<usize, Vec<u64>> = AHashMap::new();
         let mut seen_item: AHashMap<usize, u64> = AHashMap::new();
         let mut ended_after_item: AHashMap<usize, u64> = AHashMap::new();
-        let mut total_sequences: u64 = 0;
-        let mut total_items: u64 = 0;
+        let mut total_sequences = 0u64;
+        let mut total_items = 0u64;
 
-        for (s_idx, seq) in sequences.iter().enumerate() {
+        for (sid, seq) in sequences.iter().enumerate() {
             if seq.is_empty() {
                 continue;
             }
-            let ctx = contexts.and_then(|c| c.get(s_idx).copied()).unwrap_or(0);
-            let user = users.and_then(|u| u.get(s_idx).copied()).unwrap_or(0);
+            let ctx = contexts.and_then(|c| c.get(sid).copied()).unwrap_or(0);
+            let user = users.and_then(|u| u.get(sid).copied()).unwrap_or(0);
+            let user_ok = user > 0 && eligible_users.contains(&user);
             let first = seq[0];
+            let first_ok = eligible_set.contains(&first);
 
-            // Record start priors.
-            if eligible_set.contains(&first) {
+            if first_ok {
                 *starts.entry(first).or_insert(0.0) += 1.0;
-                *context_starts.entry(ctx).or_default().entry(first).or_insert(0.0) += 1.0;
-                if user > 0 && eligible_users.contains(&user) {
+                *ctx_starts.entry(ctx).or_default().entry(first).or_insert(0.0) += 1.0;
+                if user_ok {
                     *user_starts.entry((user, ctx)).or_default().entry(first).or_insert(0.0) += 1.0;
                 }
             }
 
-            // Record popularity & transitions.
+            let final_len = seq.len();
+            if reached_by_len.len() <= final_len {
+                reached_by_len.resize(final_len + 1, 0);
+                ended_by_len.resize(final_len + 1, 0);
+            }
+            let cr = ctx_reached_by_len.entry(ctx).or_default();
+            if cr.len() <= final_len {
+                cr.resize(final_len + 1, 0);
+            }
+            let ce = ctx_ended_by_len.entry(ctx).or_default();
+            if ce.len() <= final_len {
+                ce.resize(final_len + 1, 0);
+            }
+
             for (pos, &target) in seq.iter().enumerate() {
                 let len = pos + 1;
-                if reached_by_len.len() <= len {
-                    reached_by_len.resize(len + 1, 0);
-                    ended_by_len.resize(len + 1, 0);
-                }
                 reached_by_len[len] += 1;
-                let cr = ctx_reached_by_len.entry(ctx).or_default();
-                if cr.len() <= len {
-                    cr.resize(len + 1, 0);
-                    ctx_ended_by_len.entry(ctx).or_default().resize(len + 1, 0);
-                }
                 cr[len] += 1;
                 if target < n_items {
                     *seen_item.entry(target).or_insert(0) += 1;
@@ -318,39 +256,24 @@ impl NextItemTransition {
                 if !eligible_set.contains(&target) {
                     continue;
                 }
-                if self.user_purchase_weight > 0.0 && user > 0 && eligible_users.contains(&user) {
+                if self.user_purchase_weight > 0.0 && user_ok {
                     *user_purchases.entry(user).or_default().entry(target).or_insert(0.0) += 1.0;
                 }
                 *popularity.entry(target).or_insert(0.0) += 1.0;
-                let win_start = pos.saturating_sub(self.window);
-                for (dist_idx, &prev) in seq[win_start..pos].iter().rev().enumerate() {
+
+                let win_lo = pos.saturating_sub(self.window);
+                for (d_idx, &prev) in seq[win_lo..pos].iter().rev().enumerate() {
                     if eligible_set.contains(&prev) {
-                        let dist = (dist_idx + 1) as f32;
-                        let w = 1.0 / dist.powf(self.distance_decay);
-                        *trans_raw.entry(prev).or_default().entry(target).or_insert(0.0) += w;
+                        let w = 1.0 / ((d_idx + 1) as f32).powf(self.distance_decay);
+                        *raw_trans.entry(prev).or_default().entry(target).or_insert(0.0) += w;
                     }
                 }
-                if self.first_item_weight > 0.0
-                    && pos >= 1
-                    && pos <= self.anchor_positions
-                    && eligible_set.contains(&first)
-                {
-                    *first_raw.entry((pos, first)).or_default().entry(target).or_insert(0.0) += 1.0;
+                if self.first_item_weight > 0.0 && pos >= 1 && pos <= self.anchor_positions && first_ok {
+                    *raw_first.entry((pos, first)).or_default().entry(target).or_insert(0.0) += 1.0;
                 }
             }
 
-            // Record sequence termination at seq.len().
-            let final_len = seq.len();
-            if ended_by_len.len() <= final_len {
-                reached_by_len.resize(final_len + 1, 0);
-                ended_by_len.resize(final_len + 1, 0);
-            }
             ended_by_len[final_len] += 1;
-            let ce = ctx_ended_by_len.entry(ctx).or_default();
-            if ce.len() <= final_len {
-                ce.resize(final_len + 1, 0);
-                ctx_reached_by_len.entry(ctx).or_default().resize(final_len + 1, 0);
-            }
             ce[final_len] += 1;
             if let Some(&last) = seq.last()
                 && last < n_items
@@ -360,113 +283,98 @@ impl NextItemTransition {
             total_sequences += 1;
         }
 
-        // Convert raw transition maps into sorted compact Vecs + totals.
-        let (transitions, transition_totals) = sort_pairs_with_totals(trans_raw);
-        let (first_links, first_link_totals) = sort_pairs_with_totals(first_raw);
+        let (transitions, transition_totals) = finalize_weighted_lists(raw_trans);
+        let (first_links, first_link_totals) = finalize_weighted_lists(raw_first);
 
-        // Precompute context priors (weighted start + context_start + popularity).
-        let starts_total: f32 = starts.values().sum();
-        let pop_total: f32 = popularity.values().sum();
-        let mut context_priors: AHashMap<usize, AHashMap<usize, f32>> = AHashMap::new();
-        let mut context_prior_top: AHashMap<usize, Vec<(usize, f32)>> = AHashMap::new();
-
-        let mut all_ctxs: Vec<usize> = context_starts.keys().copied().collect();
+        let starts_sum: f32 = starts.values().sum();
+        let pop_sum: f32 = popularity.values().sum();
+        let mut all_ctxs: Vec<usize> = ctx_starts.keys().copied().collect();
         if !all_ctxs.contains(&0) {
             all_ctxs.push(0);
         }
         all_ctxs.sort_unstable();
 
+        let mut context_priors = AHashMap::with_capacity(all_ctxs.len());
+        let mut context_prior_top = AHashMap::with_capacity(all_ctxs.len());
         for ctx in all_ctxs {
-            let mut map: AHashMap<usize, f32> = AHashMap::new();
-            if let Some(cs) = context_starts.get(&ctx) {
-                let cs_tot: f32 = cs.values().sum();
-                if cs_tot > 0.0 {
+            let mut blended: AHashMap<usize, f32> = AHashMap::new();
+            if let Some(cs) = ctx_starts.get(&ctx) {
+                let cs_sum: f32 = cs.values().sum();
+                if cs_sum > 0.0 {
                     for (&it, &c) in cs {
-                        *map.entry(it).or_insert(0.0) += self.context_weight * c / cs_tot;
+                        *blended.entry(it).or_insert(0.0) += self.context_weight * c / cs_sum;
                     }
                 }
             }
-            if starts_total > 0.0 {
+            if starts_sum > 0.0 {
                 for (&it, &c) in &starts {
-                    *map.entry(it).or_insert(0.0) += self.start_weight * c / starts_total;
+                    *blended.entry(it).or_insert(0.0) += self.start_weight * c / starts_sum;
                 }
             }
-            if pop_total > 0.0 {
+            if pop_sum > 0.0 {
                 for (&it, &c) in &popularity {
-                    *map.entry(it).or_insert(0.0) += self.popularity_weight * c / pop_total;
+                    *blended.entry(it).or_insert(0.0) += self.popularity_weight * c / pop_sum;
                 }
             }
-            let mut top: Vec<(usize, f32)> = map.iter().map(|(&i, &s)| (i, s)).collect();
-            top.sort_unstable_by(cmp_pair_desc);
-            context_priors.insert(ctx, map);
+            let mut top: Vec<(usize, f32)> = blended.iter().map(|(&i, &s)| (i, s)).collect();
+            top.sort_unstable_by(cmp_score_desc_usize);
+            context_priors.insert(ctx, blended);
             context_prior_top.insert(ctx, top);
         }
 
-        // Normalize user start and full-history purchase counts into sorted distributions.
-        let user_prior_dist = normalize_dist(user_starts);
-        let user_purchase_dist = normalize_dist(user_purchases);
+        let user_prior_dist = normalize_distributions(user_starts);
+        let user_purchase_dist = normalize_distributions(user_purchases);
 
-        // Build recency-decayed cold-start backoff tiers.
-        let cutoff_ts = timestamps.and_then(|ts| {
-            ts.iter()
-                .copied()
-                .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))))
-        });
+        let cutoff = timestamps.and_then(|ts| ts.iter().copied().reduce(f64::max));
         let half_life = self.recency_half_life.max(1e-9);
-
-        let recency_weight = |s_idx: usize| -> f64 {
-            match (timestamps, cutoff_ts) {
-                (Some(ts), Some(cut)) => {
-                    let age = (cut - ts[s_idx]).max(0.0);
-                    2.0f64.powf(-age / half_life)
-                }
+        let recency = |sid: usize| -> f64 {
+            match (timestamps, cutoff) {
+                (Some(ts), Some(cut)) => 2.0f64.powf(-(cut - ts[sid]).max(0.0) / half_life),
                 _ => 1.0,
             }
         };
 
-        let mut built_tiers: Vec<ColdStartTier> = Vec::new();
+        let mut built_tiers = Vec::new();
         if let Some(tiers) = profile_tiers {
             for (min_count, keys) in tiers {
-                if keys.len() != sequences.len() {
+                if keys.len() != n_seq {
                     return Err(Error::InvalidShape(
                         "profile_tier keys length must match sequences length".into(),
                     ));
                 }
-                let rankings = build_recency_rankings(
-                    sequences,
-                    keys,
-                    &eligible_set,
-                    *min_count,
-                    self.profile_top_k,
-                    &recency_weight,
-                );
                 built_tiers.push(ColdStartTier {
                     min_count: *min_count,
-                    rankings,
+                    rankings: rank_cold_start_keys(
+                        sequences,
+                        keys,
+                        &eligible_set,
+                        *min_count,
+                        self.profile_top_k,
+                        &recency,
+                    ),
                 });
             }
         }
 
-        let mut built_boosts: Vec<BoostProfile> = Vec::new();
+        let mut built_boosts = Vec::new();
         if let Some(boosts) = boost_profiles {
             for (weight, min_count, keys) in boosts {
-                if keys.len() != sequences.len() {
+                if keys.len() != n_seq {
                     return Err(Error::InvalidShape(
                         "boost_profile keys length must match sequences length".into(),
                     ));
                 }
-                let rankings = build_recency_rankings(
-                    sequences,
-                    keys,
-                    &eligible_set,
-                    *min_count,
-                    self.profile_top_k,
-                    &recency_weight,
-                );
                 built_boosts.push(BoostProfile {
                     weight: *weight,
                     min_count: *min_count,
-                    rankings,
+                    rankings: rank_cold_start_keys(
+                        sequences,
+                        keys,
+                        &eligible_set,
+                        *min_count,
+                        self.profile_top_k,
+                        &recency,
+                    ),
                 });
             }
         }
@@ -503,81 +411,88 @@ impl NextItemTransition {
     }
 }
 
-fn build_recency_rankings(
+fn rank_cold_start_keys(
     sequences: &[Vec<usize>],
     keys: &[Option<String>],
-    eligible_set: &AHashSet<usize>,
+    eligible: &AHashSet<usize>,
     min_count: usize,
     top_k: usize,
-    recency_weight: &dyn Fn(usize) -> f64,
+    recency: &dyn Fn(usize) -> f64,
 ) -> AHashMap<String, Vec<usize>> {
-    let mut counts: AHashMap<&str, usize> = AHashMap::new();
-    let mut weighted: AHashMap<&str, AHashMap<usize, f64>> = AHashMap::new();
-    for (s_idx, seq) in sequences.iter().enumerate() {
-        if seq.is_empty() {
+    let mut obs: AHashMap<&str, usize> = AHashMap::new();
+    let mut scores: AHashMap<&str, AHashMap<usize, f64>> = AHashMap::new();
+    for (sid, seq) in sequences.iter().enumerate() {
+        let Some(&first) = seq.first() else {
+            continue;
+        };
+        if !eligible.contains(&first) {
             continue;
         }
-        let target = seq[0];
-        if !eligible_set.contains(&target) {
-            continue;
-        }
-        if let Some(Some(key)) = keys.get(s_idx) {
-            *counts.entry(key.as_str()).or_insert(0) += 1;
-            let w = recency_weight(s_idx);
-            *weighted.entry(key.as_str()).or_default().entry(target).or_insert(0.0) += w;
+        if let Some(Some(key)) = keys.get(sid) {
+            *obs.entry(key.as_str()).or_insert(0) += 1;
+            *scores.entry(key.as_str()).or_default().entry(first).or_insert(0.0) += recency(sid);
         }
     }
+
     let mut out = AHashMap::new();
-    for (key, total) in counts {
-        if total < min_count {
+    for (key, n) in obs {
+        if n < min_count {
             continue;
         }
-        if let Some(w_map) = weighted.remove(key) {
-            let mut items: Vec<(usize, f64)> = w_map.into_iter().collect();
-            items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            items.truncate(top_k);
-            out.insert(key.to_owned(), items.into_iter().map(|(i, _)| i).collect());
+        if let Some(item_scores) = scores.remove(key) {
+            let mut ranked: Vec<(usize, f64)> = item_scores.into_iter().collect();
+            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(top_k);
+            out.insert(key.to_owned(), ranked.into_iter().map(|(i, _)| i).collect());
         }
     }
     out
 }
 
-type PairMap<K> = AHashMap<K, Vec<(usize, f32)>>;
+type WeightedLists<K> = AHashMap<K, Vec<(usize, f32)>>;
 
-fn sort_pairs_with_totals<K: Eq + std::hash::Hash + Copy>(
+fn finalize_weighted_lists<K: Eq + Hash + Copy>(
     raw: AHashMap<K, AHashMap<usize, f32>>,
-) -> (PairMap<K>, AHashMap<K, f32>) {
-    let mut entries = AHashMap::with_capacity(raw.len());
+) -> (WeightedLists<K>, AHashMap<K, f32>) {
+    let mut lists = AHashMap::with_capacity(raw.len());
     let mut totals = AHashMap::with_capacity(raw.len());
-    for (key, targets) in raw {
-        let total: f32 = targets.values().sum();
-        let mut vec: Vec<(usize, f32)> = targets.into_iter().collect();
-        vec.sort_unstable_by(cmp_pair_desc);
-        totals.insert(key, total);
-        entries.insert(key, vec);
+    for (k, map) in raw {
+        let tot: f32 = map.values().sum();
+        let mut pairs: Vec<(usize, f32)> = map.into_iter().collect();
+        pairs.sort_unstable_by(cmp_score_desc_usize);
+        totals.insert(k, tot);
+        lists.insert(k, pairs);
     }
-    (entries, totals)
+    (lists, totals)
 }
 
-fn normalize_dist<K: Eq + std::hash::Hash>(raw: AHashMap<K, AHashMap<usize, f32>>) -> AHashMap<K, Vec<(usize, f32)>> {
+fn normalize_distributions<K: Eq + Hash>(raw: AHashMap<K, AHashMap<usize, f32>>) -> WeightedLists<K> {
     let mut out = AHashMap::with_capacity(raw.len());
-    for (key, counts) in raw {
-        let tot: f32 = counts.values().sum();
-        if tot > 0.0 {
-            let mut vec: Vec<(usize, f32)> = counts.into_iter().map(|(i, c)| (i, c / tot)).collect();
-            vec.sort_unstable_by(cmp_pair_desc);
-            out.insert(key, vec);
+    for (k, counts) in raw {
+        let sum: f32 = counts.values().sum();
+        if sum > 0.0 {
+            let mut dist: Vec<(usize, f32)> = counts.into_iter().map(|(i, c)| (i, c / sum)).collect();
+            dist.sort_unstable_by(cmp_score_desc_usize);
+            out.insert(k, dist);
         }
     }
     out
 }
 
 #[inline]
-fn cmp_pair_desc(a: &(usize, f32), b: &(usize, f32)) -> Ordering {
+fn cmp_score_desc_usize(a: &(usize, f32), b: &(usize, f32)) -> Ordering {
     b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
-/// Fitted pure-Rust multi-order transition next-item recommender.
+fn select_top_k_usize(mut items: Vec<(usize, f32)>, k: usize) -> Vec<(usize, f32)> {
+    if items.len() > k {
+        items.select_nth_unstable_by(k - 1, cmp_score_desc_usize);
+        items.truncate(k);
+    }
+    items.sort_unstable_by(cmp_score_desc_usize);
+    items
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NextItemTransitionModel {
@@ -625,10 +540,95 @@ pub struct NextItemTransitionModel {
 }
 
 impl NextItemTransitionModel {
-    /// Recommend top-`k` `(item_id, score)` pairs for a single prefix.
-    ///
-    /// When `prefix` is empty and cold-start `profile_tiers` were fitted, uses hierarchical
-    /// recency-decayed backoff followed by RRF `boost_profiles`.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.window == 0 {
+            return Err("NextItemTransitionModel window must be > 0".into());
+        }
+        if self.reached_by_len.len() != self.ended_by_len.len() {
+            return Err("NextItemTransitionModel length hazard table mismatch".into());
+        }
+        if self.ctx_reached_by_len.len() != self.ctx_ended_by_len.len() {
+            return Err("NextItemTransitionModel context hazard map key count mismatch".into());
+        }
+        for (&ctx, reached) in &self.ctx_reached_by_len {
+            let ended = self
+                .ctx_ended_by_len
+                .get(&ctx)
+                .ok_or_else(|| format!("NextItemTransitionModel missing ctx_ended_by_len for context {ctx}"))?;
+            if reached.len() != ended.len() {
+                return Err(format!("NextItemTransitionModel context {ctx} hazard length mismatch"));
+            }
+        }
+        if !self.distance_decay.is_finite() || !self.first_item_weight.is_finite() || !self.user_weight.is_finite() {
+            return Err("NextItemTransitionModel contains non-finite hyperparameters".into());
+        }
+        if !self.user_purchase_weight.is_finite() || self.user_purchase_weight < 0.0 {
+            return Err("NextItemTransitionModel user_purchase_weight must be finite and >= 0".into());
+        }
+
+        let check_pairs = |pairs: &[(usize, f32)], non_neg: bool, label: &str| -> std::result::Result<(), String> {
+            for &(dst, w) in pairs {
+                if dst >= self.n_items || !w.is_finite() || (non_neg && w < 0.0) {
+                    return Err(format!("invalid {label} ({dst}, {w})"));
+                }
+            }
+            Ok(())
+        };
+        let check_rankings = |rankings: &AHashMap<String, Vec<usize>>, kind: &str| -> std::result::Result<(), String> {
+            for (key, items) in rankings {
+                if items.iter().any(|&it| it >= self.n_items) {
+                    return Err(format!("{kind} key {key:?} contains out-of-bounds item"));
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(&bad) = self.eligible_items.iter().find(|&&it| it >= self.n_items) {
+            return Err(format!(
+                "NextItemTransitionModel eligible item {bad} out of bounds for n_items={}",
+                self.n_items
+            ));
+        }
+        for (&src, targets) in &self.transitions {
+            if src >= self.n_items {
+                return Err(format!("transition source item {src} out of bounds"));
+            }
+            check_pairs(targets, false, "transition target")?;
+        }
+        for (&(pos, first), targets) in &self.first_links {
+            if pos == 0 || pos > self.anchor_positions || first >= self.n_items {
+                return Err("first_links key item out of bounds".into());
+            }
+            check_pairs(targets, false, "first_link target")?;
+        }
+        for (&ctx, entries) in &self.context_prior_top {
+            check_pairs(entries, false, &format!("context_prior_top entry for ctx={ctx}:"))?;
+        }
+        for (&ctx, priors) in &self.context_priors {
+            for (&dst, &w) in priors {
+                if dst >= self.n_items || !w.is_finite() {
+                    return Err(format!("invalid context_priors entry for ctx={ctx}: ({dst}, {w})"));
+                }
+            }
+        }
+        for (&(u, ctx), entries) in &self.user_prior_dist {
+            check_pairs(entries, false, &format!("user_prior_dist entry for ({u}, {ctx}):"))?;
+        }
+        for (&u, entries) in &self.user_purchase_dist {
+            check_pairs(entries, true, &format!("user_purchase_dist entry for u={u}:"))?;
+        }
+        for tier in &self.profile_tiers {
+            check_rankings(&tier.rankings, "profile tier")?;
+        }
+        for bp in &self.boost_profiles {
+            if !bp.weight.is_finite() {
+                return Err(format!("boost profile has non-finite weight {}", bp.weight));
+            }
+            check_rankings(&bp.rankings, "boost profile")?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn recommend(
         &self,
@@ -645,73 +645,54 @@ impl NextItemTransitionModel {
             return Vec::new();
         }
         let active = active_items.or(self.active_items.as_ref());
-
-        // Position-0 cold-start path using tiered profiles + RRF boosts (with prior backfill).
         if prefix.is_empty() && (!self.profile_tiers.is_empty() || !self.boost_profiles.is_empty()) {
             return self.recommend_cold_start(context, profile_keys, boost_keys, k, active);
         }
 
-        let seen: Option<AHashSet<usize>> = if exclude_seen {
-            Some(prefix.iter().copied().collect())
-        } else {
-            None
-        };
-        let is_allowed = |it: usize| -> bool {
-            if let Some(act) = active
-                && !act.contains(&it)
-            {
-                return false;
-            }
-            if let Some(s) = seen.as_ref()
-                && s.contains(&it)
-            {
-                return false;
-            }
-            true
+        let seen: Option<AHashSet<usize>> = exclude_seen.then(|| prefix.iter().copied().collect());
+        let allowed = |it: usize| -> bool {
+            !active.is_some_and(|act| !act.contains(&it)) && !seen.as_ref().is_some_and(|s| s.contains(&it))
         };
 
         let mut scores: AHashMap<usize, f32> = AHashMap::new();
 
-        // Multi-order distance-decayed Markov transitions.
-        let win_start = prefix.len().saturating_sub(self.window);
-        for (dist_idx, &prev) in prefix[win_start..].iter().rev().enumerate() {
+        let win_lo = prefix.len().saturating_sub(self.window);
+        for (d_idx, &prev) in prefix[win_lo..].iter().rev().enumerate() {
             if let (Some(targets), Some(&tot)) = (self.transitions.get(&prev), self.transition_totals.get(&prev))
                 && tot > 0.0
             {
-                let scale = 1.0 / ((dist_idx + 1) as f32).powf(self.distance_decay) / tot;
-                for &(sku, cnt) in targets {
-                    if is_allowed(sku) {
-                        *scores.entry(sku).or_insert(0.0) += cnt * scale;
+                let scale = 1.0 / ((d_idx + 1) as f32).powf(self.distance_decay) / tot;
+                for &(dst, w) in targets {
+                    if allowed(dst) {
+                        *scores.entry(dst).or_insert(0.0) += w * scale;
                     }
                 }
             }
         }
 
-        // First-item anchor transition boost.
         let pos = prefix.len();
-        if self.first_item_weight > 0.0 && pos >= 1 && pos <= self.anchor_positions {
-            let first = prefix[0];
-            if let (Some(targets), Some(&tot)) = (
-                self.first_links.get(&(pos, first)),
-                self.first_link_totals.get(&(pos, first)),
-            ) && tot > 0.0
-            {
-                let scale = self.first_item_weight / tot;
-                for &(sku, cnt) in targets {
-                    if is_allowed(sku) {
-                        *scores.entry(sku).or_insert(0.0) += cnt * scale;
-                    }
+        if self.first_item_weight > 0.0
+            && pos >= 1
+            && pos <= self.anchor_positions
+            && let (Some(targets), Some(&tot)) = (
+                self.first_links.get(&(pos, prefix[0])),
+                self.first_link_totals.get(&(pos, prefix[0])),
+            )
+            && tot > 0.0
+        {
+            let scale = self.first_item_weight / tot;
+            for &(dst, w) in targets {
+                if allowed(dst) {
+                    *scores.entry(dst).or_insert(0.0) += w * scale;
                 }
             }
         }
 
-        // User purchase-share lift on existing transition candidates (non-empty prefix only),
-        // skipping user_prior_dist on that path; otherwise fall back to user_prior_dist.
         if !prefix.is_empty() && !scores.is_empty() && user > 0 && self.user_purchase_weight > 0.0 {
             if let Some(dist) = self.user_purchase_dist.get(&user) {
-                for &(sku, share) in dist {
-                    if let Some(s) = scores.get_mut(&sku) {
-                        *s += self.user_purchase_weight * share;
+                for &(dst, share) in dist {
+                    if let Some(cur) = scores.get_mut(&dst) {
+                        *cur += self.user_purchase_weight * share;
                     }
                 }
             }
@@ -719,33 +700,32 @@ impl NextItemTransitionModel {
             && self.user_weight > 0.0
             && let Some(dist) = self.user_prior_dist.get(&(user, context))
         {
-            for &(sku, prob) in dist {
-                if is_allowed(sku) {
-                    *scores.entry(sku).or_insert(0.0) += self.user_weight * prob;
+            for &(dst, prob) in dist {
+                if allowed(dst) {
+                    *scores.entry(dst).or_insert(0.0) += self.user_weight * prob;
                 }
             }
         }
 
-        // Context + global start + popularity prior (fall back to context 0 if unseen).
         let prior_ctx = if self.context_priors.contains_key(&context) {
             context
         } else {
             0
         };
         if let Some(prior_map) = self.context_priors.get(&prior_ctx) {
-            for (&sku, s) in &mut scores {
-                if let Some(&p) = prior_map.get(&sku) {
-                    *s += p;
+            for (&dst, sc) in &mut scores {
+                if let Some(&p) = prior_map.get(&dst) {
+                    *sc += p;
                 }
             }
         }
         if let Some(prior_top) = self.context_prior_top.get(&prior_ctx) {
             let mut added = 0usize;
-            for &(sku, p) in prior_top {
-                if !is_allowed(sku) {
+            for &(dst, p) in prior_top {
+                if !allowed(dst) {
                     continue;
                 }
-                scores.entry(sku).or_insert(p);
+                scores.entry(dst).or_insert(p);
                 added += 1;
                 if added >= k {
                     break;
@@ -753,13 +733,8 @@ impl NextItemTransitionModel {
             }
         }
 
-        let mut ranked: Vec<(usize, f32)> = scores.into_iter().filter(|&(_, s)| s.is_finite()).collect();
-        if ranked.len() > k {
-            ranked.select_nth_unstable_by(k - 1, cmp_pair_desc);
-            ranked.truncate(k);
-        }
-        ranked.sort_unstable_by(cmp_pair_desc);
-        ranked
+        let finite: Vec<(usize, f32)> = scores.into_iter().filter(|&(_, s)| s.is_finite()).collect();
+        select_top_k_usize(finite, k)
     }
 
     fn recommend_cold_start(
@@ -770,52 +745,45 @@ impl NextItemTransitionModel {
         k: usize,
         active: Option<&AHashSet<usize>>,
     ) -> Vec<(usize, f32)> {
-        let mut ranking: Vec<usize> = Vec::new();
+        let mut ordered: Vec<usize> = Vec::new();
         let mut seen: AHashSet<usize> = AHashSet::new();
 
-        for (tier_idx, tier) in self.profile_tiers.iter().enumerate() {
-            if let Some(Some(key)) = profile_keys.get(tier_idx)
+        for (idx, tier) in self.profile_tiers.iter().enumerate() {
+            if let Some(Some(key)) = profile_keys.get(idx)
                 && let Some(items) = tier.rankings.get(*key)
             {
                 for &it in items {
-                    if let Some(act) = active
-                        && !act.contains(&it)
-                    {
-                        continue;
-                    }
-                    if seen.insert(it) {
-                        ranking.push(it);
+                    if !active.is_some_and(|act| !act.contains(&it)) && seen.insert(it) {
+                        ordered.push(it);
                     }
                 }
             }
         }
 
-        let mut scores: AHashMap<usize, f32> = AHashMap::with_capacity(ranking.len());
-        for (rank_idx, &it) in ranking.iter().enumerate() {
-            scores.insert(it, 1.0 / ((rank_idx + 1) as f32));
-        }
+        let mut scores: AHashMap<usize, f32> = ordered
+            .iter()
+            .enumerate()
+            .map(|(r, &it)| (it, 1.0 / (r + 1) as f32))
+            .collect();
 
-        for (boost_idx, boost) in self.boost_profiles.iter().enumerate() {
+        for (idx, boost) in self.boost_profiles.iter().enumerate() {
             if boost.weight <= 0.0 {
                 continue;
             }
-            if let Some(Some(key)) = boost_keys.get(boost_idx)
+            if let Some(Some(key)) = boost_keys.get(idx)
                 && let Some(items) = boost.rankings.get(*key)
             {
                 let mut rank = 0usize;
                 for &it in items {
-                    if let Some(act) = active
-                        && !act.contains(&it)
-                    {
+                    if active.is_some_and(|act| !act.contains(&it)) {
                         continue;
                     }
                     rank += 1;
-                    *scores.entry(it).or_insert(0.0) += boost.weight / (rank as f32);
+                    *scores.entry(it).or_insert(0.0) += boost.weight / rank as f32;
                 }
             }
         }
 
-        // Backfill remaining slots from context/global prior so cold-start never returns empty.
         if scores.len() < k {
             let prior_ctx = if self.context_prior_top.contains_key(&context) {
                 context
@@ -825,33 +793,21 @@ impl NextItemTransitionModel {
             if let Some(prior_top) = self.context_prior_top.get(&prior_ctx) {
                 let mut rank = scores.len();
                 for &(it, p) in prior_top {
-                    if let Some(act) = active
-                        && !act.contains(&it)
-                    {
+                    if active.is_some_and(|act| !act.contains(&it)) || scores.contains_key(&it) {
                         continue;
                     }
-                    if !scores.contains_key(&it) {
-                        rank += 1;
-                        // Keep prior backfill strictly below profile hits while preserving order.
-                        scores.insert(it, p / (1000.0 + rank as f32));
-                        if scores.len() >= k {
-                            break;
-                        }
+                    rank += 1;
+                    scores.insert(it, p / (1000.0 + rank as f32));
+                    if scores.len() >= k {
+                        break;
                     }
                 }
             }
         }
 
-        let mut out: Vec<(usize, f32)> = scores.into_iter().collect();
-        if out.len() > k {
-            out.select_nth_unstable_by(k - 1, cmp_pair_desc);
-            out.truncate(k);
-        }
-        out.sort_unstable_by(cmp_pair_desc);
-        out
+        select_top_k_usize(scores.into_iter().collect(), k)
     }
 
-    /// Recommend top-`k` items for a batch of prefixes (Rayon-parallelized when `parallel` is enabled).
     #[allow(clippy::too_many_arguments)]
     pub fn recommend_batch(
         &self,
@@ -864,39 +820,34 @@ impl NextItemTransitionModel {
         exclude_seen: bool,
         active_items: Option<&AHashSet<usize>>,
     ) -> Vec<Vec<(usize, f32)>> {
-        let score_one = |idx: usize| {
-            let u = users.and_then(|us| us.get(idx).copied()).unwrap_or(0);
-            let c = contexts.and_then(|cs| cs.get(idx).copied()).unwrap_or(0);
+        let run = |i: usize| {
+            let u = users.and_then(|us| us.get(i).copied()).unwrap_or(0);
+            let c = contexts.and_then(|cs| cs.get(i).copied()).unwrap_or(0);
             let p_refs: Vec<Option<&str>> = profile_keys
-                .and_then(|pk| pk.get(idx))
-                .map(|row| row.iter().map(|o| o.as_deref()).collect())
+                .and_then(|pk| pk.get(i))
+                .map(|row| row.iter().map(Option::as_deref).collect())
                 .unwrap_or_default();
             let b_refs: Vec<Option<&str>> = boost_keys
-                .and_then(|bk| bk.get(idx))
-                .map(|row| row.iter().map(|o| o.as_deref()).collect())
+                .and_then(|bk| bk.get(i))
+                .map(|row| row.iter().map(Option::as_deref).collect())
                 .unwrap_or_default();
-            self.recommend(&prefixes[idx], u, c, &p_refs, &b_refs, k, exclude_seen, active_items)
+            self.recommend(&prefixes[i], u, c, &p_refs, &b_refs, k, exclude_seen, active_items)
         };
         #[cfg(feature = "parallel")]
-        {
-            (0..prefixes.len()).into_par_iter().map(score_one).collect()
-        }
+        return (0..prefixes.len()).into_par_iter().map(run).collect();
         #[cfg(not(feature = "parallel"))]
-        {
-            (0..prefixes.len()).map(score_one).collect()
-        }
+        return (0..prefixes.len()).map(run).collect();
     }
 
-    /// Estimate the probability in `[0.0, 1.0]` that the sequence ends after `prefix`.
-    ///
-    /// Blends empirical length-specific termination hazard (with Bayesian smoothing toward
-    /// the global termination rate) and the last item's empirical end rate.
     pub fn predict_end_probability(&self, prefix: &[usize], context: usize) -> f32 {
-        if self.total_items == 0 || prefix.is_empty() {
+        let Some(&last) = prefix.last() else {
+            return 0.0;
+        };
+        if self.total_items == 0 {
             return 0.0;
         }
-        let global_rate = (self.total_sequences as f64) / (self.total_items as f64);
-        let prior_strength = 5.0f64;
+        const PRIOR: f64 = 5.0;
+        let global_rate = self.total_sequences as f64 / self.total_items as f64;
         let len = prefix.len();
 
         let (g_r, g_e) = if len < self.reached_by_len.len() {
@@ -904,38 +855,31 @@ impl NextItemTransitionModel {
         } else {
             (0.0, 0.0)
         };
-        let len_rate = (g_e + prior_strength * global_rate) / (g_r + prior_strength);
+        let len_rate = (g_e + PRIOR * global_rate) / (g_r + PRIOR);
 
-        let ctx_len_rate = match (
+        let ctx_rate = match (
             self.ctx_reached_by_len.get(&context),
             self.ctx_ended_by_len.get(&context),
         ) {
-            (Some(cr), Some(ce)) if len < cr.len() => {
-                (ce[len] as f64 + prior_strength * len_rate) / (cr[len] as f64 + prior_strength)
-            }
+            (Some(cr), Some(ce)) if len < cr.len() => (ce[len] as f64 + PRIOR * len_rate) / (cr[len] as f64 + PRIOR),
             _ => len_rate,
         };
 
-        let last = *prefix.last().unwrap();
         let item_r = self.seen_item.get(&last).copied().unwrap_or(0) as f64;
         let item_e = self.ended_after_item.get(&last).copied().unwrap_or(0) as f64;
-        let item_rate = (item_e + prior_strength * ctx_len_rate) / (item_r + prior_strength);
+        let item_rate = (item_e + PRIOR * ctx_rate) / (item_r + PRIOR);
 
-        let blended = 0.5 * ctx_len_rate + 0.5 * item_rate;
-        blended.clamp(0.0, 1.0) as f32
+        (0.5 * (ctx_rate + item_rate)).clamp(0.0, 1.0) as f32
     }
 
-    /// Replace or clear the default active-catalog filter.
     pub fn set_active_items(&mut self, active_items: Option<AHashSet<usize>>) {
         self.active_items = active_items;
     }
 
-    /// Sorted list of eligible item IDs retained after `min_item_groups` filtering.
     pub fn eligible_items(&self) -> &[usize] {
         &self.eligible_items
     }
 
-    /// Total catalog size passed at fit time.
     pub fn n_items(&self) -> usize {
         self.n_items
     }
@@ -944,6 +888,3 @@ impl NextItemTransitionModel {
 #[cfg(test)]
 #[path = "transition_tests.rs"]
 mod tests;
-
-#[path = "transition_validate.rs"]
-mod transition_validate;

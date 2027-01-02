@@ -5,6 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 
+def _maybe_l2_normalize(factors: Any, normalize: bool) -> Any:
+    if not normalize:
+        return factors
+    import numpy as np
+
+    norms = np.linalg.norm(factors, axis=1, keepdims=True)
+    return factors / np.clip(norms, a_min=1e-10, a_max=None)
+
+
 class EmbeddingMixin:
     """Mixin providing PCA and PaCMAP dimensionality reduction for item embeddings.
 
@@ -40,17 +49,10 @@ class EmbeddingMixin:
         ProjectedSpace
             A wrapper object containing the projected coordinates, with a ``.plot()`` method.
         """
-        import numpy as np
-
         from ..viz.pca import ProjectedSpace, pca
 
-        factors = self.item_factors  # type: ignore[attr-defined]
-        if normalize:
-            norms = np.linalg.norm(factors, axis=1, keepdims=True)
-            factors = factors / np.clip(norms, a_min=1e-10, a_max=None)
-
-        coords: Any = pca(factors, n_components=n_components)
-        return ProjectedSpace(coords, self._item_labels)  # type: ignore[attr-defined]
+        mat = _maybe_l2_normalize(self.item_factors, normalize)  # type: ignore[attr-defined]
+        return ProjectedSpace(pca(mat, n_components=n_components), self._item_labels)  # type: ignore[attr-defined]
 
     def pacmap(self, n_components: int = 2, normalize: bool = True, **kwargs: Any) -> Any:
         """Reduces the item embeddings to `n_components` dimensions using PaCMAP.
@@ -78,18 +80,11 @@ class EmbeddingMixin:
         ProjectedSpace
             A wrapper object containing the projected coordinates, with a ``.plot()`` method.
         """
-        import numpy as np
-
         from ..viz.pacmap import pacmap
         from ..viz.pca import ProjectedSpace
 
-        factors = self.item_factors  # type: ignore[attr-defined]
-        if normalize:
-            norms = np.linalg.norm(factors, axis=1, keepdims=True)
-            factors = factors / np.clip(norms, a_min=1e-10, a_max=None)
-
-        coords: Any = pacmap(factors, n_components=n_components, **kwargs)
-        return ProjectedSpace(coords, self._item_labels)  # type: ignore[attr-defined]
+        mat = _maybe_l2_normalize(self.item_factors, normalize)  # type: ignore[attr-defined]
+        return ProjectedSpace(pacmap(mat, n_components=n_components, **kwargs), self._item_labels)  # type: ignore[attr-defined]
 
     def pacmap2(self, normalize: bool = True, **kwargs: Any) -> Any:
         """Shorthand for ``pacmap(n_components=2)``."""

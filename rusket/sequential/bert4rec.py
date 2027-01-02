@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from rusket._rusket import bert4rec_fit_model, bert4rec_predict  # type: ignore[attr-defined]
-
 from ..model import SequentialRecommender
+from ._common import ensure_fitted, resolve_seed, resolve_weight_decay, to_pandas_frame
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -64,7 +63,7 @@ class BERT4Rec(SequentialRecommender):
         n_layers: int = 2,
         max_seq: int = 50,
         mask_prob: float = 0.2,
-        learning_rate: float = 1e-3,
+        learning_rate: float = 0.001,
         lambda_: float | None = None,
         iterations: int = 20,
         seed: int | None = None,
@@ -77,20 +76,11 @@ class BERT4Rec(SequentialRecommender):
         weight_decay: float | None = None,
         **kwargs: Any,
     ) -> None:
-        import math
-
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        cuda_opt = kwargs.pop("use_gpu", use_cuda)
         super().__init__(**kwargs)
-        if lambda_ is not None and (not math.isfinite(float(lambda_)) or float(lambda_) < 0.0):
-            raise ValueError(f"lambda_ must be finite and >= 0, got {lambda_}.")
-        if weight_decay is not None:
-            resolved_wd = float(weight_decay)
-        elif lambda_ is not None:
-            resolved_wd = float(lambda_)
-        else:
-            resolved_wd = 1e-4
-        if not math.isfinite(resolved_wd) or resolved_wd < 0.0:
-            raise ValueError(f"weight_decay must be finite and >= 0, got {resolved_wd}.")
+        from .._internal._config import _resolve_cuda
+
+        resolved_lam, resolved_wd = resolve_weight_decay(lambda_, weight_decay)
         self.factors = factors
         self.n_layers = n_layers
         self.n_heads = n_heads
@@ -98,24 +88,22 @@ class BERT4Rec(SequentialRecommender):
         self.dropout = dropout
         self.mask_prob = mask_prob
         self.learning_rate = learning_rate
-        self.lambda_ = float(lambda_) if lambda_ is not None else resolved_wd
+        self.lambda_ = resolved_lam
         self.weight_decay = resolved_wd
         self.n_negatives = n_negatives
         self.gbce_t = gbce_t
         self.iterations = iterations
         self.seed = seed
         self.verbose = verbose
-        from .._internal._config import _resolve_cuda
+        self.use_cuda = _resolve_cuda(cuda_opt)
 
-        self.use_cuda = _resolve_cuda(_use_cuda)
-
+        self._rust_model: Any = None
         self._item_factors: np.ndarray | None = None
         self._item_map: dict[Any, int] = {}
         self._rev_item_map: dict[int, Any] = {}
         self._user_sequences: dict[int, list[Any]] = {}
         self._n_items: int = 0
         self.fitted: bool = False
-
         self._pending_df: Any = None
         self._pending_sequences: list[list[Any]] | None = None
         self._pending_user_col: str | None = None
@@ -162,24 +150,21 @@ class BERT4Rec(SequentialRecommender):
         BERT4Rec
             The configured (unfitted) model.
         """
-        from .._internal._compat import to_dataframe
         from .._internal._type_utils import to_python_scalar
 
-        user_col = kwargs.pop("user_col", transaction_col)
-        timestamp_col = kwargs.pop("timestamp_col", None)
-        df = to_dataframe(data)
-        if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
-            df = df.to_pandas()
+        u_col_opt = kwargs.pop("user_col", transaction_col)
+        ts_col = kwargs.pop("timestamp_col", None)
 
-        u_col = user_col or str(df.columns[0])
-        i_col = item_col or str(df.columns[1])
-        if timestamp_col is not None:
-            df = df.sort_values([u_col, timestamp_col], kind="stable")
+        frame = to_pandas_frame(data)
+        u_col = u_col_opt or str(frame.columns[0])
+        i_col = item_col or str(frame.columns[1])
+        if ts_col is not None:
+            frame = frame.sort_values([u_col, ts_col], kind="stable")
 
         model = cls(verbose=verbose, **kwargs)
-        grouped_series = df.groupby(u_col, sort=False)[i_col].apply(list)
-        model._user_labels = [to_python_scalar(u) for u in grouped_series.index.tolist()]
-        model._pending_sequences = [[to_python_scalar(it) for it in seq] for seq in grouped_series.tolist()]
+        grouped = frame.groupby(u_col, sort=False)[i_col].apply(list)
+        model._user_labels = [to_python_scalar(u) for u in grouped.index.tolist()]
+        model._pending_sequences = [[to_python_scalar(it) for it in row] for row in grouped.tolist()]
         model._pending_df = None
         model._pending_user_col = u_col
         model._pending_item_col = i_col
@@ -202,39 +187,31 @@ class BERT4Rec(SequentialRecommender):
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
-        pending_seqs = getattr(self, "_pending_sequences", None)
-        pending_df = getattr(self, "_pending_df", None)
-        if sequences is None and pending_seqs is not None:
-            sequences = pending_seqs
-        elif sequences is None and pending_df is not None:
-            self._fit_from_df(
-                pending_df, getattr(self, "_pending_user_col", None), getattr(self, "_pending_item_col", None)
-            )
-            self._pending_df = None
-            return self
-
         if sequences is None:
-            raise ValueError("No sequences provided. Pass a list of lists or use from_transactions() first.")
+            pending_seqs = getattr(self, "_pending_sequences", None)
+            pending_df = getattr(self, "_pending_df", None)
+            if pending_seqs is not None:
+                sequences = pending_seqs
+            elif pending_df is not None:
+                frame = to_pandas_frame(pending_df)
+                u_col = getattr(self, "_pending_user_col", None) or str(frame.columns[0])
+                i_col = getattr(self, "_pending_item_col", None) or str(frame.columns[1])
+                self._pending_df = None
+                sequences = frame.groupby(u_col, sort=False)[i_col].apply(list).tolist()
+            else:
+                raise ValueError("No sequences provided. Pass a list of lists or use from_transactions() first.")
 
-        # Build vocabulary dynamically
-        unique_items = set()
-        for seq in sequences:
-            unique_items.update(seq)
+        from .._rusket import bert4rec_fit_model
 
-        sorted_items = sorted(unique_items)
-        # 1-based indexing! 0 is padding, len(sorted_items) + 1 is [MASK]
-        self._item_map = {it: i + 1 for i, it in enumerate(sorted_items)}
-        self._rev_item_map = {i + 1: it for i, it in enumerate(sorted_items)}
-        self._n_items = len(sorted_items)
+        vocab = sorted({item for row in sequences for item in row})
+        # 1-based item codes; 0 is PAD and n_items + 1 is MASK.
+        self._item_map = {item: idx + 1 for idx, item in enumerate(vocab)}
+        self._rev_item_map = {idx + 1: item for idx, item in enumerate(vocab)}
+        self._n_items = len(vocab)
 
-        encoded_seqs = [[self._item_map[it] for it in seq] for seq in sequences]
-
-        seed = self.seed if self.seed is not None else int(np.random.randint(1 << 31))
-
-        encoded_seqs_rust = [list(map(int, seq)) for seq in encoded_seqs]
-
-        self._rust_model: Any = bert4rec_fit_model(
-            encoded_seqs_rust,
+        encoded = [[int(self._item_map[item]) for item in row] for row in sequences]
+        self._rust_model = bert4rec_fit_model(
+            encoded,
             self._n_items,
             self.factors,
             self.n_layers,
@@ -247,36 +224,22 @@ class BERT4Rec(SequentialRecommender):
             self.n_negatives,
             float(self.gbce_t),
             self.iterations,
-            int(seed),
+            resolve_seed(self.seed),
             bool(self.verbose),
         )
-
         self._item_factors = np.asarray(self._rust_model.item_embeddings(), dtype=np.float32)
-        self._user_sequences = {u: list(seq) for u, seq in enumerate(sequences)}
-        self.item_names = [str(it) for it in sorted_items]
+        self._user_sequences = {u: list(row) for u, row in enumerate(sequences)}
+        self._item_labels = list(vocab)
+        self.item_names = [str(item) for item in vocab]
         self._pending_sequences = None
         self.fitted = True
-
         return self
 
-    def _fit_from_df(
-        self,
-        data: pd.DataFrame | pl.DataFrame | Any,
-        user_col: str | None,
-        item_col: str | None,
-    ) -> None:
-        """Internal: fit from a DataFrame with user/item columns."""
-        if hasattr(data, "to_pandas"):
-            data = data.to_pandas()
-
-        user_col = user_col or str(data.columns[0])
-        item_col = item_col or str(data.columns[1])
-
-        grouped = data.groupby(user_col, sort=False)[item_col].apply(list).tolist()  # type: ignore[union-attr]
-        self.fit(grouped)
-
     def recommend_items(
-        self, sequence_or_user: Sequence[Any] | int, n: int = 10, exclude_seen: bool = True
+        self,
+        sequence_or_user: Sequence[Any] | int,
+        n: int = 10,
+        exclude_seen: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Top-N next-item recommendations for a user ID or interaction sequence.
 
@@ -295,63 +258,52 @@ class BERT4Rec(SequentialRecommender):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, scores)`` sorted by descending score.
         """
-        self._check_fitted()
+        ensure_fitted(self.fitted)
         assert self._item_factors is not None
 
         if isinstance(sequence_or_user, (int, np.integer)):
-            sequence: Sequence[Any] = self._user_sequences.get(int(sequence_or_user), [])
+            history: Sequence[Any] = self._user_sequences.get(int(sequence_or_user), [])
         else:
-            sequence = sequence_or_user
+            history = sequence_or_user
 
-        encoded_seq = [self._item_map[it] for it in sequence if it in self._item_map]
-        encoded_seq_rust = [int(i) for i in encoded_seq]
-
+        encoded = [int(self._item_map[item]) for item in history if item in self._item_map]
         rust_model = getattr(self, "_rust_model", None)
         if rust_model is not None:
-            ids, scores = rust_model.recommend_batch(
-                [encoded_seq_rust],
-                int(n),
-                bool(exclude_seen),
-            )
+            out_ids, out_scores = rust_model.recommend_batch([encoded], int(n), bool(exclude_seen))
         else:
-            ids, scores = bert4rec_predict(
+            from .._rusket import bert4rec_predict
+
+            out_ids, out_scores = bert4rec_predict(
                 self._item_factors,
-                [encoded_seq_rust],
+                [encoded],
                 self.max_seq,
                 bool(exclude_seen),
                 self._n_items,
                 int(n),
             )
 
-        top_ids = ids[0]
-        top_scores = scores[0]
+        row_ids, row_scores = out_ids[0], out_scores[0]
+        keep = row_ids > 0
+        valid_ids = row_ids[keep]
+        valid_scores = row_scores[keep]
+        mapped = np.array([self._rev_item_map[int(code)] for code in valid_ids], dtype=object)
+        return mapped, valid_scores
 
-        # Filter out 0s (padding)
-        valid_mask = top_ids > 0
-        valid_ids = top_ids[valid_mask]
-        valid_scores = top_scores[valid_mask]
-
-        original_ids = np.array([self._rev_item_map[i] for i in valid_ids], dtype=object)
-        return original_ids, valid_scores
+    @property
+    def item_factors(self) -> Any:
+        # Shape (n_items + 2, factors); row 0 is PAD and row n_items + 1 is MASK.
+        """Item factor matrix (n_items + 2, factors). Row 0 is padding, row n_items+1 is [MASK]."""
+        ensure_fitted(self.fitted)
+        return self._item_factors
 
     def _restore_lookup_maps(self) -> None:
-        if not hasattr(self, "_item_map") or self._item_map is None:
+        if getattr(self, "_item_map", None) is None:
             self._item_map = {}
-        if not hasattr(self, "_rev_item_map") or self._rev_item_map is None:
-            self._rev_item_map = {v: k for k, v in self._item_map.items()}
-        if not hasattr(self, "_user_sequences") or self._user_sequences is None:
+        if getattr(self, "_rev_item_map", None) is None:
+            self._rev_item_map = {code: lbl for lbl, code in self._item_map.items()}
+        if getattr(self, "_user_sequences", None) is None:
             self._user_sequences = {}
         if not hasattr(self, "_pending_df"):
             self._pending_df = None
         if not hasattr(self, "_pending_sequences"):
             self._pending_sequences = None
-
-    @property
-    def item_factors(self) -> Any:
-        """Item factor matrix (n_items + 2, factors). Row 0 is padding, row n_items+1 is [MASK]."""
-        self._check_fitted()
-        return self._item_factors
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")

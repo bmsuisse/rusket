@@ -1,12 +1,3 @@
-//! Safe LightGCN (Light Graph Convolution Network) with optional SGL InfoNCE loss.
-//!
-//! Fixes:
-//! - Eliminates all raw-pointer `usize` smuggling and `unsafe` aliasing.
-//! - Fixes tail-user drop via `div_ceil`.
-//! - Trains BPR across ALL interactions per epoch (not 1/user/epoch).
-//! - L2-normalizes embeddings and uses max-subtraction log-sum-exp for InfoNCE (zero NaN).
-//! - Runs final `propagate()` and returns propagated `(user_embeddings, item_embeddings)`.
-
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -18,126 +9,213 @@ use crate::math::scoring::{ScoreBiases, score_users_tiled, top_k_for_vector};
 use crate::math::simd;
 use crate::progress::ProgressObserver;
 
-fn init_embeddings(n: usize, k: usize, seed: u64) -> Vec<f32> {
-    let mut rng = XorShift64::new(seed);
-    let scale = (1.0f32 / k as f32).sqrt() * 0.1;
-    let mut out = vec![0.0f32; n * k];
-    for v in &mut out {
-        *v = (rng.next_f32() * 2.0 - 1.0) * scale;
-    }
-    out
+const SCORE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+struct BipartiteGraph {
+    u_indptr: Vec<i64>,
+    u_indices: Vec<i32>,
+    i_indptr: Vec<i64>,
+    i_indices: Vec<i32>,
+    inv_sqrt_u: Vec<f32>,
+    inv_sqrt_i: Vec<f32>,
 }
 
-/// Edge-dropout graph augmentation for SGL contrastive learning.
-fn edge_dropout(u_csr: &CsrView<'_>, p: f32, seed: u64) -> (CsrMatrix, CsrMatrix, Vec<f32>, Vec<f32>) {
-    let n_users = u_csr.n_rows();
-    let n_items = u_csr.n_cols();
-    let mut rng = XorShift64::new(seed);
+impl BipartiteGraph {
+    fn from_view(u_csr: &CsrView<'_>) -> Self {
+        let i_csr = u_csr.transpose();
+        Self::from_pair(
+            u_csr.indptr().to_vec(),
+            u_csr.indices().to_vec(),
+            i_csr.indptr().to_vec(),
+            i_csr.indices().to_vec(),
+        )
+    }
 
-    let mut indptr = Vec::with_capacity(n_users + 1);
-    indptr.push(0i64);
-    let mut indices = Vec::with_capacity((u_csr.nnz() as f32 * (1.0 - p).max(0.1)) as usize);
-    for u in 0..n_users {
-        let s = u_csr.indptr()[u] as usize;
-        let e = u_csr.indptr()[u + 1] as usize;
-        for &it in &u_csr.indices()[s..e] {
-            if rng.next_f32() >= p {
-                indices.push(it);
+    fn from_pair(u_indptr: Vec<i64>, u_indices: Vec<i32>, i_indptr: Vec<i64>, i_indices: Vec<i32>) -> Self {
+        let inv_sqrt = |ptr: &[i64]| -> Vec<f32> {
+            ptr.windows(2)
+                .map(|w| {
+                    let deg = (w[1] - w[0]) as f32;
+                    if deg > 0.0 { 1.0 / deg.sqrt() } else { 0.0 }
+                })
+                .collect()
+        };
+        let inv_sqrt_u = inv_sqrt(&u_indptr);
+        let inv_sqrt_i = inv_sqrt(&i_indptr);
+        Self {
+            u_indptr,
+            u_indices,
+            i_indptr,
+            i_indices,
+            inv_sqrt_u,
+            inv_sqrt_i,
+        }
+    }
+
+    fn dropout(&self, n_items: usize, ratio: f32, seed: u64) -> Self {
+        let n_users = self.inv_sqrt_u.len();
+        let mut rng = XorShift64::new(seed);
+        let mut u_indptr = Vec::with_capacity(n_users + 1);
+        u_indptr.push(0i64);
+        let est = (self.u_indices.len() as f32 * (1.0 - ratio).max(0.1)) as usize;
+        let mut u_indices = Vec::with_capacity(est);
+        for u in 0..n_users {
+            let (lo, hi) = (self.u_indptr[u] as usize, self.u_indptr[u + 1] as usize);
+            for &it in &self.u_indices[lo..hi] {
+                if rng.next_f32() >= ratio {
+                    u_indices.push(it);
+                }
+            }
+            u_indptr.push(u_indices.len() as i64);
+        }
+        let ones = vec![1.0f32; u_indices.len()];
+        let dropped = CsrMatrix::new(u_indptr, u_indices, ones, n_users, n_items).unwrap_or_else(|_| {
+            let fallback_ones = vec![1.0f32; self.u_indices.len()];
+            CsrMatrix::new(
+                self.u_indptr.clone(),
+                self.u_indices.clone(),
+                fallback_ones,
+                n_users,
+                n_items,
+            )
+            .expect("source graph is valid")
+        });
+        Self::from_view(&dropped.as_view())
+    }
+
+    fn aggregate_side(
+        indptr: &[i64],
+        indices: &[i32],
+        dst_norm: &[f32],
+        src_norm: &[f32],
+        src_emb: &[f32],
+        k: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; dst_norm.len() * k];
+        let step = |(row, dst): (usize, &mut [f32])| {
+            let (lo, hi) = (indptr[row] as usize, indptr[row + 1] as usize);
+            if lo == hi {
+                return;
+            }
+            let nr = dst_norm[row];
+            for &col_raw in &indices[lo..hi] {
+                let col = col_raw as usize;
+                simd::axpy(nr * src_norm[col], &src_emb[col * k..(col + 1) * k], dst);
+            }
+        };
+        #[cfg(feature = "parallel")]
+        out.par_chunks_mut(k).enumerate().for_each(step);
+        #[cfg(not(feature = "parallel"))]
+        out.chunks_mut(k).enumerate().for_each(step);
+        out
+    }
+
+    // Mean of propagated layers 0..=n_layers under symmetric normalized adjacency.
+    fn propagate(&self, e_u: &[f32], e_i: &[f32], k: usize, n_layers: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut sum_u = e_u.to_vec();
+        let mut sum_i = e_i.to_vec();
+        let mut cur_u = e_u.to_vec();
+        let mut cur_i = e_i.to_vec();
+
+        for _ in 0..n_layers {
+            let next_u = Self::aggregate_side(
+                &self.u_indptr,
+                &self.u_indices,
+                &self.inv_sqrt_u,
+                &self.inv_sqrt_i,
+                &cur_i,
+                k,
+            );
+            let next_i = Self::aggregate_side(
+                &self.i_indptr,
+                &self.i_indices,
+                &self.inv_sqrt_i,
+                &self.inv_sqrt_u,
+                &cur_u,
+                k,
+            );
+            for (a, &b) in sum_u.iter_mut().zip(&next_u) {
+                *a += b;
+            }
+            for (a, &b) in sum_i.iter_mut().zip(&next_i) {
+                *a += b;
+            }
+            cur_u = next_u;
+            cur_i = next_i;
+        }
+
+        let inv_layers = 1.0f32 / (n_layers as f32 + 1.0);
+        for v in &mut sum_u {
+            *v *= inv_layers;
+        }
+        for v in &mut sum_i {
+            *v *= inv_layers;
+        }
+        (sum_u, sum_i)
+    }
+}
+
+fn init_scaled(n: usize, k: usize, seed: u64) -> Vec<f32> {
+    let mut rng = XorShift64::new(seed);
+    let scale = 0.1 / (k as f32).sqrt();
+    (0..n * k).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect()
+}
+
+fn l2_normalize_rows(src: &[f32], n: usize, k: usize, eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let mut unit = vec![0.0f32; n * k];
+    let mut norms = vec![0.0f32; n];
+    for (r, norm_slot) in norms.iter_mut().enumerate().take(n) {
+        let lo = r * k;
+        let len = simd::norm(&src[lo..lo + k]);
+        *norm_slot = len;
+        if len > eps {
+            let inv = 1.0 / len;
+            for f in 0..k {
+                unit[lo + f] = src[lo + f] * inv;
             }
         }
-        indptr.push(indices.len() as i64);
     }
-    let data = vec![1.0f32; indices.len()];
-    let dropped_u = CsrMatrix::new(indptr, indices, data, n_users, n_items).unwrap_or_else(|_| u_csr.to_owned());
-    let dropped_i = dropped_u.transpose();
-
-    let d_u = (0..n_users)
-        .map(|u| (dropped_u.indptr()[u + 1] - dropped_u.indptr()[u]) as f32)
-        .collect();
-    let d_i = (0..n_items)
-        .map(|i| (dropped_i.indptr()[i + 1] - dropped_i.indptr()[i]) as f32)
-        .collect();
-    (dropped_u, dropped_i, d_u, d_i)
+    (unit, norms)
 }
 
-/// Numerically stable InfoNCE loss & gradients with L2 normalization and max-subtraction.
-fn compute_infonce_loss(
-    v1: &[f32],
-    v2: &[f32],
-    k: usize,
-    n_entities: usize,
-    temp: f32,
-    batch_size: usize,
-) -> (f32, Vec<f32>, Vec<f32>) {
-    if n_entities == 0 || k == 0 {
-        return (0.0, vec![0.0; n_entities * k], vec![0.0; n_entities * k]);
+// Numerically stable InfoNCE gradients w.r.t. unnormalized views (v1, v2) via L2 chain rule.
+fn infonce_gradients(v1: &[f32], v2: &[f32], n: usize, k: usize, temp: f32, chunk: usize) -> (Vec<f32>, Vec<f32>) {
+    if n == 0 || k == 0 {
+        return (vec![0.0; n * k], vec![0.0; n * k]);
     }
     let eps = 1e-8f32;
-    let inv_temp = 1.0 / temp.max(1e-4);
+    let inv_t = 1.0 / temp.max(1e-4);
+    let (u1, n1) = l2_normalize_rows(v1, n, k, eps);
+    let (u2, n2) = l2_normalize_rows(v2, n, k, eps);
 
-    // Precompute L2-normalized views and their norms for exact chain-rule gradients.
-    let mut n1 = vec![0.0f32; n_entities * k];
-    let mut n2 = vec![0.0f32; n_entities * k];
-    let mut norms1 = vec![0.0f32; n_entities];
-    let mut norms2 = vec![0.0f32; n_entities];
-
-    for i in 0..n_entities {
-        let off = i * k;
-        let s1 = simd::norm(&v1[off..off + k]);
-        let s2 = simd::norm(&v2[off..off + k]);
-        norms1[i] = s1;
-        norms2[i] = s2;
-        if s1 > eps {
-            let inv = 1.0 / s1;
-            for f in 0..k {
-                n1[off + f] = v1[off + f] * inv;
-            }
-        }
-        if s2 > eps {
-            let inv = 1.0 / s2;
-            for f in 0..k {
-                n2[off + f] = v2[off + f] * inv;
-            }
-        }
-    }
-
-    let mut g1 = vec![0.0f32; n_entities * k];
-    let mut g2 = vec![0.0f32; n_entities * k];
-    let mut total_loss = 0.0f32;
-    let chunk = batch_size.max(1);
-
-    let mut logits = Vec::with_capacity(chunk);
-    let mut probs = Vec::with_capacity(chunk);
+    let mut g1 = vec![0.0f32; n * k];
+    let mut g2 = vec![0.0f32; n * k];
+    let bs = chunk.max(1);
+    let mut logits = Vec::with_capacity(bs);
+    let mut probs = Vec::with_capacity(bs);
     let mut gn1 = vec![0.0f32; k];
 
-    let mut start = 0usize;
-    while start < n_entities {
-        let end = (start + chunk).min(n_entities);
-        let len = end - start;
-
+    for start in (0..n).step_by(bs) {
+        let end = (start + bs).min(n);
         for i in start..end {
-            if norms1[i] <= eps || norms2[i] <= eps {
+            if n1[i] <= eps || n2[i] <= eps {
                 continue;
             }
-            let ni = &n1[i * k..(i + 1) * k];
-
+            let row_i = &u1[i * k..(i + 1) * k];
             logits.clear();
-            let mut max_logit = f32::NEG_INFINITY;
+            let mut peak = f32::NEG_INFINITY;
             for j in start..end {
-                let s = simd::dot(ni, &n2[j * k..(j + 1) * k]) * inv_temp;
-                if s > max_logit {
-                    max_logit = s;
-                }
+                let s = simd::dot(row_i, &u2[j * k..(j + 1) * k]) * inv_t;
+                peak = peak.max(s);
                 logits.push(s);
             }
-            if !max_logit.is_finite() {
+            if !peak.is_finite() {
                 continue;
             }
-
-            let mut sum_exp = 0.0f32;
             probs.clear();
+            let mut sum_exp = 0.0f32;
             for &l in &logits {
-                let e = (l - max_logit).exp();
+                let e = (l - peak).exp();
                 probs.push(e);
                 sum_exp += e;
             }
@@ -145,164 +223,66 @@ fn compute_infonce_loss(
                 continue;
             }
             let inv_sum = 1.0 / sum_exp;
-            for p in &mut probs {
-                *p *= inv_sum;
-            }
-
-            let pos_logit = logits[i - start];
-            total_loss += (max_logit + sum_exp.ln()) - pos_logit;
-
-            // Gradient w.r.t. normalized embeddings n1[i] and n2[j].
             gn1.fill(0.0);
-            for (local_j, &prob_j) in probs.iter().enumerate().take(len) {
-                let j = start + local_j;
-                let grad_s = if j == i { prob_j - 1.0 } else { prob_j };
-                let g_factor = grad_s * inv_temp;
-                simd::axpy(g_factor, &n2[j * k..(j + 1) * k], &mut gn1);
 
-                // Chain rule through L2 normalization for v2[j].
-                let nj_norm = norms2[j];
-                if nj_norm > eps {
-                    let nj = &n2[j * k..(j + 1) * k];
-                    let dot_gn = simd::dot(ni, nj) * g_factor;
-                    let inv_norm = 1.0 / nj_norm;
-                    let g2_j = &mut g2[j * k..(j + 1) * k];
+            for (offset, &raw_p) in probs.iter().enumerate() {
+                let j = start + offset;
+                let p = raw_p * inv_sum;
+                let gf = (if j == i { p - 1.0 } else { p }) * inv_t;
+                let row_j = &u2[j * k..(j + 1) * k];
+                simd::axpy(gf, row_j, &mut gn1);
+
+                if n2[j] > eps {
+                    let dot_ij = simd::dot(row_i, row_j) * gf;
+                    let inv_nj = 1.0 / n2[j];
+                    let dst = &mut g2[j * k..(j + 1) * k];
                     for f in 0..k {
-                        g2_j[f] += (g_factor * ni[f] - dot_gn * nj[f]) * inv_norm;
+                        dst[f] += (gf * row_i[f] - dot_ij * row_j[f]) * inv_nj;
                     }
                 }
             }
 
-            // Chain rule through L2 normalization for v1[i].
-            let ni_norm = norms1[i];
-            if ni_norm > eps {
-                let dot_gn = simd::dot(&gn1, ni);
-                let inv_norm = 1.0 / ni_norm;
-                let g1_i = &mut g1[i * k..(i + 1) * k];
-                for f in 0..k {
-                    g1_i[f] += (gn1[f] - dot_gn * ni[f]) * inv_norm;
-                }
+            let dot_g1 = simd::dot(&gn1, row_i);
+            let inv_ni = 1.0 / n1[i];
+            let dst = &mut g1[i * k..(i + 1) * k];
+            for f in 0..k {
+                dst[f] += (gn1[f] - dot_g1 * row_i[f]) * inv_ni;
             }
         }
-
-        start = end;
     }
-
-    (total_loss, g1, g2)
+    (g1, g2)
 }
 
-/// Safe LightGCN neighborhood propagation returning mean of layers `0..=k_layers`.
-#[allow(clippy::too_many_arguments)]
-fn propagate(
-    e_u: &[f32],
-    e_i: &[f32],
-    k: usize,
-    u_indptr: &[i64],
-    u_indices: &[i32],
-    i_indptr: &[i64],
-    i_indices: &[i32],
-    d_u: &[f32],
-    d_i: &[f32],
-    k_layers: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let n_users = d_u.len();
-    let n_items = d_i.len();
-
-    let inv_sqrt_u: Vec<f32> = d_u
-        .iter()
-        .map(|&d| if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 })
-        .collect();
-    let inv_sqrt_i: Vec<f32> = d_i
-        .iter()
-        .map(|&d| if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 })
-        .collect();
-
-    let mut final_u = e_u.to_vec();
-    let mut final_i = e_i.to_vec();
-    let mut curr_u = e_u.to_vec();
-    let mut curr_i = e_i.to_vec();
-
-    for _ in 0..k_layers {
-        let mut next_u = vec![0.0f32; n_users * k];
-        let agg_u = |(u, out): (usize, &mut [f32])| {
-            let s = u_indptr[u] as usize;
-            let e = u_indptr[u + 1] as usize;
-            if s == e {
-                return;
-            }
-            let nu = inv_sqrt_u[u];
-            for &i_raw in &u_indices[s..e] {
-                let i = i_raw as usize;
-                let alpha = nu * inv_sqrt_i[i];
-                simd::axpy(alpha, &curr_i[i * k..(i + 1) * k], out);
-            }
-        };
-        #[cfg(feature = "parallel")]
-        next_u.par_chunks_mut(k).enumerate().for_each(agg_u);
-        #[cfg(not(feature = "parallel"))]
-        next_u.chunks_mut(k).enumerate().for_each(agg_u);
-
-        let mut next_i = vec![0.0f32; n_items * k];
-        let agg_i = |(i, out): (usize, &mut [f32])| {
-            let s = i_indptr[i] as usize;
-            let e = i_indptr[i + 1] as usize;
-            if s == e {
-                return;
-            }
-            let ni = inv_sqrt_i[i];
-            for &u_raw in &i_indices[s..e] {
-                let u = u_raw as usize;
-                let alpha = ni * inv_sqrt_u[u];
-                simd::axpy(alpha, &curr_u[u * k..(u + 1) * k], out);
-            }
-        };
-        #[cfg(feature = "parallel")]
-        next_i.par_chunks_mut(k).enumerate().for_each(agg_i);
-        #[cfg(not(feature = "parallel"))]
-        next_i.chunks_mut(k).enumerate().for_each(agg_i);
-
-        for (a, &b) in final_u.iter_mut().zip(&next_u) {
-            *a += b;
-        }
-        for (a, &b) in final_i.iter_mut().zip(&next_i) {
-            *a += b;
-        }
-
-        curr_u = next_u;
-        curr_i = next_i;
+fn adam_update(
+    param: &mut [f32],
+    grad_main: &[f32],
+    grad_ssl: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    reg: f32,
+    step: f32,
+) {
+    const B1: f32 = 0.9;
+    const B2: f32 = 0.999;
+    const EPS: f32 = 1e-8;
+    for i in 0..param.len() {
+        let g = grad_main[i] + grad_ssl[i] + reg * param[i];
+        m[i] = B1 * m[i] + (1.0 - B1) * g;
+        v[i] = B2 * v[i] + (1.0 - B2) * g * g;
+        param[i] -= step * m[i] / (v[i].sqrt() + EPS);
     }
-
-    let scale = 1.0f32 / (k_layers as f32 + 1.0);
-    for v in &mut final_u {
-        *v *= scale;
-    }
-    for v in &mut final_i {
-        *v *= scale;
-    }
-
-    (final_u, final_i)
 }
 
-/// Builder for fitting a [`LightGcnModel`].
 #[derive(Debug, Clone)]
 pub struct LightGcn {
-    /// Embedding dimension `k`.
     pub factors: usize,
-    /// Number of graph convolution propagation layers.
     pub n_layers: usize,
-    /// Adam learning rate.
     pub learning_rate: f32,
-    /// L2 regularization strength on base embeddings.
     pub regularization: f32,
-    /// Edge-dropout ratio for optional SGL contrastive loss (`0.0` disables SSL).
     pub ssl_ratio: f32,
-    /// InfoNCE softmax temperature.
     pub ssl_temp: f32,
-    /// Weight multiplier on the SSL contrastive loss.
     pub ssl_weight: f32,
-    /// Number of training epochs.
     pub iterations: usize,
-    /// Deterministic PRNG seed.
     pub seed: u64,
 }
 
@@ -323,71 +303,59 @@ impl Default for LightGcn {
 }
 
 impl LightGcn {
-    /// Create a new [`LightGcn`] builder with default hyperparameters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the embedding dimension `factors`.
     pub fn factors(mut self, factors: usize) -> Self {
         self.factors = factors;
         self
     }
 
-    /// Set the number of propagation layers.
     pub fn n_layers(mut self, n_layers: usize) -> Self {
         self.n_layers = n_layers;
         self
     }
 
-    /// Set the Adam learning rate.
     pub fn learning_rate(mut self, lr: f32) -> Self {
         self.learning_rate = lr;
         self
     }
 
-    /// Set the L2 regularization parameter.
     pub fn regularization(mut self, reg: f32) -> Self {
         self.regularization = reg;
         self
     }
 
-    /// Set SGL edge-dropout ratio (`0.0` disables contrastive SSL).
     pub fn ssl_ratio(mut self, ssl_ratio: f32) -> Self {
         self.ssl_ratio = ssl_ratio;
         self
     }
 
-    /// Set InfoNCE softmax temperature.
     pub fn ssl_temp(mut self, ssl_temp: f32) -> Self {
         self.ssl_temp = ssl_temp;
         self
     }
 
-    /// Set InfoNCE loss weight.
     pub fn ssl_weight(mut self, ssl_weight: f32) -> Self {
         self.ssl_weight = ssl_weight;
         self
     }
 
-    /// Set number of training epochs.
     pub fn iterations(mut self, iterations: usize) -> Self {
         self.iterations = iterations;
         self
     }
 
-    /// Set deterministic PRNG seed.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    /// Fit LightGCN on an implicit interaction CSR matrix.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<LightGcnModel> {
         self.fit_with_progress(interactions, None)
     }
 
-    /// Fit LightGCN with an optional [`ProgressObserver`].
     pub fn fit_with_progress(
         &self,
         interactions: &CsrView<'_>,
@@ -412,220 +380,128 @@ impl LightGcn {
             return Err(Error::InvalidParameter("ssl_temp must be finite and > 0".into()));
         }
 
-        // Ensure canonical sorted rows for exact binary_search negative checks.
-        let canon_owned: Option<CsrMatrix> = if interactions.is_canonical() {
-            None
-        } else {
+        let canon = (!interactions.is_canonical()).then(|| {
             let mut m = interactions.to_owned();
             m.sort_and_sum_duplicates();
-            Some(m)
-        };
-        let u_csr = match &canon_owned {
-            Some(m) => m.as_view(),
-            None => *interactions,
-        };
-        let i_csr = u_csr.transpose();
+            m
+        });
+        let u_view = canon.as_ref().map_or(*interactions, CsrMatrix::as_view);
+        let graph = BipartiteGraph::from_view(&u_view);
 
-        let n_users = u_csr.n_rows();
-        let n_items = u_csr.n_cols();
+        let n_users = u_view.n_rows();
+        let n_items = u_view.n_cols();
         let k = self.factors;
 
-        let d_u: Vec<f32> = (0..n_users)
-            .map(|u| (u_csr.indptr()[u + 1] - u_csr.indptr()[u]) as f32)
-            .collect();
-        let d_i: Vec<f32> = (0..n_items)
-            .map(|i| (i_csr.indptr()[i + 1] - i_csr.indptr()[i]) as f32)
-            .collect();
-
-        let mut e_u = init_embeddings(n_users, k, self.seed);
-        let mut e_i = init_embeddings(n_items, k, self.seed.wrapping_add(1));
-
+        let mut e_u = init_scaled(n_users, k, self.seed);
+        let mut e_i = init_scaled(n_items, k, self.seed.wrapping_add(1));
         let mut m_u = vec![0.0f32; n_users * k];
         let mut v_u = vec![0.0f32; n_users * k];
         let mut m_i = vec![0.0f32; n_items * k];
         let mut v_i = vec![0.0f32; n_items * k];
 
-        let beta1 = 0.9f32;
-        let beta2 = 0.999f32;
-        let eps = 1e-8f32;
-
-        let u_ip = u_csr.indptr();
-        let u_ix = u_csr.indices();
-        let i_ip = i_csr.indptr();
-        let i_ix = i_csr.indices();
-
         #[cfg(feature = "parallel")]
-        let num_threads = rayon::current_num_threads().max(1);
+        let n_parts = rayon::current_num_threads().max(1);
         #[cfg(not(feature = "parallel"))]
-        let num_threads = 1usize;
+        let n_parts = 1usize;
 
-        let chunk = n_users.div_ceil(num_threads).max(1);
-        let use_ssl = self.ssl_ratio > 0.0 && self.ssl_weight > 0.0;
+        let users_per_part = n_users.div_ceil(n_parts).max(1);
+        let ssl_active = self.ssl_ratio > 0.0 && self.ssl_weight > 0.0;
 
         for iter in 0..self.iterations {
-            let (final_u, final_i) = propagate(&e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
+            let (prop_u, prop_i) = graph.propagate(&e_u, &e_i, k, self.n_layers);
 
-            // Safe partitioned BPR gradient accumulation across ALL interactions per user.
-            let compute_partition = |tid: usize| -> (f32, Vec<f32>, Vec<f32>) {
-                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(tid as u64 * 997));
-                let mut local_loss = 0.0f32;
-                let u_start = tid * chunk;
-                let u_end = (u_start + chunk).min(n_users);
-                let mut local_gu = vec![0.0f32; (u_end.saturating_sub(u_start)) * k];
-                let mut local_gi = vec![0.0f32; n_items * k];
+            let run_part = |pid: usize| -> (f32, Vec<f32>, Vec<f32>) {
+                let u_lo = pid * users_per_part;
+                let u_hi = (u_lo + users_per_part).min(n_users);
+                let mut rng = XorShift64::new(self.seed.wrapping_add(iter as u64).wrapping_add(pid as u64 * 997));
+                let mut loss = 0.0f32;
+                let mut gu = vec![0.0f32; u_hi.saturating_sub(u_lo) * k];
+                let mut gi = vec![0.0f32; n_items * k];
 
-                for u in u_start..u_end {
-                    let s = u_ip[u] as usize;
-                    let e = u_ip[u + 1] as usize;
+                for u in u_lo..u_hi {
+                    let s = graph.u_indptr[u] as usize;
+                    let e = graph.u_indptr[u + 1] as usize;
                     if s == e || e - s >= n_items {
                         continue;
                     }
-                    let u_slice = &final_u[u * k..(u + 1) * k];
-                    let gu_row = &mut local_gu[(u - u_start) * k..(u - u_start + 1) * k];
+                    let seen = &graph.u_indices[s..e];
+                    let u_vec = &prop_u[u * k..(u + 1) * k];
+                    let gu_dst = &mut gu[(u - u_lo) * k..(u - u_lo + 1) * k];
 
-                    for &i_raw in &u_ix[s..e] {
-                        let i = i_raw as usize;
-                        let mut j = rng.next_usize(n_items);
-                        let mut found = false;
+                    for &pos_raw in seen {
+                        let pos = pos_raw as usize;
+                        let mut neg = None;
                         for _ in 0..32 {
-                            if j != i && u_ix[s..e].binary_search(&(j as i32)).is_err() {
-                                found = true;
+                            let cand = rng.next_usize(n_items);
+                            if cand != pos && seen.binary_search(&(cand as i32)).is_err() {
+                                neg = Some(cand);
                                 break;
                             }
-                            j = rng.next_usize(n_items);
                         }
-                        if !found {
-                            continue;
-                        }
-
-                        let yi = &final_i[i * k..(i + 1) * k];
-                        let yj = &final_i[j * k..(j + 1) * k];
-                        let diff = simd::dot(u_slice, yi) - simd::dot(u_slice, yj);
-                        local_loss -= log_sigmoid(diff);
+                        let Some(j) = neg else { continue };
+                        let yi = &prop_i[pos * k..(pos + 1) * k];
+                        let yj = &prop_i[j * k..(j + 1) * k];
+                        let diff = simd::dot(u_vec, yi) - simd::dot(u_vec, yj);
+                        loss -= log_sigmoid(diff);
                         let g = sigmoid(diff) - 1.0;
-
                         for f in 0..k {
-                            gu_row[f] += g * (yi[f] - yj[f]);
+                            gu_dst[f] += g * (yi[f] - yj[f]);
                         }
-                        simd::axpy(g, u_slice, &mut local_gi[i * k..(i + 1) * k]);
-                        simd::axpy(-g, u_slice, &mut local_gi[j * k..(j + 1) * k]);
+                        simd::axpy(g, u_vec, &mut gi[pos * k..(pos + 1) * k]);
+                        simd::axpy(-g, u_vec, &mut gi[j * k..(j + 1) * k]);
                     }
                 }
-                (local_loss, local_gu, local_gi)
+                (loss, gu, gi)
             };
 
             #[cfg(feature = "parallel")]
-            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> =
-                (0..num_threads).into_par_iter().map(compute_partition).collect();
+            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> = (0..n_parts).into_par_iter().map(run_part).collect();
             #[cfg(not(feature = "parallel"))]
-            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> = (0..num_threads).map(compute_partition).collect();
+            let parts: Vec<(f32, Vec<f32>, Vec<f32>)> = (0..n_parts).map(run_part).collect();
 
             let mut total_loss = 0.0f32;
             let mut g_fu = vec![0.0f32; n_users * k];
             let mut g_fi = vec![0.0f32; n_items * k];
-            for (tid, (l, gu_part, gi_part)) in parts.into_iter().enumerate() {
+            for (pid, (l, gu_part, gi_part)) in parts.into_iter().enumerate() {
                 total_loss += l;
-                let u_start = tid * chunk;
-                let u_end = (u_start + chunk).min(n_users);
-                if u_start < u_end {
-                    g_fu[u_start * k..u_end * k].copy_from_slice(&gu_part);
+                let u_lo = pid * users_per_part;
+                let u_hi = (u_lo + users_per_part).min(n_users);
+                if u_lo < u_hi {
+                    g_fu[u_lo * k..u_hi * k].copy_from_slice(&gu_part);
                 }
-                for (a, &b) in g_fi.iter_mut().zip(&gi_part) {
-                    *a += b;
-                }
-            }
-
-            let mut g_eu_ssl = vec![0.0f32; n_users * k];
-            let mut g_ei_ssl = vec![0.0f32; n_items * k];
-            if use_ssl {
-                let (v1_u_csr, v1_i_csr, v1_du, v1_di) =
-                    edge_dropout(&u_csr, self.ssl_ratio, self.seed.wrapping_add(iter as u64 * 3 + 11));
-                let (v2_u_csr, v2_i_csr, v2_du, v2_di) =
-                    edge_dropout(&u_csr, self.ssl_ratio, self.seed.wrapping_add(iter as u64 * 7 + 23));
-
-                let (v1_u, v1_i) = propagate(
-                    &e_u,
-                    &e_i,
-                    k,
-                    v1_u_csr.indptr(),
-                    v1_u_csr.indices(),
-                    v1_i_csr.indptr(),
-                    v1_i_csr.indices(),
-                    &v1_du,
-                    &v1_di,
-                    self.n_layers,
-                );
-                let (v2_u, v2_i) = propagate(
-                    &e_u,
-                    &e_i,
-                    k,
-                    v2_u_csr.indptr(),
-                    v2_u_csr.indices(),
-                    v2_i_csr.indptr(),
-                    v2_i_csr.indices(),
-                    &v2_du,
-                    &v2_di,
-                    self.n_layers,
-                );
-
-                let (_, g1_u, g2_u) = compute_infonce_loss(&v1_u, &v2_u, k, n_users, self.ssl_temp, 256);
-                let (_, g1_i, g2_i) = compute_infonce_loss(&v1_i, &v2_i, k, n_items, self.ssl_temp, 256);
-
-                let (g_eu_v1, g_ei_v1) = propagate(
-                    &g1_u,
-                    &g1_i,
-                    k,
-                    v1_u_csr.indptr(),
-                    v1_u_csr.indices(),
-                    v1_i_csr.indptr(),
-                    v1_i_csr.indices(),
-                    &v1_du,
-                    &v1_di,
-                    self.n_layers,
-                );
-                let (g_eu_v2, g_ei_v2) = propagate(
-                    &g2_u,
-                    &g2_i,
-                    k,
-                    v2_u_csr.indptr(),
-                    v2_u_csr.indices(),
-                    v2_i_csr.indptr(),
-                    v2_i_csr.indices(),
-                    &v2_du,
-                    &v2_di,
-                    self.n_layers,
-                );
-
-                for idx in 0..g_eu_ssl.len() {
-                    g_eu_ssl[idx] = (g_eu_v1[idx] + g_eu_v2[idx]) * self.ssl_weight;
-                }
-                for idx in 0..g_ei_ssl.len() {
-                    g_ei_ssl[idx] = (g_ei_v1[idx] + g_ei_v2[idx]) * self.ssl_weight;
+                for (dst, &src) in g_fi.iter_mut().zip(&gi_part) {
+                    *dst += src;
                 }
             }
 
-            let (g_eu, g_ei) = propagate(&g_fu, &g_fi, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
+            let mut g_ssl_u = vec![0.0f32; n_users * k];
+            let mut g_ssl_i = vec![0.0f32; n_items * k];
+            if ssl_active {
+                let g1 = graph.dropout(n_items, self.ssl_ratio, self.seed.wrapping_add(iter as u64 * 3 + 11));
+                let g2 = graph.dropout(n_items, self.ssl_ratio, self.seed.wrapping_add(iter as u64 * 7 + 23));
+                let (v1_u, v1_i) = g1.propagate(&e_u, &e_i, k, self.n_layers);
+                let (v2_u, v2_i) = g2.propagate(&e_u, &e_i, k, self.n_layers);
+                let (du1, du2) = infonce_gradients(&v1_u, &v2_u, n_users, k, self.ssl_temp, 256);
+                let (di1, di2) = infonce_gradients(&v1_i, &v2_i, n_items, k, self.ssl_temp, 256);
+                let (bu1, bi1) = g1.propagate(&du1, &di1, k, self.n_layers);
+                let (bu2, bi2) = g2.propagate(&du2, &di2, k, self.n_layers);
+                for idx in 0..g_ssl_u.len() {
+                    g_ssl_u[idx] = (bu1[idx] + bu2[idx]) * self.ssl_weight;
+                }
+                for idx in 0..g_ssl_i.len() {
+                    g_ssl_i[idx] = (bi1[idx] + bi2[idx]) * self.ssl_weight;
+                }
+            }
 
+            let (g_eu, g_ei) = graph.propagate(&g_fu, &g_fi, k, self.n_layers);
             let t = (iter + 1) as f32;
-            let step = self.learning_rate * (1.0 - beta2.powf(t)).sqrt() / (1.0 - beta1.powf(t));
-            let reg = self.regularization;
-
-            for idx in 0..e_u.len() {
-                let g = g_eu[idx] + g_eu_ssl[idx] + reg * e_u[idx];
-                m_u[idx] = beta1 * m_u[idx] + (1.0 - beta1) * g;
-                v_u[idx] = beta2 * v_u[idx] + (1.0 - beta2) * g * g;
-                e_u[idx] -= step * m_u[idx] / (v_u[idx].sqrt() + eps);
-            }
-            for idx in 0..e_i.len() {
-                let g = g_ei[idx] + g_ei_ssl[idx] + reg * e_i[idx];
-                m_i[idx] = beta1 * m_i[idx] + (1.0 - beta1) * g;
-                v_i[idx] = beta2 * v_i[idx] + (1.0 - beta2) * g * g;
-                e_i[idx] -= step * m_i[idx] / (v_i[idx].sqrt() + eps);
-            }
+            let step = self.learning_rate * (1.0 - 0.999f32.powf(t)).sqrt() / (1.0 - 0.9f32.powf(t));
+            adam_update(&mut e_u, &g_eu, &g_ssl_u, &mut m_u, &mut v_u, self.regularization, step);
+            adam_update(&mut e_i, &g_ei, &g_ssl_i, &mut m_i, &mut v_i, self.regularization, step);
 
             if !total_loss.is_finite() {
                 return Err(Error::NumericalFailure(format!(
-                    "LightGcn diverged (non-finite loss) at epoch {}",
+                    "LightGcn diverged at epoch {}",
                     iter + 1
                 )));
             }
@@ -634,14 +510,12 @@ impl LightGcn {
             }
         }
 
-        // Run final propagation and return propagated embeddings!
-        let (final_u, final_i) = propagate(&e_u, &e_i, k, u_ip, u_ix, i_ip, i_ix, &d_u, &d_i, self.n_layers);
+        let (final_u, final_i) = graph.propagate(&e_u, &e_i, k, self.n_layers);
         if final_u.iter().any(|v| !v.is_finite()) || final_i.iter().any(|v| !v.is_finite()) {
             return Err(Error::NumericalFailure(
                 "LightGcn produced non-finite final embeddings".into(),
             ));
         }
-
         Ok(LightGcnModel {
             user_embeddings: final_u,
             item_embeddings: final_i,
@@ -652,23 +526,16 @@ impl LightGcn {
     }
 }
 
-/// Fitted LightGCN model holding final graph-propagated embeddings.
 #[derive(Debug, Clone)]
 pub struct LightGcnModel {
-    /// Final propagated user embeddings `(n_users, factors)`.
     pub user_embeddings: Vec<f32>,
-    /// Final propagated item embeddings `(n_items, factors)`.
     pub item_embeddings: Vec<f32>,
-    /// Number of users.
     pub n_users: usize,
-    /// Number of items.
     pub n_items: usize,
-    /// Embedding dimension.
     pub factors: usize,
 }
 
 impl LightGcnModel {
-    /// Recommend top-`n` items for `user_id`.
     pub fn recommend_items(
         &self,
         user_id: usize,
@@ -682,9 +549,8 @@ impl LightGcnModel {
             )));
         }
         let k = self.factors;
-        let query = &self.user_embeddings[user_id * k..(user_id + 1) * k];
         top_k_for_vector(
-            query,
+            &self.user_embeddings[user_id * k..(user_id + 1) * k],
             &self.item_embeddings,
             self.n_items,
             k,
@@ -696,13 +562,8 @@ impl LightGcnModel {
         )
     }
 
-    /// Batch-recommend top-`n` items for all users.
     pub fn recommend_all(&self, n: usize, exclude: Option<&CsrView<'_>>) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>)> {
-        let (exc_ip, exc_ix) = match exclude {
-            Some(csr) => (Some(csr.indptr()), Some(csr.indices())),
-            None => (None, None),
-        };
-        const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+        let (exc_ip, exc_ix) = exclude.map_or((None, None), |c| (Some(c.indptr()), Some(c.indices())));
         score_users_tiled(
             &self.user_embeddings,
             self.n_users,
@@ -714,7 +575,7 @@ impl LightGcnModel {
             exc_ix,
             None,
             n,
-            BUDGET_BYTES,
+            SCORE_BUDGET_BYTES,
         )
     }
 }

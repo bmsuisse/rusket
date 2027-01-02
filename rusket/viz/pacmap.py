@@ -13,7 +13,9 @@ import numpy as np
 import numpy.typing as npt
 
 from .. import _rusket as _rust
-from .pca import ProjectedSpace
+from .pca import ProjectedSpace, _as_2d_f32
+
+__all__ = ["PaCMAP", "pacmap", "pacmap2", "pacmap3"]
 
 
 class PaCMAP:
@@ -85,6 +87,11 @@ class PaCMAP:
         """Whether ``fit()`` has been called."""
         return self._fitted
 
+    def _require_embedding(self) -> npt.NDArray[np.float32]:
+        if not self._fitted or self._embedding is None:
+            raise RuntimeError("PaCMAP has not been fitted yet. Call .fit() first.")
+        return self._embedding
+
     def fit(self, X: npt.NDArray[Any]) -> PaCMAP:
         """Fit PaCMAP on the data matrix *X*.
 
@@ -97,9 +104,9 @@ class PaCMAP:
         -------
         self
         """
-        X = self._validate(X)
+        mat = _as_2d_f32(X)
         self._embedding = _rust.pacmap_fit(
-            X,
+            mat,
             n_components=self.n_components,
             n_neighbors=self.n_neighbors,
             mn_ratio=self.MN_ratio,
@@ -128,9 +135,7 @@ class PaCMAP:
         -------
         X_new : ndarray of shape (n_samples, n_components)
         """
-        self._check_fitted()
-        assert self._embedding is not None
-        return self._embedding
+        return self._require_embedding()
 
     def fit_transform(self, X: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
         """Fit PaCMAP and return the low-dimensional embedding.
@@ -148,32 +153,10 @@ class PaCMAP:
     @property
     def embedding_(self) -> npt.NDArray[np.float32]:
         """The computed embedding, shape ``(n_samples, n_components)``."""
-        self._check_fitted()
-        assert self._embedding is not None
-        return self._embedding
-
-    def _check_fitted(self) -> None:
-        if not self._fitted:
-            raise RuntimeError("PaCMAP has not been fitted yet. Call .fit() first.")
-
-    @staticmethod
-    def _validate(X: Any) -> npt.NDArray[np.float32]:
-        arr = np.asarray(X, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
-        if not arr.flags["C_CONTIGUOUS"]:
-            arr = np.ascontiguousarray(arr, dtype=np.float32)
-        return arr
+        return self._require_embedding()
 
 
-# ── Convenience functions ──────────────────────────────────────────────
-
-
-def pacmap(
-    x: npt.NDArray[Any],
-    n_components: int = 2,
-    **kwargs: Any,
-) -> ProjectedSpace:
+def pacmap(x: npt.NDArray[Any], n_components: int = 2, **kwargs: Any) -> ProjectedSpace:
     """Project data using PaCMAP.
 
     Parameters
@@ -183,8 +166,7 @@ def pacmap(
     **kwargs
         Forwarded to ``PaCMAP()``.
     """
-    model = PaCMAP(n_components=n_components, **kwargs).fit(x)
-    return ProjectedSpace(model.embedding_)
+    return ProjectedSpace(PaCMAP(n_components=n_components, **kwargs).fit(x).embedding_)
 
 
 def pacmap2(x: npt.NDArray[Any], **kwargs: Any) -> ProjectedSpace:

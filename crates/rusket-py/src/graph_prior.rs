@@ -1,35 +1,26 @@
-//! PyO3 bindings for `graph_prior`, `explain`, and sparse CSR set completion.
-
 use ahash::{AHashMap, AHashSet};
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rusket::recommend::explain::{
-    ScoreExplanation, explain_csr_score as rust_explain_csr_score,
-    explain_dense_ease_score as rust_explain_dense_ease_score, explain_factor_score as rust_explain_factor_score,
-    recommend_from_items_csr as rust_recommend_from_items_csr,
+    ScoreExplanation, explain_csr_score as core_explain_csr, explain_dense_ease_score as core_explain_ease,
+    explain_factor_score as core_explain_factor, recommend_from_items_csr as core_recommend_from_items,
 };
-use rusket::recommend::graph_prior::{RowNorm, SparsePrior, blend_csr_graphs as rust_blend_csr_graphs};
+use rusket::recommend::graph_prior::{RowNorm, SparsePrior, blend_csr_graphs as core_blend_csr};
 
+use crate::common::{
+    CsrTuple, R1Bool, R1F32, R1I32, R1I64, RecTuple, decode_err, encode_err, opt_slice1, pickle_reduce,
+};
 use crate::errors::{IntoPyResult, slice1};
 
-/// Per-history-item explanation tuple:
-/// `(history_item_id, history_weight, edge_weight, contribution, relations)`.
 pub type ExplainItemTuple = (i32, f32, f32, f32, Vec<String>);
-
-/// Score explanation tuple: `(total_score, bias, residual, contributions)`.
 pub type ExplainScoreTuple = (f32, f32, f32, Vec<ExplainItemTuple>);
-
-/// Per-factor explanation tuple: `(factor_index, user_value, item_value, contribution)`.
 pub type ExplainFactorItemTuple = (usize, f32, f32, f32);
-
-/// Factor explanation tuple: `(total_score, bias, residual, contributions)`.
 pub type ExplainFactorTuple = (f32, f32, f32, Vec<ExplainFactorItemTuple>);
 
-/// Parse a Python `row_norm` string (`"none"`, `"l1"`, `"l2"`) into [`RowNorm`].
-pub(crate) fn parse_row_norm(row_norm: &str) -> PyResult<RowNorm> {
-    match row_norm.to_ascii_lowercase().as_str() {
+pub(crate) fn parse_row_norm(raw: &str) -> PyResult<RowNorm> {
+    match raw.to_ascii_lowercase().as_str() {
         "none" => Ok(RowNorm::None),
         "l1" => Ok(RowNorm::L1),
         "l2" => Ok(RowNorm::L2),
@@ -39,7 +30,6 @@ pub(crate) fn parse_row_norm(row_norm: &str) -> PyResult<RowNorm> {
     }
 }
 
-/// Convert a [`RowNorm`] variant into its canonical Python string representation.
 pub(crate) fn row_norm_str(norm: RowNorm) -> &'static str {
     match norm {
         RowNorm::None => "none",
@@ -48,142 +38,129 @@ pub(crate) fn row_norm_str(norm: RowNorm) -> &'static str {
     }
 }
 
-fn validate_sparse_prior(inner: &SparsePrior) -> PyResult<()> {
-    let n_items = inner.n_items();
-    if i32::try_from(n_items).is_err() {
+fn check_prior_invariants(prior: &SparsePrior) -> PyResult<()> {
+    let n = prior.n_items();
+    if i32::try_from(n).is_err() {
         return Err(PyValueError::new_err(format!(
-            "invalid SparsePrior state: n_items ({n_items}) exceeds i32::MAX"
+            "invalid SparsePrior state: n_items ({n}) exceeds i32::MAX"
         )));
     }
-    let indptr = inner.indptr();
-    let indices = inner.indices();
-    let data = inner.data();
-    if indptr.len() != n_items.saturating_add(1) {
-        return Err(PyValueError::new_err(format!(
-            "invalid SparsePrior state: indptr len ({}) != n_items + 1 ({})",
-            indptr.len(),
-            n_items.saturating_add(1)
-        )));
-    }
-    if indptr.first().copied() != Some(0) {
-        return Err(PyValueError::new_err("invalid SparsePrior state: indptr[0] must be 0"));
-    }
-    if indptr.windows(2).any(|w| w[1] < w[0]) {
+    let ip = prior.indptr();
+    let ix = prior.indices();
+    let dt = prior.data();
+    if ip.len() != n.saturating_add(1) || ip.first().copied() != Some(0) {
         return Err(PyValueError::new_err(
-            "invalid SparsePrior state: indptr must be monotonically non-decreasing",
+            "invalid SparsePrior state: malformed indptr length or initial offset",
         ));
     }
-    let expected_nnz = usize::try_from(*indptr.last().unwrap_or(&0))
-        .map_err(|_| PyValueError::new_err("invalid SparsePrior state: indptr last entry exceeds usize"))?;
-    if indices.len() != expected_nnz || data.len() != expected_nnz {
-        return Err(PyValueError::new_err(format!(
-            "invalid SparsePrior state: indices len ({}) and data len ({}) must equal indptr last ({expected_nnz})",
-            indices.len(),
-            data.len()
-        )));
-    }
-    if let Some(&col) = indices.iter().find(|&&c| c < 0 || (c as usize) >= n_items) {
-        return Err(PyValueError::new_err(format!(
-            "invalid SparsePrior state: column index {col} out of bounds for n_items ({n_items})"
-        )));
-    }
-    if data.iter().any(|&v| !v.is_finite() || v < 0.0) {
+    if ip.windows(2).any(|w| w[1] < w[0]) {
         return Err(PyValueError::new_err(
-            "invalid SparsePrior state: edge weights must be finite and >= 0",
+            "invalid SparsePrior state: indptr is not non-decreasing",
+        ));
+    }
+    let nnz = usize::try_from(*ip.last().unwrap_or(&0))
+        .map_err(|_| PyValueError::new_err("invalid SparsePrior state: indptr end overflows usize"))?;
+    if ix.len() != nnz || dt.len() != nnz {
+        return Err(PyValueError::new_err(format!(
+            "invalid SparsePrior state: indices ({}) / data ({}) length != nnz ({nnz})",
+            ix.len(),
+            dt.len()
+        )));
+    }
+    if let Some(&bad_col) = ix.iter().find(|&&c| c < 0 || (c as usize) >= n) {
+        return Err(PyValueError::new_err(format!(
+            "invalid SparsePrior state: col {bad_col} out of bounds for n_items={n}"
+        )));
+    }
+    if dt.iter().any(|&v| !v.is_finite() || v < 0.0) {
+        return Err(PyValueError::new_err(
+            "invalid SparsePrior state: edge weights must be finite and non-negative",
         ));
     }
     Ok(())
 }
 
-fn validate_item_id(item_id: i64, n_items: usize, name: &str) -> PyResult<usize> {
-    if item_id < 0 || (item_id as usize) >= n_items {
+fn check_item_bounds(id: i64, n_items: usize, name: &str) -> PyResult<usize> {
+    if id < 0 || (id as usize) >= n_items {
         return Err(PyValueError::new_err(format!(
-            "{name} ({item_id}) out of bounds for n_items={n_items}"
+            "{name} ({id}) out of bounds for n_items={n_items}"
         )));
     }
-    Ok(item_id as usize)
+    Ok(id as usize)
 }
 
-fn validate_history_ids(hist_ids: &[i32], n_items: usize, name: &str) -> PyResult<()> {
-    for (idx, &id) in hist_ids.iter().enumerate() {
+fn check_history_bounds(ids: &[i32], n_items: usize) -> PyResult<()> {
+    for (pos, &id) in ids.iter().enumerate() {
         if id < 0 || (id as usize) >= n_items {
             return Err(PyValueError::new_err(format!(
-                "{name}[{idx}] ({id}) out of bounds for n_items={n_items}"
+                "hist_indices[{pos}] ({id}) out of bounds for n_items={n_items}"
             )));
         }
     }
     Ok(())
 }
 
-fn normalize_csr_rows(indptr: &[i64], data: &mut [f32], norm: RowNorm) -> PyResult<()> {
+fn rescale_rows_inplace(indptr: &[i64], data: &mut [f32], norm: RowNorm) -> PyResult<()> {
     if norm == RowNorm::None || indptr.len() <= 1 {
         return Ok(());
     }
-    for row in 0..(indptr.len() - 1) {
-        let start = indptr[row] as usize;
-        let end = indptr[row + 1] as usize;
-        if start >= end {
+    for (r, win) in indptr.windows(2).enumerate() {
+        let (lo, hi) = (win[0] as usize, win[1] as usize);
+        if lo >= hi {
             continue;
         }
-        let scale = match norm {
+        let row = &mut data[lo..hi];
+        let denom = match norm {
             RowNorm::None => 1.0_f64,
-            RowNorm::L1 => {
-                let sum: f64 = data[start..end].iter().map(|&v| (v as f64).abs()).sum();
-                if sum > 0.0 { 1.0 / sum } else { 1.0 }
-            }
-            RowNorm::L2 => {
-                let sum_sq: f64 = data[start..end].iter().map(|&v| (v as f64) * (v as f64)).sum();
-                let l2 = sum_sq.sqrt();
-                if l2 > 0.0 { 1.0 / l2 } else { 1.0 }
-            }
+            RowNorm::L1 => row.iter().map(|&v| (v as f64).abs()).sum::<f64>(),
+            RowNorm::L2 => row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt(),
         };
-        if !scale.is_finite() {
+        let inv = if denom > 0.0 { 1.0 / denom } else { 1.0 };
+        if !inv.is_finite() {
             return Err(PyValueError::new_err(format!(
-                "row normalization produced non-finite scale for row {row}"
+                "row normalization produced non-finite scale at row {r}"
             )));
         }
-        for val in &mut data[start..end] {
-            let scaled = ((*val as f64) * scale) as f32;
+        for v in row.iter_mut() {
+            let scaled = ((*v as f64) * inv) as f32;
             if !scaled.is_finite() {
                 return Err(PyValueError::new_err(format!(
-                    "row normalization produced non-finite value in row {row}"
+                    "row normalization produced non-finite entry at row {r}"
                 )));
             }
-            *val = scaled;
+            *v = scaled;
         }
     }
     Ok(())
 }
 
-/// Convert a Rust [`ScoreExplanation`] into the zero-overhead Python tuple format.
 pub(crate) fn format_score_explanation(
     exp: ScoreExplanation,
     prior: Option<&PySparsePrior>,
     bias: f32,
 ) -> PyResult<ExplainScoreTuple> {
-    let total_f64 = exp.total_score as f64 + bias as f64;
-    if !total_f64.is_finite() {
+    let total = (exp.total_score as f64) + (bias as f64);
+    if !total.is_finite() {
         return Err(PyValueError::new_err("total score with bias is non-finite"));
     }
-    let contributions = exp
+    let items = exp
         .contributions
         .into_iter()
         .map(|c| {
-            let rels = prior
-                .map(|p| p.resolve_relation_names(&c.relations))
-                .unwrap_or_default();
+            let rels = prior.map(|p| p.resolve_relations(&c.relations)).unwrap_or_default();
             (c.item_id, c.history_weight, c.edge_weight, c.contribution, rels)
         })
         .collect();
-    Ok((total_f64 as f32, bias, exp.residual, contributions))
+    Ok((total as f32, bias, exp.residual, items))
 }
 
-fn serialize_prior_value(prior: &PySparsePrior) -> PyResult<serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    let inner_val = serde_json::to_value(&prior.inner)
-        .map_err(|e| PyValueError::new_err(format!("failed to serialize SparsePrior: {e}")))?;
-    map.insert("prior".to_owned(), inner_val);
-    map.insert(
+fn prior_to_json(prior: &PySparsePrior) -> PyResult<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "prior".to_owned(),
+        serde_json::to_value(&prior.inner).map_err(|e| encode_err("SparsePrior", e))?,
+    );
+    obj.insert(
         "relation_names".to_owned(),
         serde_json::Value::Array(
             prior
@@ -194,39 +171,37 @@ fn serialize_prior_value(prior: &PySparsePrior) -> PyResult<serde_json::Value> {
                 .collect(),
         ),
     );
-    Ok(serde_json::Value::Object(map))
+    Ok(serde_json::Value::Object(obj))
 }
 
-fn deserialize_prior_value(val: serde_json::Value) -> PyResult<PySparsePrior> {
-    let obj = val
+fn prior_from_json(val: serde_json::Value) -> PyResult<PySparsePrior> {
+    let map = val
         .as_object()
         .ok_or_else(|| PyValueError::new_err("invalid SparsePrior state: expected JSON object"))?;
-    let prior_val = obj
+    let raw_prior = map
         .get("prior")
         .ok_or_else(|| PyValueError::new_err("invalid SparsePrior state: missing 'prior' field"))?;
-    let inner: SparsePrior = serde_json::from_value(prior_val.clone())
-        .map_err(|e| PyValueError::new_err(format!("failed to deserialize SparsePrior: {e}")))?;
-    validate_sparse_prior(&inner)?;
-    let relation_names = match obj.get("relation_names") {
-        Some(serde_json::Value::Array(items)) => items
+    let inner: SparsePrior = serde_json::from_value(raw_prior.clone()).map_err(|e| decode_err("SparsePrior", e))?;
+    check_prior_invariants(&inner)?;
+    let relation_names = match map.get("relation_names") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => arr
             .iter()
-            .map(|v| {
-                v.as_str().map(str::to_owned).ok_or_else(|| {
+            .map(|entry| {
+                entry.as_str().map(str::to_owned).ok_or_else(|| {
                     PyValueError::new_err("invalid SparsePrior state: relation_names entries must be strings")
                 })
             })
             .collect::<PyResult<Vec<String>>>()?,
         Some(_) => {
             return Err(PyValueError::new_err(
-                "invalid SparsePrior state: relation_names must be a list of strings",
+                "invalid SparsePrior state: relation_names must be an array of strings",
             ));
         }
-        None => Vec::new(),
     };
     Ok(PySparsePrior { inner, relation_names })
 }
 
-/// Directed sparse typed item-item prior graph kept resident in Rust.
 #[pyclass(name = "SparsePrior", module = "rusket._rusket")]
 pub struct PySparsePrior {
     pub(crate) inner: SparsePrior,
@@ -234,23 +209,18 @@ pub struct PySparsePrior {
 }
 
 impl PySparsePrior {
-    pub(crate) fn resolve_relation_names(&self, rels: &[(u32, f32)]) -> Vec<String> {
+    pub(crate) fn resolve_relations(&self, rels: &[(u32, f32)]) -> Vec<String> {
         if self.relation_names.is_empty() || rels.is_empty() {
             return Vec::new();
         }
         rels.iter()
-            .filter_map(|&(rel_id, _)| self.relation_names.get(rel_id as usize).cloned())
+            .filter_map(|&(rid, _)| self.relation_names.get(rid as usize).cloned())
             .collect()
     }
 }
 
 #[pymethods]
 impl PySparsePrior {
-    /// Construct a canonical directed `SparsePrior` from COO edge arrays.
-    ///
-    /// When `relations` is supplied, unique relation names are sorted lexicographically
-    /// and mapped to contiguous `u32` IDs; `relation_weights`, if given alongside
-    /// `relations`, must align with that sorted `relation_names` order.
     #[staticmethod]
     #[pyo3(signature = (
         src,
@@ -264,61 +234,66 @@ impl PySparsePrior {
     ))]
     pub fn from_edges<'py>(
         py: Python<'py>,
-        src: PyReadonlyArray1<'py, i32>,
-        dst: PyReadonlyArray1<'py, i32>,
-        weights: PyReadonlyArray1<'py, f32>,
+        src: R1I32<'py>,
+        dst: R1I32<'py>,
+        weights: R1F32<'py>,
         n_items: usize,
         relations: Option<Vec<String>>,
         row_norm: &str,
         relation_weights: Option<Vec<f32>>,
         drop_self_edges: bool,
     ) -> PyResult<Self> {
-        let src_s = slice1(&src, "src")?;
-        let dst_s = slice1(&dst, "dst")?;
-        let w_s = slice1(&weights, "weights")?;
-        if dst_s.len() != src_s.len() || w_s.len() != src_s.len() {
+        let s = slice1(&src, "src")?;
+        let d = slice1(&dst, "dst")?;
+        let w = slice1(&weights, "weights")?;
+        if d.len() != s.len() || w.len() != s.len() {
             return Err(PyValueError::new_err(format!(
-                "edge array lengths must match: src={}, dst={}, weights={}",
-                src_s.len(),
-                dst_s.len(),
-                w_s.len()
+                "edge array lengths differ: src={}, dst={}, weights={}",
+                s.len(),
+                d.len(),
+                w.len()
             )));
         }
         let norm = parse_row_norm(row_norm)?;
 
-        let (relation_names, rel_ids): (Vec<String>, Option<Vec<u32>>) = match relations {
-            Some(rel_list) => {
-                if rel_list.len() != src_s.len() {
+        let (relation_names, rel_ids) = match relations {
+            None => (Vec::new(), None),
+            Some(raw_rels) => {
+                if raw_rels.len() != s.len() {
                     return Err(PyValueError::new_err(format!(
-                        "relations length ({}) must match src length ({})",
-                        rel_list.len(),
-                        src_s.len()
+                        "relations length ({}) != src length ({})",
+                        raw_rels.len(),
+                        s.len()
                     )));
                 }
-                let unique: AHashSet<&str> = rel_list.iter().map(String::as_str).collect();
-                let mut names: Vec<String> = unique.into_iter().map(str::to_owned).collect();
+                let mut names: Vec<String> = raw_rels
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<AHashSet<&str>>()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
                 names.sort_unstable();
                 if u32::try_from(names.len()).is_err() {
                     return Err(PyValueError::new_err("too many unique relations (exceeds u32::MAX)"));
                 }
-                let name_to_id: AHashMap<&str, u32> = names
+                let lookup: AHashMap<&str, u32> = names
                     .iter()
                     .enumerate()
-                    .map(|(idx, s)| (s.as_str(), idx as u32))
+                    .map(|(i, name)| (name.as_str(), i as u32))
                     .collect();
-                let ids: Vec<u32> = rel_list.iter().map(|s| name_to_id[s.as_str()]).collect();
+                let ids: Vec<u32> = raw_rels.iter().map(|r| lookup[r.as_str()]).collect();
                 (names, Some(ids))
             }
-            None => (Vec::new(), None),
         };
 
         let inner = py
             .detach(|| {
                 SparsePrior::from_edges(
                     n_items,
-                    src_s,
-                    dst_s,
-                    w_s,
+                    s,
+                    d,
+                    w,
                     rel_ids.as_deref(),
                     relation_weights.as_deref(),
                     drop_self_edges,
@@ -329,42 +304,35 @@ impl PySparsePrior {
         Ok(Self { inner, relation_names })
     }
 
-    /// Return relation names attached to directed edge `src -> dst` (empty if absent or out of bounds).
     pub fn relations_for_edge(&self, src: i64, dst: i64) -> PyResult<Vec<String>> {
         if src < 0 || dst < 0 {
             return Err(PyValueError::new_err(format!(
                 "src ({src}) and dst ({dst}) must be non-negative"
             )));
         }
-        let rels = self.inner.relations_for_edge(src as usize, dst as usize);
-        Ok(self.resolve_relation_names(rels))
+        Ok(self.resolve_relations(self.inner.relations_for_edge(src as usize, dst as usize)))
     }
 
-    /// Number of items (rows and columns) in this prior graph.
     #[getter]
     pub fn n_items(&self) -> usize {
         self.inner.n_items()
     }
 
-    /// Number of stored non-zero directed edges.
     #[getter]
     pub fn nnz(&self) -> usize {
         self.inner.indices().len()
     }
 
-    /// Per-row normalization mode (`"none"`, `"l1"`, or `"l2"`).
     #[getter]
     pub fn row_norm(&self) -> &'static str {
         row_norm_str(self.inner.row_norm())
     }
 
-    /// Sorted list of unique relation names recorded in this prior graph.
     #[getter]
     pub fn relation_names(&self) -> Vec<String> {
         self.relation_names.clone()
     }
 
-    /// Export underlying CSR arrays `(indptr, indices, data)`.
     pub fn csr<'py>(
         &self,
         py: Python<'py>,
@@ -380,60 +348,39 @@ impl PySparsePrior {
         )
     }
 
-    /// Serialize prior graph and relation names to a UTF-8 JSON string.
     pub fn to_json_str(&self) -> PyResult<String> {
-        let val = serialize_prior_value(self)?;
-        serde_json::to_string(&val).map_err(|e| PyValueError::new_err(format!("failed to serialize SparsePrior: {e}")))
+        let val = prior_to_json(self)?;
+        serde_json::to_string(&val).map_err(|e| encode_err("SparsePrior", e))
     }
 
-    /// Deserialize a `SparsePrior` from a JSON string produced by `to_json_str()`.
     #[staticmethod]
     pub fn from_json_str(s: &str) -> PyResult<Self> {
-        let val: serde_json::Value = serde_json::from_str(s)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SparsePrior: {e}")))?;
-        deserialize_prior_value(val)
+        let val: serde_json::Value = serde_json::from_str(s).map_err(|e| decode_err("SparsePrior", e))?;
+        prior_from_json(val)
     }
 
-    /// Pickle state getter.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let val = serialize_prior_value(self)?;
-        let bytes = serde_json::to_vec(&val)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize SparsePrior: {e}")))?;
-        Ok(PyBytes::new(py, &bytes))
+        let val = prior_to_json(self)?;
+        let raw = serde_json::to_vec(&val).map_err(|e| encode_err("SparsePrior", e))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
-    /// Pickle state setter.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        let val: serde_json::Value = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SparsePrior: {e}")))?;
-        let decoded = deserialize_prior_value(val)?;
-        self.inner = decoded.inner;
-        self.relation_names = decoded.relation_names;
+        *self = Self::_from_bytes(state)?;
         Ok(())
     }
 
-    /// Pickle reconstruction helper.
     #[staticmethod]
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
-        let val: serde_json::Value = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize SparsePrior: {e}")))?;
-        deserialize_prior_value(val)
+        let val: serde_json::Value = serde_json::from_slice(state).map_err(|e| decode_err("SparsePrior", e))?;
+        prior_from_json(val)
     }
 
-    /// Pickle reduction hook.
     pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
-        let cls = py.get_type::<Self>();
-        let loader = cls.getattr("_from_bytes")?.unbind();
-        let state = self.__getstate__(py)?;
-        Ok((loader, (state,)))
+        pickle_reduce::<Self>(py, self.__getstate__(py)?)
     }
 }
 
-/// Blend a collaborative-filtering CSR item-item graph with a directed `SparsePrior`.
-///
-/// Optionally applies per-row normalization (`"none"`, `"l1"`, or `"l2"`) to the
-/// blended output rows when `row_norm` is specified (`None` keeps the exact convex
-/// combination returned by the Rust core).
 #[pyfunction]
 #[pyo3(signature = (
     indptr,
@@ -447,11 +394,12 @@ impl PySparsePrior {
     preserve_empty_prior_rows = true,
     sort_by_score_desc = false,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn blend_csr_graphs<'py>(
     py: Python<'py>,
-    indptr: PyReadonlyArray1<'py, i64>,
-    indices: PyReadonlyArray1<'py, i32>,
-    data: PyReadonlyArray1<'py, f32>,
+    indptr: R1I64<'py>,
+    indices: R1I32<'py>,
+    data: R1F32<'py>,
     n_items: usize,
     prior: &PySparsePrior,
     weight: f32,
@@ -459,37 +407,30 @@ pub fn blend_csr_graphs<'py>(
     top_k: Option<usize>,
     preserve_empty_prior_rows: bool,
     sort_by_score_desc: bool,
-) -> PyResult<(
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<f32>>,
-)> {
+) -> CsrTuple<'py> {
     let ip = slice1(&indptr, "indptr")?;
     let ix = slice1(&indices, "indices")?;
     let dt = slice1(&data, "data")?;
     if n_items != prior.inner.n_items() {
         return Err(PyValueError::new_err(format!(
-            "n_items ({n_items}) must match prior.n_items ({})",
+            "n_items ({n_items}) != prior.n_items ({})",
             prior.inner.n_items()
         )));
     }
-    let expected_indptr = n_items
+    let expected = n_items
         .checked_add(1)
         .ok_or_else(|| PyValueError::new_err("n_items + 1 overflows usize"))?;
-    if ip.len() != expected_indptr {
+    if ip.len() != expected {
         return Err(PyValueError::new_err(format!(
-            "indptr length ({}) must equal n_items + 1 ({expected_indptr})",
+            "indptr length ({}) != n_items + 1 ({expected})",
             ip.len()
         )));
     }
-    let norm = match row_norm {
-        Some(s) => Some(parse_row_norm(s)?),
-        None => None,
-    };
+    let post_norm = row_norm.map(parse_row_norm).transpose()?;
     let prior_ref = &prior.inner;
     let (out_ip, out_ix, mut out_dt) = py
         .detach(|| {
-            rust_blend_csr_graphs(
+            core_blend_csr(
                 ip,
                 ix,
                 dt,
@@ -501,8 +442,8 @@ pub fn blend_csr_graphs<'py>(
             )
         })
         .into_py_result()?;
-    if let Some(rn) = norm {
-        normalize_csr_rows(&out_ip, &mut out_dt, rn)?;
+    if let Some(rn) = post_norm {
+        rescale_rows_inplace(&out_ip, &mut out_dt, rn)?;
     }
     Ok((
         out_ip.into_pyarray(py),
@@ -511,10 +452,6 @@ pub fn blend_csr_graphs<'py>(
     ))
 }
 
-/// Explain the predicted score `(x * W)[item_id] + bias` for a sparse CSR item-item matrix.
-///
-/// Returns `(total_score, bias, residual, contributions)` where each contribution tuple is
-/// `(history_item_id, history_weight, edge_weight, contribution, relations)`.
 #[pyfunction]
 #[pyo3(signature = (
     w_indptr,
@@ -528,13 +465,14 @@ pub fn blend_csr_graphs<'py>(
     bias = 0.0,
     sort_by_abs = true,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn explain_csr_score<'py>(
     py: Python<'py>,
-    w_indptr: PyReadonlyArray1<'py, i64>,
-    w_indices: PyReadonlyArray1<'py, i32>,
-    w_data: PyReadonlyArray1<'py, f32>,
-    hist_indices: PyReadonlyArray1<'py, i32>,
-    hist_weights: PyReadonlyArray1<'py, f32>,
+    w_indptr: R1I64<'py>,
+    w_indices: R1I32<'py>,
+    w_data: R1F32<'py>,
+    hist_indices: R1I32<'py>,
+    hist_weights: R1F32<'py>,
     item_id: i64,
     top_k: usize,
     prior: Option<&PySparsePrior>,
@@ -546,11 +484,11 @@ pub fn explain_csr_score<'py>(
     let dt = slice1(&w_data, "w_data")?;
     let h_ids = slice1(&hist_indices, "hist_indices")?;
     let h_ws = slice1(&hist_weights, "hist_weights")?;
-    if ip.is_empty() {
-        return Err(PyValueError::new_err("w_indptr must have length >= 1"));
-    }
-    let n_items = ip.len() - 1;
-    let target = validate_item_id(item_id, n_items, "item_id")?;
+    let n_items = ip
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| PyValueError::new_err("w_indptr must have length >= 1"))?;
+    let target = check_item_bounds(item_id, n_items, "item_id")?;
     if h_ids.len() != h_ws.len() {
         return Err(PyValueError::new_err(format!(
             "hist_indices length ({}) != hist_weights length ({})",
@@ -558,7 +496,7 @@ pub fn explain_csr_score<'py>(
             h_ws.len()
         )));
     }
-    validate_history_ids(h_ids, n_items, "hist_indices")?;
+    check_history_bounds(h_ids, n_items)?;
     if !bias.is_finite() {
         return Err(PyValueError::new_err(format!("bias must be finite, got {bias}")));
     }
@@ -566,21 +504,17 @@ pub fn explain_csr_score<'py>(
         && p.inner.n_items() != n_items
     {
         return Err(PyValueError::new_err(format!(
-            "prior.n_items ({}) must match matrix n_items ({n_items})",
+            "prior.n_items ({}) != matrix n_items ({n_items})",
             p.inner.n_items()
         )));
     }
     let prior_ref = prior.map(|p| &p.inner);
     let exp = py
-        .detach(|| rust_explain_csr_score(ip, ix, dt, n_items, h_ids, h_ws, target, top_k, sort_by_abs, prior_ref))
+        .detach(|| core_explain_csr(ip, ix, dt, n_items, h_ids, h_ws, target, top_k, sort_by_abs, prior_ref))
         .into_py_result()?;
     format_score_explanation(exp, prior, bias)
 }
 
-/// Explain the predicted score `(x * W)[item_id] + bias` for a dense row-major EASE weight matrix.
-///
-/// Returns `(total_score, bias, residual, contributions)` where each contribution tuple is
-/// `(history_item_id, history_weight, edge_weight, contribution, [])`.
 #[pyfunction]
 #[pyo3(signature = (
     weights,
@@ -592,12 +526,13 @@ pub fn explain_csr_score<'py>(
     bias = 0.0,
     sort_by_abs = true,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn explain_dense_ease_score<'py>(
     py: Python<'py>,
-    weights: PyReadonlyArray1<'py, f32>,
+    weights: R1F32<'py>,
     n_items: usize,
-    hist_indices: PyReadonlyArray1<'py, i32>,
-    hist_weights: PyReadonlyArray1<'py, f32>,
+    hist_indices: R1I32<'py>,
+    hist_weights: R1F32<'py>,
     item_id: i64,
     top_k: usize,
     bias: f32,
@@ -606,7 +541,7 @@ pub fn explain_dense_ease_score<'py>(
     let w = slice1(&weights, "weights")?;
     let h_ids = slice1(&hist_indices, "hist_indices")?;
     let h_ws = slice1(&hist_weights, "hist_weights")?;
-    let target = validate_item_id(item_id, n_items, "item_id")?;
+    let target = check_item_bounds(item_id, n_items, "item_id")?;
     if h_ids.len() != h_ws.len() {
         return Err(PyValueError::new_err(format!(
             "hist_indices length ({}) != hist_weights length ({})",
@@ -614,33 +549,22 @@ pub fn explain_dense_ease_score<'py>(
             h_ws.len()
         )));
     }
-    validate_history_ids(h_ids, n_items, "hist_indices")?;
+    check_history_bounds(h_ids, n_items)?;
     if !bias.is_finite() {
         return Err(PyValueError::new_err(format!("bias must be finite, got {bias}")));
     }
     let exp = py
-        .detach(|| rust_explain_dense_ease_score(w, n_items, h_ids, h_ws, target, top_k, sort_by_abs))
+        .detach(|| core_explain_ease(w, n_items, h_ids, h_ws, target, top_k, sort_by_abs))
         .into_py_result()?;
     format_score_explanation(exp, None, bias)
 }
 
-/// Explain a latent factor model score `bias + dot(user_vec, item_vec)`.
-///
-/// Returns `(total_score, bias, residual, contributions)` where each contribution tuple is
-/// `(factor_index, user_value, item_value, contribution)`.
 #[pyfunction]
-#[pyo3(signature = (
-    user_vec,
-    item_vec,
-    top_k = 5,
-    bias = 0.0,
-    item_id = 0,
-    sort_by_abs = true,
-))]
+#[pyo3(signature = (user_vec, item_vec, top_k = 5, bias = 0.0, item_id = 0, sort_by_abs = true))]
 pub fn explain_factor_score<'py>(
     py: Python<'py>,
-    user_vec: PyReadonlyArray1<'py, f32>,
-    item_vec: PyReadonlyArray1<'py, f32>,
+    user_vec: R1F32<'py>,
+    item_vec: R1F32<'py>,
     top_k: usize,
     bias: f32,
     item_id: i64,
@@ -664,19 +588,16 @@ pub fn explain_factor_score<'py>(
         return Err(PyValueError::new_err(format!("bias must be finite, got {bias}")));
     }
     let exp = py
-        .detach(|| rust_explain_factor_score(u, v, item_id as usize, bias, 0.0, 0.0, top_k, sort_by_abs))
+        .detach(|| core_explain_factor(u, v, item_id as usize, bias, 0.0, 0.0, top_k, sort_by_abs))
         .into_py_result()?;
-    let contributions = exp
+    let rows = exp
         .contributions
         .into_iter()
         .map(|c| (c.factor_idx, c.user_val, c.item_val, c.contribution))
         .collect();
-    Ok((exp.total_score, exp.bias, exp.residual, contributions))
+    Ok((exp.total_score, exp.bias, exp.residual, rows))
 }
 
-/// Recommend top-`n` items from an unordered basket or weighted history over a CSR item-item graph.
-///
-/// Returns `(item_ids_i32, scores_f32)`.
 #[pyfunction]
 #[pyo3(signature = (
     w_indptr,
@@ -690,64 +611,55 @@ pub fn explain_factor_score<'py>(
     active_mask = None,
     positive_only = true,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn recommend_from_items_csr<'py>(
     py: Python<'py>,
-    w_indptr: PyReadonlyArray1<'py, i64>,
-    w_indices: PyReadonlyArray1<'py, i32>,
-    w_data: PyReadonlyArray1<'py, f32>,
+    w_indptr: R1I64<'py>,
+    w_indices: R1I32<'py>,
+    w_data: R1F32<'py>,
     n_items: usize,
-    hist_indices: PyReadonlyArray1<'py, i32>,
-    hist_weights: Option<PyReadonlyArray1<'py, f32>>,
+    hist_indices: R1I32<'py>,
+    hist_weights: Option<R1F32<'py>>,
     n: usize,
     exclude_seen: bool,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
+    active_mask: Option<R1Bool<'py>>,
     positive_only: bool,
-) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
+) -> RecTuple<'py> {
     let ip = slice1(&w_indptr, "w_indptr")?;
     let ix = slice1(&w_indices, "w_indices")?;
     let dt = slice1(&w_data, "w_data")?;
     let h_ids = slice1(&hist_indices, "hist_indices")?;
-    let expected_indptr = n_items
+    let expected = n_items
         .checked_add(1)
         .ok_or_else(|| PyValueError::new_err("n_items + 1 overflows usize"))?;
-    if ip.len() != expected_indptr {
+    if ip.len() != expected {
         return Err(PyValueError::new_err(format!(
-            "w_indptr length ({}) must equal n_items + 1 ({expected_indptr})",
+            "w_indptr length ({}) != n_items + 1 ({expected})",
             ip.len()
         )));
     }
-    validate_history_ids(h_ids, n_items, "hist_indices")?;
-    let h_ws = match hist_weights.as_ref() {
-        Some(arr) => {
-            let s = slice1(arr, "hist_weights")?;
-            if s.len() != h_ids.len() {
-                return Err(PyValueError::new_err(format!(
-                    "hist_weights length ({}) != hist_indices length ({})",
-                    s.len(),
-                    h_ids.len()
-                )));
-            }
-            Some(s)
-        }
-        None => None,
-    };
-    let mask = match active_mask.as_ref() {
-        Some(arr) => {
-            let s = slice1(arr, "active_mask")?;
-            if s.len() != n_items {
-                return Err(PyValueError::new_err(format!(
-                    "active_mask length ({}) != n_items ({n_items})",
-                    s.len()
-                )));
-            }
-            Some(s)
-        }
-        None => None,
-    };
+    check_history_bounds(h_ids, n_items)?;
+    let h_ws = opt_slice1(hist_weights.as_ref(), "hist_weights")?;
+    if let Some(ws) = h_ws
+        && ws.len() != h_ids.len()
+    {
+        return Err(PyValueError::new_err(format!(
+            "hist_weights length ({}) != hist_indices length ({})",
+            ws.len(),
+            h_ids.len()
+        )));
+    }
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    if let Some(m) = mask
+        && m.len() != n_items
+    {
+        return Err(PyValueError::new_err(format!(
+            "active_mask length ({}) != n_items ({n_items})",
+            m.len()
+        )));
+    }
     let (ids, scores) = py
-        .detach(|| {
-            rust_recommend_from_items_csr(ip, ix, dt, n_items, h_ids, h_ws, n, exclude_seen, mask, positive_only)
-        })
+        .detach(|| core_recommend_from_items(ip, ix, dt, n_items, h_ids, h_ws, n, exclude_seen, mask, positive_only))
         .into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }

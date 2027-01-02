@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import typing
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -10,6 +9,36 @@ if TYPE_CHECKING:
 
 from .. import _rusket as _rust
 from ..model import ImplicitRecommender
+
+
+def _to_csr_f32(matrix: Any, label: str = "interactions") -> Any:
+    import numpy as np
+    from scipy import sparse as sp
+
+    from .._internal._validation import canonicalize_csr
+
+    if sp.issparse(matrix):
+        return canonicalize_csr(matrix, dtype=np.float32)
+    if isinstance(matrix, np.ndarray):
+        return sp.csr_matrix(matrix.astype(np.float32))
+    raise TypeError(f"Expected scipy sparse matrix or numpy array for {label}, got {type(matrix)}")
+
+
+def _compute_popularity_weights(indices: np.ndarray, n_items: int, scheme: str) -> np.ndarray:
+    import numpy as np
+
+    freq = np.bincount(indices, minlength=n_items).astype(np.float64)
+    freq /= max(float(freq.sum()), 1.0)
+    if scheme == "sqrt":
+        weights = np.sqrt(freq).astype(np.float32)
+    elif scheme == "log":
+        weights = np.log1p(freq * n_items).astype(np.float32)
+        weights /= max(float(np.max(weights)), 1e-9)
+    elif scheme == "linear":
+        weights = freq.astype(np.float32)
+    else:
+        raise ValueError(f"Unknown popularity_weighting: '{scheme}'. Must be one of: 'none', 'sqrt', 'log', 'linear'.")
+    return np.maximum(weights, 1e-6)
 
 
 class ALS(ImplicitRecommender):
@@ -115,7 +144,7 @@ class ALS(ImplicitRecommender):
         use_cuda: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        resolved_cuda = kwargs.pop("use_gpu", use_cuda)
         super().__init__(**kwargs)
         self.factors = factors
         self.regularization = float(regularization)
@@ -134,7 +163,7 @@ class ALS(ImplicitRecommender):
         self.view_target = float(view_target)
         from .._internal._config import _resolve_cuda
 
-        self.use_cuda = _resolve_cuda(_use_cuda)
+        self.use_cuda = _resolve_cuda(resolved_cuda)
         self._user_factors: Any = None
         self._item_factors: Any = None
         self._n_users: int = 0
@@ -154,6 +183,10 @@ class ALS(ImplicitRecommender):
             f"ALS(factors={self.factors}, regularization={self.regularization}, "
             f"alpha={self.alpha}, iterations={self.iterations})"
         )
+
+    def _require_ready(self) -> None:
+        if self._user_factors is None:
+            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
 
     def fit(self, interactions: Any = None, *, view_matrix: Any = None) -> ALS:
         """Fit the model to the user-item interaction matrix.
@@ -178,99 +211,75 @@ class ALS(ImplicitRecommender):
             interactions = getattr(self, "_prepared_interactions", None)
             if interactions is None:
                 raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
-        import numpy as np
-        from scipy import sparse as sp
-
         if self.fitted:
             raise RuntimeError("Model is already fitted. Create a new instance to refit.")
 
+        import numpy as np
+        from scipy import sparse as sp
+
         from .._internal._validation import canonicalize_csr
 
-        if sp.issparse(interactions):
-            csr = canonicalize_csr(interactions, dtype=np.float32)
-        elif isinstance(interactions, np.ndarray):
-            csr = sp.csr_matrix(interactions.astype(np.float32))
-        else:
-            raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
+        csr = _to_csr_f32(interactions, "interactions")
 
-        # VALS: merge view interactions into the main matrix
         if view_matrix is not None:
             if sp.issparse(view_matrix):
-                view_csr = sp.csr_matrix(view_matrix, dtype=np.float32)
+                views = sp.csr_matrix(view_matrix, dtype=np.float32)
             elif isinstance(view_matrix, np.ndarray):
-                view_csr = sp.csr_matrix(view_matrix.astype(np.float32))
+                views = sp.csr_matrix(view_matrix.astype(np.float32))
             else:
                 raise TypeError(f"Expected sparse matrix or ndarray for view_matrix, got {type(view_matrix)}")
-            if view_csr.shape != csr.shape:
-                raise ValueError(f"view_matrix shape {view_csr.shape} != interactions shape {csr.shape}")
-            # Scale purchase entries: data encodes confidence. We use 1.0 for purchases.
-            # Scale view entries: use (alpha_view / alpha) * view_target as the data value,
-            # so that confidence = 1 + alpha * data = 1 + alpha_view * view_target
-            # This gives views intermediate confidence between unobserved (1) and purchase (1+alpha)
-            view_only = view_csr - view_csr.multiply(csr.astype(bool))  # views not already purchased
+            if views.shape != csr.shape:
+                raise ValueError(f"view_matrix shape {views.shape} != interactions shape {csr.shape}")
+            # Encode non-purchased views with scaled confidence between 1 and 1 + alpha.
+            view_only = views - views.multiply(csr.astype(bool))
             view_only.eliminate_zeros()
             if view_only.nnz > 0:
-                scale = (self.alpha_view * self.view_target) / max(self.alpha, 1e-9)
-                view_only.data[:] = scale
+                view_only.data[:] = (self.alpha_view * self.view_target) / max(self.alpha, 1e-9)
                 csr = csr + view_only
                 csr.sum_duplicates()
 
-        # SciPy's C++ algorithms overflow int32 for nnz > 1B, so skip canonical
-        # format enforcement on very large matrices.
         csr = canonicalize_csr(csr, dtype=np.float32)
-
-        n_users, n_items = typing.cast(tuple[int, int], csr.shape)
+        n_users, n_items = int(csr.shape[0]), int(csr.shape[1])
         indptr = np.asarray(csr.indptr, dtype=np.int64)
         indices = np.asarray(csr.indices, dtype=np.int32)
         data = np.asarray(csr.data, dtype=np.float32)
 
-        # Compute item popularity weights for eALS
-        item_pop_weights = None
-        if self.use_eals and self.popularity_weighting != "none":
-            col_sums = np.bincount(indices, minlength=n_items).astype(np.float64)
-            col_sums /= max(col_sums.sum(), 1.0)  # normalize to probabilities
-            if self.popularity_weighting == "sqrt":
-                item_pop_weights = np.sqrt(col_sums).astype(np.float32)
-            elif self.popularity_weighting == "log":
-                item_pop_weights = np.log1p(col_sums * n_items).astype(np.float32)
-                item_pop_weights /= max(float(np.max(item_pop_weights)), 1e-9)
-            elif self.popularity_weighting == "linear":
-                item_pop_weights = col_sums.astype(np.float32)
-            else:
-                raise ValueError(
-                    f"Unknown popularity_weighting: '{self.popularity_weighting}'. "
-                    "Must be one of: 'none', 'sqrt', 'log', 'linear'."
-                )
-            # Ensure minimum weight so rare items aren't zeroed out
-            item_pop_weights = np.maximum(item_pop_weights, 1e-6)
-
-        self._user_factors, self._item_factors, self._global_bias, self._user_biases, self._item_biases = (
-            _rust.als_fit_implicit(
-                indptr,
-                indices,
-                data,
-                n_users,
-                n_items,
-                self.factors,
-                self.regularization,
-                self.alpha,
-                self.iterations,
-                self.seed,
-                bool(self.verbose),
-                self.cg_iters,
-                self.use_cholesky,
-                self.anderson_m,
-                self.use_eals,
-                self.eals_iters,
-                item_pop_weights,
-                self.use_biases,
-            )
+        pop_weights = (
+            _compute_popularity_weights(indices, n_items, self.popularity_weighting)
+            if self.use_eals and self.popularity_weighting != "none"
+            else None
         )
+
+        uf, itf, gb, ub, ib = _rust.als_fit_implicit(
+            indptr,
+            indices,
+            data,
+            n_users,
+            n_items,
+            self.factors,
+            self.regularization,
+            self.alpha,
+            self.iterations,
+            self.seed,
+            bool(self.verbose),
+            self.cg_iters,
+            self.use_cholesky,
+            self.anderson_m,
+            self.use_eals,
+            self.eals_iters,
+            pop_weights,
+            self.use_biases,
+        )
+        self._user_factors = uf
+        self._item_factors = itf
+        self._global_bias = gb
+        self._user_biases = ub
+        self._item_biases = ib
         self._n_users = n_users
         self._n_items = n_items
         self._fit_indptr = indptr
         self._fit_indices = indices
-        self._item_pop_weights = item_pop_weights
+        self._item_pop_weights = pop_weights
         self.fitted = True
         return self
 
@@ -300,17 +309,11 @@ class ALS(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-
-        # Validate indices
+        self._require_ready()
         indices = np.asarray(user_items, dtype=np.int32)
-        if len(indices) > 0:
-            if indices.min() < 0 or indices.max() >= self._n_items:
-                raise ValueError(f"Item indices must be between 0 and {self._n_items - 1}")
-
-        # We assume all interactions have a value of 1.0 for now
+        if indices.size > 0 and (int(indices.min()) < 0 or int(indices.max()) >= self._n_items):
+            raise ValueError(f"Item indices must be between 0 and {self._n_items - 1}")
         data = np.ones_like(indices, dtype=np.float32)
-
         return _rust.als_recalculate_user(
             self._item_factors,
             indices,
@@ -335,14 +338,14 @@ class ALS(ImplicitRecommender):
         """Top-N items for a user. Set exclude_seen=False to include already-seen items."""
         import numpy as np
 
-        self._check_fitted()
+        self._require_ready()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        mask = self._resolve_active_mask(active_items)
+        if n == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -350,43 +353,30 @@ class ALS(ImplicitRecommender):
             gpu = get_cuda_backend_safe()
             if gpu is not None:
                 backend, lib = gpu
-                scores = gpu_score_user(
-                    self._user_factors[user_id],
-                    self._item_factors,
-                    backend,
-                    lib,
-                )
-                # Add biases
+                scores = gpu_score_user(self._user_factors[user_id], self._item_factors, backend, lib)
                 if self._user_biases is not None and self._item_biases is not None:
                     scores = scores + self._global_bias + self._user_biases[user_id] + self._item_biases
                 if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-                    start = self._fit_indptr[user_id]
-                    end = self._fit_indptr[user_id + 1]
-                    seen = self._fit_indices[start:end]
-                    scores[seen] = -np.inf
-                if active_mask is not None:
-                    scores[~active_mask] = -np.inf
+                    lo, hi = int(self._fit_indptr[user_id]), int(self._fit_indptr[user_id + 1])
+                    scores[self._fit_indices[lo:hi]] = -np.inf
+                if mask is not None:
+                    scores[~mask] = -np.inf
                 from .._internal._validation import top_n_finite
 
                 return top_n_finite(scores, n, index_dtype=np.int32)
 
-        if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-            exc_indptr = self._fit_indptr
-            exc_indices = self._fit_indices
-        else:
-            exc_indptr = None
-            exc_indices = None
-        ids, scores = _rust.als_recommend_items(  # type: ignore[call-arg]
+        use_exc = exclude_seen and self._fit_indptr is not None and self._fit_indices is not None
+        ids, scores = _rust.als_recommend_items(
             self._user_factors,
             self._item_factors,
             user_id,
             n,
-            exc_indptr,
-            exc_indices,
+            self._fit_indptr if use_exc else None,
+            self._fit_indices if use_exc else None,
             self._global_bias,
             self._user_biases,
             self._item_biases,
-            active_mask,
+            mask,
         )
         return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
@@ -441,31 +431,48 @@ class ALS(ImplicitRecommender):
                 f"factor dimension mismatch: user_factors has {uf.shape[1]}, item_factors has {itf.shape[1]}"
             )
 
-        model = cls(factors=uf.shape[1])
+        n_users, n_items = int(uf.shape[0]), int(itf.shape[0])
+        ub = None if user_biases is None else np.ascontiguousarray(user_biases, dtype=np.float32)
+        ib = None if item_biases is None else np.ascontiguousarray(item_biases, dtype=np.float32)
+        if ub is not None and ub.shape != (n_users,):
+            raise ValueError(f"user_biases shape {ub.shape} != expected ({n_users},)")
+        if ib is not None and ib.shape != (n_items,):
+            raise ValueError(f"item_biases shape {ib.shape} != expected ({n_items},)")
+
+        model = cls(factors=int(uf.shape[1]))
         model._user_factors = uf
         model._item_factors = itf
-        model._n_users, model._n_items = uf.shape[0], itf.shape[0]
+        model._n_users = n_users
+        model._n_items = n_items
         model._global_bias = float(global_bias)
-        model._user_biases = None if user_biases is None else np.ascontiguousarray(user_biases, dtype=np.float32)
-        model._item_biases = None if item_biases is None else np.ascontiguousarray(item_biases, dtype=np.float32)
-        if model._user_biases is not None and model._user_biases.shape != (model._n_users,):
-            raise ValueError(f"user_biases shape {model._user_biases.shape} != expected ({model._n_users},)")
-        if model._item_biases is not None and model._item_biases.shape != (model._n_items,):
-            raise ValueError(f"item_biases shape {model._item_biases.shape} != expected ({model._n_items},)")
-        for name, labels, expected in (
-            ("user_labels", user_labels, model._n_users),
-            ("item_labels", item_labels, model._n_items),
+        model._user_biases = ub
+        model._item_biases = ib
+        for attr, labels, expected in (
+            ("_user_labels", user_labels, n_users),
+            ("_item_labels", item_labels, n_items),
         ):
             if labels is None:
                 continue
             seq = list(labels)
             if len(seq) != expected:
-                raise ValueError(f"{name} has {len(seq)} entries but there are {expected} rows")
-            setattr(model, f"_{name}", seq)
-        # ponytail: no _fit_indptr/_fit_indices — there is no training matrix,
-        # so exclude_seen has nothing to exclude; callers pass exclude=.
+                raise ValueError(f"{attr[1:]} has {len(seq)} entries but there are {expected} rows")
+            setattr(model, attr, seq)
         model.fitted = True
         return model
+
+    def _resolve_batch_exclude(self, exclude: Any, exclude_seen: bool) -> tuple[np.ndarray, np.ndarray]:
+        import numpy as np
+
+        if exclude is not None:
+            from scipy import sparse as sp
+
+            exc = exclude if sp.isspmatrix_csr(exclude) else sp.csr_matrix(exclude)
+            if exc.shape != (self._n_users, self._n_items):
+                raise ValueError(f"exclude must have shape ({self._n_users}, {self._n_items}), got {exc.shape}")
+            return np.asarray(exc.indptr, dtype=np.int64), np.asarray(exc.indices, dtype=np.int32)
+        if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
+            return self._fit_indptr, self._fit_indices
+        return np.zeros(self._n_users + 1, dtype=np.int64), np.empty(0, dtype=np.int32)
 
     def batch_recommend(
         self,
@@ -504,124 +511,99 @@ class ALS(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
+        from .._internal._dependencies import import_optional_dependency
+
+        self._require_ready()
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if exclude is not None:
-            from scipy import sparse as sp
+        if format not in ("pandas", "polars", "spark"):
+            raise ValueError(f"Unknown format: {format}")
 
-            exc = exclude if sp.isspmatrix_csr(exclude) else sp.csr_matrix(exclude)
-            if exc.shape != (self._n_users, self._n_items):
-                raise ValueError(f"exclude must have shape ({self._n_users}, {self._n_items}), got {exc.shape}")
-            exc_indptr = np.asarray(exc.indptr, dtype=np.int64)
-            exc_indices = np.asarray(exc.indices, dtype=np.int32)
-        elif exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-            exc_indptr = self._fit_indptr
-            exc_indices = self._fit_indices
-        else:
-            exc_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-            exc_indices = np.array([], dtype=np.int32)
+        mask = self._resolve_active_mask(active_items)
+        exc_ip, exc_ix = self._resolve_batch_exclude(exclude, exclude_seen)
 
-        if active_mask is None:
-            u_ids, i_ids, scores = _rust.als_recommend_all(
+        if mask is None:
+            raw_u, raw_i, raw_s = _rust.als_recommend_all(
                 self._user_factors,
                 self._item_factors,
                 n,
-                exc_indptr,
-                exc_indices,
+                exc_ip,
+                exc_ix,
                 self._global_bias,
                 self._user_biases,
                 self._item_biases,
             )
-            u_ids_arr = np.asarray(u_ids)
-            i_ids_arr = np.asarray(i_ids)
-            scores_arr = np.asarray(scores)
-        elif n == 0 or not np.any(active_mask):
-            u_ids_arr = np.empty(0, dtype=np.int32)
-            i_ids_arr = np.empty(0, dtype=np.int32)
-            scores_arr = np.empty(0, dtype=np.float32)
+            u_arr, i_arr, s_arr = np.asarray(raw_u), np.asarray(raw_i), np.asarray(raw_s)
+        elif n == 0 or not np.any(mask):
+            u_arr = np.empty(0, dtype=np.int32)
+            i_arr = np.empty(0, dtype=np.int32)
+            s_arr = np.empty(0, dtype=np.float32)
         else:
-            u_parts: list[np.ndarray] = []
-            i_parts: list[np.ndarray] = []
-            s_parts: list[np.ndarray] = []
+            u_chunks: list[np.ndarray] = []
+            i_chunks: list[np.ndarray] = []
+            s_chunks: list[np.ndarray] = []
             for uid in range(self._n_users):
-                ids_u, scores_u = _rust.als_recommend_items(  # type: ignore[call-arg]
+                ids_u, sc_u = _rust.als_recommend_items(
                     self._user_factors,
                     self._item_factors,
                     uid,
                     n,
-                    exc_indptr,
-                    exc_indices,
+                    exc_ip,
+                    exc_ix,
                     self._global_bias,
                     self._user_biases,
                     self._item_biases,
-                    active_mask,
+                    mask,
                 )
                 if len(ids_u) > 0:
-                    u_parts.append(np.full(len(ids_u), uid, dtype=np.int32))
-                    i_parts.append(np.asarray(ids_u, dtype=np.int32))
-                    s_parts.append(np.asarray(scores_u, dtype=np.float32))
-            if u_parts:
-                u_ids_arr = np.concatenate(u_parts)
-                i_ids_arr = np.concatenate(i_parts)
-                scores_arr = np.concatenate(s_parts)
+                    u_chunks.append(np.full(len(ids_u), uid, dtype=np.int32))
+                    i_chunks.append(np.asarray(ids_u, dtype=np.int32))
+                    s_chunks.append(np.asarray(sc_u, dtype=np.float32))
+            if u_chunks:
+                u_arr = np.concatenate(u_chunks)
+                i_arr = np.concatenate(i_chunks)
+                s_arr = np.concatenate(s_chunks)
             else:
-                u_ids_arr = np.empty(0, dtype=np.int32)
-                i_ids_arr = np.empty(0, dtype=np.int32)
-                scores_arr = np.empty(0, dtype=np.float32)
+                u_arr = np.empty(0, dtype=np.int32)
+                i_arr = np.empty(0, dtype=np.int32)
+                s_arr = np.empty(0, dtype=np.float32)
 
         if format == "pandas":
-            # ponytail: build the pandas frame directly from numpy instead of
-            # round-tripping through polars — callers that only have pandas
-            # installed (e.g. Spark UDF workers) shouldn't be forced to import
-            # polars just to immediately call .to_pandas() on the result.
-            from rusket._internal._dependencies import import_optional_dependency
-
             pd = import_optional_dependency("pandas")
-
-            user_ids_out: np.ndarray = u_ids_arr
-            item_ids_out: np.ndarray = i_ids_arr
-            if self._user_labels is not None and len(self._user_labels) == self._n_users:
-                user_ids_out = np.asarray(self._user_labels, dtype=object)[u_ids_arr]
-            if self._item_labels is not None and len(self._item_labels) == self._n_items:
-                item_ids_out = np.asarray(self._item_labels, dtype=object)[i_ids_arr]
-            return pd.DataFrame({"user_id": user_ids_out, "item_id": item_ids_out, "score": scores_arr})
-
-        from rusket._internal._dependencies import import_optional_dependency
+            u_out: np.ndarray = (
+                np.asarray(self._user_labels, dtype=object)[u_arr]
+                if self._user_labels is not None and len(self._user_labels) == self._n_users
+                else u_arr
+            )
+            i_out: np.ndarray = (
+                np.asarray(self._item_labels, dtype=object)[i_arr]
+                if self._item_labels is not None and len(self._item_labels) == self._n_items
+                else i_arr
+            )
+            return pd.DataFrame({"user_id": u_out, "item_id": i_out, "score": s_arr})
 
         pl = import_optional_dependency("polars")
-
-        df = pl.DataFrame({"user_id": u_ids_arr, "item_id": i_ids_arr, "score": scores_arr})
+        df = pl.DataFrame({"user_id": u_arr, "item_id": i_arr, "score": s_arr})
         if self._user_labels is not None and len(self._user_labels) == self._n_users:
-            # Use categorical / explicit mapping
-            mapping = dict(enumerate(self._user_labels))
-            df = df.with_columns(pl.col("user_id").replace_strict(mapping, default=pl.col("user_id")).alias("user_id"))
-
+            u_map = dict(enumerate(self._user_labels))
+            df = df.with_columns(pl.col("user_id").replace_strict(u_map, default=pl.col("user_id")).alias("user_id"))
         if self._item_labels is not None and len(self._item_labels) == self._n_items:
-            mapping = dict(enumerate(self._item_labels))
-            df = df.with_columns(pl.col("item_id").replace_strict(mapping, default=pl.col("item_id")).alias("item_id"))
-
+            i_map = dict(enumerate(self._item_labels))
+            df = df.with_columns(pl.col("item_id").replace_strict(i_map, default=pl.col("item_id")).alias("item_id"))
         if format == "polars":
             return df
-        elif format == "spark":
-            from rusket._internal._dependencies import import_optional_dependency
 
-            pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
-            SparkSession = pyspark_sql.SparkSession
-
-            spark = SparkSession.getActiveSession()
-            if spark is None:
-                raise RuntimeError("No active SparkSession found. Initialize Spark first.")
-            return spark.createDataFrame(df.to_pandas())
-        else:
-            raise ValueError(f"Unknown format: {format}")
+        pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
+        spark = pyspark_sql.SparkSession.getActiveSession()
+        if spark is None:
+            raise RuntimeError("No active SparkSession found. Initialize Spark first.")
+        return spark.createDataFrame(df.to_pandas())
 
     def recommend_users(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
         """Top-N users for an item."""
         import numpy as np
 
-        self._check_fitted()
+        self._require_ready()
         if item_id < 0 or item_id >= self._n_items:
             raise ValueError(f"item_id {item_id} is out of bounds for model with {self._n_items} items.")
         ids, scores = _rust.als_recommend_users(
@@ -638,31 +620,31 @@ class ALS(ImplicitRecommender):
     @property
     def user_factors(self) -> Any:
         """User factor matrix (n_users, factors)."""
-        self._check_fitted()
+        self._require_ready()
         return self._user_factors
 
     @property
     def item_factors(self) -> Any:
         """Item factor matrix (n_items, factors)."""
-        self._check_fitted()
+        self._require_ready()
         return self._item_factors
 
     @property
     def global_bias(self) -> float:
         """Global bias μ (scalar). Zero when use_biases=False."""
-        self._check_fitted()
+        self._require_ready()
         return self._global_bias
 
     @property
     def user_biases(self) -> Any:
         """User bias vector b_u (n_users,). Zeros when use_biases=False."""
-        self._check_fitted()
+        self._require_ready()
         return self._user_biases
 
     @property
     def item_biases(self) -> Any:
         """Item bias vector b_i (n_items,). Zeros when use_biases=False."""
-        self._check_fitted()
+        self._require_ready()
         return self._item_biases
 
     def build_ann_index(
@@ -690,26 +672,21 @@ class ALS(ImplicitRecommender):
         index
             A fitted ANN index with a ``query()`` / ``kneighbors()`` method.
         """
-        self._check_fitted()
-
+        self._require_ready()
         if backend == "native":
             from ..export.ann import ApproximateNearestNeighbors
 
-            n_trees = kwargs.pop("n_trees", 10)
-            leaf_size = kwargs.pop("leaf_size", 30)
-            seed = kwargs.pop("seed", 42)
-            idx = ApproximateNearestNeighbors(n_trees=n_trees, leaf_size=leaf_size, seed=seed)
+            idx = ApproximateNearestNeighbors(
+                n_trees=kwargs.pop("n_trees", 10),
+                leaf_size=kwargs.pop("leaf_size", 30),
+                seed=kwargs.pop("seed", 42),
+            )
             return idx.fit(self._item_factors)
-        elif backend == "faiss":
+        if backend == "faiss":
             from ..export.faiss_ann import FAISSIndex
 
             return FAISSIndex(index_type=index_type, **kwargs).build(self._item_factors)
-        else:
-            raise ValueError(f"Unknown backend: '{backend}'. Must be 'native' or 'faiss'.")
-
-    def _check_fitted(self) -> None:
-        if self._user_factors is None:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
+        raise ValueError(f"Unknown backend: '{backend}'. Must be 'native' or 'faiss'.")
 
 
 class eALS(ALS):

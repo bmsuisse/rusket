@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -13,7 +14,6 @@ from .._internal._type_utils import is_dataframe_empty
 class RuleMinerMixin:
     """Mixin for association rules and recommendations on frequent itemset models."""
 
-    # Cache: (metric, min_threshold) -> rules DataFrame
     _rules_cache: dict[tuple[str, float], Any] | None = None
 
     def _invalidate_rules_cache(self) -> None:
@@ -45,48 +45,37 @@ class RuleMinerMixin:
         from ..miners.association_rules import _ALL_METRICS
         from ..miners.association_rules import association_rules as _assoc_rules
 
-        if return_metrics is None:
-            return_metrics = _ALL_METRICS
+        metrics = _ALL_METRICS if return_metrics is None else return_metrics
+        freq_df = getattr(self, "_result", None)
+        if freq_df is None:
+            freq_df = self.fit().predict()  # type: ignore
 
-        # Reuse cached mining result if already fitted; otherwise run fit() once.
-        df_freq = getattr(self, "_result", None)
-        if df_freq is None:
-            df_freq = self.fit().predict()  # type: ignore
+        convert = getattr(self, "_convert_to_orig_type", None)
 
-        is_empty = is_dataframe_empty(df_freq)
-
-        if is_empty:
+        if is_dataframe_empty(freq_df):
             from .._internal._dependencies import import_optional_dependency
 
             pd = import_optional_dependency("pandas")
+            empty = pd.DataFrame(columns=["antecedents", "consequents", *metrics])
+            return convert(empty) if callable(convert) else empty
 
-            empty_df = pd.DataFrame(columns=["antecedents", "consequents"] + return_metrics)
-            convert = getattr(self, "_convert_to_orig_type", None)
-            if callable(convert):
-                return convert(empty_df)
-            return empty_df
-
-        # self._num_itemsets must be set by Model.__init__
         num_itemsets = getattr(self, "_num_itemsets", None)
         if num_itemsets is None:
             try:
-                num_itemsets = len(df_freq)
+                num_itemsets = len(freq_df)
             except TypeError:
-                num_itemsets = getattr(df_freq, "height", None)
+                num_itemsets = getattr(freq_df, "height", None)
                 if num_itemsets is None:
-                    num_itemsets = df_freq.count() if hasattr(df_freq, "count") else 0
+                    num_itemsets = freq_df.count() if hasattr(freq_df, "count") else 0
 
-        result_df = _assoc_rules(
-            df_freq,
+        rules = _assoc_rules(
+            freq_df,
             num_itemsets=num_itemsets,
             metric=metric,
             min_threshold=min_threshold,
-            return_metrics=return_metrics,
+            return_metrics=metrics,
         )
-        convert = getattr(self, "_convert_to_orig_type", None)
-        if callable(convert):
-            return convert(result_df)
-        return result_df
+        return convert(rules) if callable(convert) else rules
 
     def rules_grouped(
         self,
@@ -118,15 +107,13 @@ class RuleMinerMixin:
         pyspark.sql.DataFrame
             A PySpark DataFrame containing association rules for each group.
         """
-        from ..integrations.grouped import rules_grouped
+        from ..integrations.grouped import rules_grouped as _rules_grouped
 
-        if num_itemsets is None:
-            num_itemsets = getattr(self, "_num_itemsets", 0)
-
-        return rules_grouped(
+        count = getattr(self, "_num_itemsets", 0) if num_itemsets is None else num_itemsets
+        return _rules_grouped(
             df=df_freq,
             group_col=group_col,
-            num_itemsets=num_itemsets,  # type: ignore[arg-type]
+            num_itemsets=count,  # type: ignore[arg-type]
             metric=metric,
             min_threshold=min_threshold,
         )
@@ -152,52 +139,43 @@ class RuleMinerMixin:
         min_threshold=1.0)``.  Call :meth:`_invalidate_rules_cache` to force
         a re-computation after re-mining.
         """
-        cache_key = ("lift", 1.0)
-        if self._rules_cache is None or cache_key not in self._rules_cache:
+        key = ("lift", 1.0)
+        if self._rules_cache is None or key not in self._rules_cache:
             rules = self.association_rules(metric="lift", min_threshold=1.0)
             if self._rules_cache is None:
                 self._rules_cache = {}
-            self._rules_cache[cache_key] = rules
+            self._rules_cache[key] = rules
 
-        rules_df = self._rules_cache[cache_key]
-
-        is_empty = is_dataframe_empty(rules_df)
-
-        if is_empty:
+        rules_df = self._rules_cache[key]
+        if is_dataframe_empty(rules_df):
             return []
 
-        # Ensure we are working with Pandas for recommend_for_cart logic since we use .apply()
         from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
-
         if not isinstance(rules_df, pd.DataFrame):
-            if hasattr(rules_df, "to_pandas"):
-                rules_df = rules_df.to_pandas()
-            else:
-                rules_df = rules_df.toPandas()
+            rules_df = rules_df.to_pandas() if hasattr(rules_df, "to_pandas") else rules_df.toPandas()
 
-        cart_set = set(items)
-        valid_rules = rules_df[rules_df["antecedents"].apply(lambda ant: set(ant).issubset(cart_set))].sort_values(
+        cart = set(items)
+        matched = rules_df[rules_df["antecedents"].map(lambda ant: set(ant).issubset(cart))].sort_values(
             by=["lift", "confidence"], ascending=False
         )
-
-        if valid_rules.empty:
+        if matched.empty:
             return []
 
-        suggestions: list[Any] = []
-        for consequents in valid_rules["consequents"]:
+        recs: list[Any] = []
+        seen = set(cart)
+        for consequents in matched["consequents"]:
             for item in consequents:
-                if item not in cart_set and item not in suggestions:
-                    suggestions.append(item)
-                    if len(suggestions) >= n:
-                        return suggestions
-        return suggestions
+                if item not in seen:
+                    seen.add(item)
+                    recs.append(item)
+                    if len(recs) >= n:
+                        return recs
+        return recs
 
     def recommend_items(self, items: list[Any], n: int = 5) -> list[Any]:
         """Deprecated: use :meth:`recommend_for_cart` instead."""
-        import warnings
-
         warnings.warn(
             "RuleMinerMixin.recommend_items() is deprecated. Use recommend_for_cart() instead.",
             DeprecationWarning,

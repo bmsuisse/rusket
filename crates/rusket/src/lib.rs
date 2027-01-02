@@ -3,7 +3,6 @@
 //! `rusket` has zero Python/PyO3 dependencies and does not install a global allocator.
 //! Feature flags let downstream Rust consumers pull in only the algorithm families they need.
 
-#![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod data;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import inspect
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -79,6 +80,35 @@ class OptunaSearchSpace:
     def categorical(cls, name: str, choices: list[Any]) -> OptunaSearchSpace:
         """Categorical parameter."""
         return cls(name=name, kind="categorical", choices=choices)
+
+
+def _default_als_space() -> list[OptunaSearchSpace]:
+    return [
+        OptunaSearchSpace.int("factors", 16, 256, log=True),
+        OptunaSearchSpace.float("alpha", 1.0, 100.0, log=True),
+        OptunaSearchSpace.float("regularization", 1e-4, 1.0, log=True),
+        OptunaSearchSpace.int("iterations", 5, 50),
+        OptunaSearchSpace.categorical("use_eals", [True, False]),
+        OptunaSearchSpace.categorical("popularity_weighting", ["none", "sqrt", "log", "linear"]),
+        OptunaSearchSpace.categorical("use_biases", [True, False]),
+        OptunaSearchSpace.int("anderson_m", 0, 5),
+    ]
+
+
+def _sample_params(trial: Any, space: list[OptunaSearchSpace]) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for entry in space:
+        if entry.kind == "categorical":
+            params[entry.name] = trial.suggest_categorical(entry.name, entry.choices)
+            continue
+        kw: dict[str, Any] = {"log": entry.log}
+        if entry.step is not None:
+            kw["step"] = entry.step
+        if entry.kind == "int":
+            params[entry.name] = trial.suggest_int(entry.name, entry.low, entry.high, **kw)
+        elif entry.kind == "float":
+            params[entry.name] = trial.suggest_float(entry.name, entry.low, entry.high, **kw)
+    return params
 
 
 def optuna_optimize(
@@ -189,171 +219,109 @@ def optuna_optimize(
             n_trials=50, mlflow_tracking=True,
         )
     """
-    from .model_selection import (
-        CrossValidationResult,
-        OptunaPruningCallback,
-        cross_validate,
-    )
+    from .._internal._dependencies import import_optional_dependency
+    from .model_selection import CrossValidationResult, OptunaPruningCallback, cross_validate
 
     try:
-        from .._internal._dependencies import import_optional_dependency
-
         optuna = import_optional_dependency("optuna")
-    except ImportError as e:
-        raise ImportError("Optuna is required for optuna_optimize(). Install it with: pip install optuna") from e
+    except ImportError as err:
+        raise ImportError("Optuna is required for optuna_optimize(). Install it with: pip install optuna") from err
 
-    if search_space is None:
-        search_space = [
-            OptunaSearchSpace.int("factors", 16, 256, log=True),
-            OptunaSearchSpace.float("alpha", 1.0, 100.0, log=True),
-            OptunaSearchSpace.float("regularization", 1e-4, 1.0, log=True),
-            OptunaSearchSpace.int("iterations", 5, 50),
-            OptunaSearchSpace.categorical("use_eals", [True, False]),
-            OptunaSearchSpace.categorical("popularity_weighting", ["none", "sqrt", "log", "linear"]),
-            OptunaSearchSpace.categorical("use_biases", [True, False]),
-            OptunaSearchSpace.int("anderson_m", 0, 5),
-        ]
+    space = _default_als_space() if search_space is None else search_space
+    trial_records: list[dict[str, Any]] = []
 
-    all_trial_results: list[dict[str, Any]] = []
-
-    def _objective(trial: Any) -> float:
-        params: dict[str, Any] = {}
-        for sp in search_space:  # type: ignore[union-attr]
-            if sp.kind == "int":
-                kw: dict[str, Any] = {"log": sp.log}
-                if sp.step is not None:
-                    kw["step"] = sp.step
-                params[sp.name] = trial.suggest_int(sp.name, sp.low, sp.high, **kw)
-            elif sp.kind == "float":
-                kw = {"log": sp.log}
-                if sp.step is not None:
-                    kw["step"] = sp.step
-                params[sp.name] = trial.suggest_float(sp.name, sp.low, sp.high, **kw)
-            elif sp.kind == "categorical":
-                params[sp.name] = trial.suggest_categorical(sp.name, sp.choices)
-
-        cv_callbacks = [OptunaPruningCallback(trial)] if enable_pruning else None
-
-        result = cross_validate(
+    def objective(trial: Any) -> float:
+        params = _sample_params(trial, space)
+        cv_cbs = [OptunaPruningCallback(trial)] if enable_pruning else None
+        cv_res = cross_validate(
             model_class=model_class,
             df=df,
             user_col=user_col,
             item_col=item_col,
             rating_col=rating_col,
-            param_grid={k_: [v] for k_, v in params.items()},
+            param_grid={key: [val] for key, val in params.items()},
             n_folds=n_folds,
             k=k,
             metric=metric,
             refit_best=False,
             verbose=False,
             seed=seed,
-            callbacks=cv_callbacks,
+            callbacks=cv_cbs,
         )
-        all_trial_results.append(result.results[0])
-
+        trial_records.append(cv_res.results[0])
         if verbose:
-            params_str = " ".join(f"{k_}={v}" for k_, v in params.items())
-            logger.info(f"Trial {trial.number}: {metric}@{k}={result.best_score:.4f}  {params_str}")
+            summary = " ".join(f"{key}={val}" for key, val in params.items())
+            logger.info(f"Trial {trial.number}: {metric}@{k}={cv_res.best_score:.4f}  {summary}")
+        return cv_res.best_score
 
-        return result.best_score
-
-    # --- Build callback list ---
-    all_callbacks: list[Any] = list(callbacks) if callbacks else []
-
+    active_cbs: list[Any] = list(callbacks) if callbacks else []
     if mlflow_tracking:
         try:
             from optuna_integration import MLflowCallback
-        except ImportError as e:
+        except ImportError as err:
             raise ImportError(
                 "MLflow tracking requires 'mlflow' and 'optuna-integration'. "
                 "Install them with: pip install mlflow optuna-integration"
-            ) from e
-        mlflow_cb = MLflowCallback(
-            metric_name=metric,
-            create_experiment=False,
-            mlflow_kwargs={"nested": True},
+            ) from err
+        active_cbs.insert(
+            0,
+            MLflowCallback(metric_name=metric, create_experiment=False, mlflow_kwargs={"nested": True}),
         )
-        all_callbacks.insert(0, mlflow_cb)
 
-    # We temporarily suppress optuna's own verbose logging which conflicts
-    # with our standard logging and tqdm progress bars.
-    original_verbosity = optuna.logging.get_verbosity()
+    prev_verbosity = optuna.logging.get_verbosity()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-    # Use our own tqdm progress bar instead of Optuna's built-in one,
-    # which can get stuck / show incorrect percentages.
-    _pbar = None
+    pbar = None
     if verbose:
         try:
             from tqdm.auto import tqdm
 
-            _pbar = tqdm(total=n_trials, desc="🔍 Optuna hyperparameter search", unit="trial")
+            pbar = tqdm(total=n_trials, desc="Optuna hyperparameter search", unit="trial")
         except ImportError:
             pass
 
-    def _progress_callback(study: Any, trial: Any) -> None:  # noqa: ARG001
-        if _pbar is not None:
+    if pbar is not None:
+
+        def _on_trial(st: Any, _trial: Any) -> None:
             try:
-                best = study.best_trial
-                _pbar.set_postfix_str(f"best trial: {best.number}, best value: {best.value:.6f}")
+                best = st.best_trial
+                pbar.set_postfix_str(f"best trial: {best.number}, best value: {best.value:.6f}")
             except ValueError:
-                _pbar.set_postfix_str("no completed trials yet")
-            _pbar.update(1)
+                pbar.set_postfix_str("no completed trials yet")
+            pbar.update(1)
 
-    if _pbar is not None:
-        all_callbacks.append(_progress_callback)
+        active_cbs.append(_on_trial)
 
     try:
-        # Create or reuse study
-        if study is None:
-            study = optuna.create_study(direction="maximize", **study_kwargs)
-
-        study.optimize(
-            _objective,
-            n_trials=n_trials,
-            callbacks=all_callbacks or None,
-            show_progress_bar=False,
-        )
+        active_study = optuna.create_study(direction="maximize", **study_kwargs) if study is None else study
+        active_study.optimize(objective, n_trials=n_trials, callbacks=active_cbs or None, show_progress_bar=False)
     finally:
-        if _pbar is not None:
-            _pbar.close()
-        optuna.logging.set_verbosity(original_verbosity)
+        if pbar is not None:
+            pbar.close()
+        optuna.logging.set_verbosity(prev_verbosity)
 
     try:
-        best_params = study.best_trial.params
-        best_score = study.best_trial.value or 0.0
+        best_params = active_study.best_trial.params
+        best_score = active_study.best_trial.value or 0.0
     except ValueError:
         logger.warning("Optuna study finished with no completed trials (all trials were pruned or failed).")
-        return CrossValidationResult(
-            best_params={},
-            best_score=0.0,
-            results=all_trial_results,
-            best_model=None,
-        )
+        return CrossValidationResult(best_params={}, best_score=0.0, results=trial_records, best_model=None)
 
     if verbose:
         logger.info(f"Best: {metric}@{k}={best_score:.4f}  params={best_params}")
 
-    # Optionally refit on the full dataset
-    best_model: Any = None
+    best_model = None
     if refit_best:
-        import inspect
-
-        init_params = inspect.signature(model_class.__init__).parameters
-        from_kw: dict[str, Any] = {
-            "user_col": user_col,
-            "item_col": item_col,
-            **best_params,
-        }
-        if "seed" in init_params and "seed" not in from_kw:
-            from_kw["seed"] = seed
+        init_sig = inspect.signature(model_class.__init__).parameters
+        kw: dict[str, Any] = {"user_col": user_col, "item_col": item_col, **best_params}
+        if "seed" in init_sig and "seed" not in kw:
+            kw["seed"] = seed
         if rating_col is not None:
-            from_kw["rating_col"] = rating_col
-        best_model = model_class.from_transactions(df, **from_kw).fit()
+            kw["rating_col"] = rating_col
+        best_model = model_class.from_transactions(df, **kw).fit()
 
     return CrossValidationResult(
         best_params=best_params,
         best_score=best_score,
-        results=all_trial_results,
+        results=trial_records,
         best_model=best_model,
     )

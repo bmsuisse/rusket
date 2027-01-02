@@ -22,48 +22,39 @@ __all__ = [
 ]
 
 
-def _as_f32_2d(value: Any, name: str) -> np.ndarray:
+def _f32_array(data: Any, ndim: int, name: str) -> np.ndarray:
     import numpy as np
 
-    arr = np.ascontiguousarray(value, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2-D array for '{name}', got shape {arr.shape}.")
+    arr = np.ascontiguousarray(data, dtype=np.float32)
+    if arr.ndim != ndim:
+        raise ValueError(f"Expected {ndim}-D array for '{name}', got shape {arr.shape}.")
     return arr
 
 
-def _as_f32_1d(value: Any, name: str) -> np.ndarray:
-    import numpy as np
-
-    arr = np.ascontiguousarray(value, dtype=np.float32)
-    if arr.ndim != 1:
-        raise ValueError(f"Expected 1-D array for '{name}', got shape {arr.shape}.")
-    return arr
-
-
-def _coerce_rankings(rankings: Sequence[Sequence[int] | np.ndarray]) -> list[list[int]]:
+def _normalize_rankings(rankings: Sequence[Sequence[int] | np.ndarray]) -> list[list[int]]:
     import numpy as np
 
     if isinstance(rankings, (str, bytes)):
-        raise TypeError("rankings must be a sequence of integer ranking sequences, not str or bytes.")
-    coerced: list[list[int]] = []
-    for idx, ranking in enumerate(rankings):
-        if isinstance(ranking, (str, bytes)):
-            raise TypeError(f"rankings[{idx}] must be a sequence of integer item IDs, not str or bytes.")
-        if hasattr(ranking, "ndim"):
-            arr = np.asarray(ranking)
+        raise TypeError("rankings must be a sequence of integer sequences, not str or bytes.")
+    parsed: list[list[int]] = []
+    for idx, seq in enumerate(rankings):
+        if isinstance(seq, (str, bytes)):
+            raise TypeError(f"rankings[{idx}] must be a sequence of integers, not str or bytes.")
+        if hasattr(seq, "ndim"):
+            arr = np.asarray(seq)
             if arr.ndim != 1:
                 raise ValueError(f"rankings[{idx}] must be 1-D, got shape {arr.shape}.")
             if arr.size > 0 and arr.dtype.kind not in ("i", "u"):
                 raise ValueError(f"rankings[{idx}] must contain integers, got dtype {arr.dtype}.")
-            coerced.append([int(x) for x in arr.tolist()])
-        else:
-            row: list[int] = []
-            for item in ranking:
-                if isinstance(item, bool):
-                    raise TypeError(f"rankings[{idx}] must contain integer item IDs, not bool.")
-                row.append(operator.index(item))
-            coerced.append(row)
-    return coerced
+            parsed.append([int(x) for x in arr.tolist()])
+            continue
+        items: list[int] = []
+        for elem in seq:
+            if isinstance(elem, bool):
+                raise TypeError(f"rankings[{idx}] must contain integer item IDs, not bool.")
+            items.append(operator.index(elem))
+        parsed.append(items)
+    return parsed
 
 
 class EmbeddingAligner(PersistenceMixin):
@@ -92,7 +83,6 @@ class EmbeddingAligner(PersistenceMixin):
         self.regularization = float(regularization)
         self.fit_intercept = bool(fit_intercept)
         self.normalize_weights = bool(normalize_weights)
-
         self._rust_model: Any = None
         self.fitted: bool = False
 
@@ -106,6 +96,11 @@ class EmbeddingAligner(PersistenceMixin):
     @property
     def model_(self) -> Any | None:
         """Underlying fitted Rust ``EmbeddingAlignerModel``, or ``None`` if unfitted."""
+        return self._rust_model
+
+    def _ensure_fitted(self) -> Any:
+        if not self.fitted or self._rust_model is None:
+            raise RuntimeError("EmbeddingAligner has not been fitted. Call .fit() first.")
         return self._rust_model
 
     def fit(
@@ -133,12 +128,12 @@ class EmbeddingAligner(PersistenceMixin):
         """
         from .._rusket import align_embeddings_fit  # type: ignore[attr-defined]
 
-        sem = _as_f32_2d(semantic_embeddings, "semantic_embeddings")
-        cf = _as_f32_2d(cf_factors, "cf_factors")
-        w = _as_f32_1d(weights, "weights") if weights is not None else None
+        src = _f32_array(semantic_embeddings, 2, "semantic_embeddings")
+        tgt = _f32_array(cf_factors, 2, "cf_factors")
+        w = _f32_array(weights, 1, "weights") if weights is not None else None
         self._rust_model = align_embeddings_fit(
-            sem,
-            cf,
+            src,
+            tgt,
             weights=w,
             regularization=self.regularization,
             fit_intercept=self.fit_intercept,
@@ -162,9 +157,9 @@ class EmbeddingAligner(PersistenceMixin):
         """
         import numpy as np
 
-        self._check_fitted()
-        sem = _as_f32_2d(semantic_embeddings, "semantic_embeddings")
-        return np.asarray(self._rust_model.transform(sem), dtype=np.float32)
+        rust_model = self._ensure_fitted()
+        src = _f32_array(semantic_embeddings, 2, "semantic_embeddings")
+        return np.asarray(rust_model.transform(src), dtype=np.float32)
 
     def fit_transform(
         self,
@@ -189,8 +184,7 @@ class EmbeddingAligner(PersistenceMixin):
         np.ndarray
             Projected ``float32`` matrix of shape ``(n_samples, cf_dim)``.
         """
-        self.fit(semantic_embeddings, cf_factors, weights=weights)
-        return self.transform(semantic_embeddings)
+        return self.fit(semantic_embeddings, cf_factors, weights=weights).transform(semantic_embeddings)
 
     def blend(
         self,
@@ -225,18 +219,12 @@ class EmbeddingAligner(PersistenceMixin):
         """
         import numpy as np
 
-        self._check_fitted()
-        obs = _as_f32_2d(observed_factors, "observed_factors")
-        sem = _as_f32_2d(semantic_embeddings, "semantic_embeddings")
-        counts = _as_f32_1d(interaction_counts, "interaction_counts")
-        return np.asarray(
-            self._rust_model.blend(obs, sem, counts, prior_strength=float(prior_strength)),
-            dtype=np.float32,
-        )
-
-    def _check_fitted(self) -> None:
-        if not self.fitted or self._rust_model is None:
-            raise RuntimeError("EmbeddingAligner has not been fitted. Call .fit() first.")
+        rust_model = self._ensure_fitted()
+        obs = _f32_array(observed_factors, 2, "observed_factors")
+        src = _f32_array(semantic_embeddings, 2, "semantic_embeddings")
+        cnt = _f32_array(interaction_counts, 1, "interaction_counts")
+        out = rust_model.blend(obs, src, cnt, prior_strength=float(prior_strength))
+        return np.asarray(out, dtype=np.float32)
 
 
 def align_embeddings(
@@ -307,15 +295,12 @@ def blend_embeddings(
     """
     import numpy as np
 
-    from .._rusket import blend_embeddings as _rs_blend_embeddings  # type: ignore[attr-defined]
+    from .._rusket import blend_embeddings as _rust_blend  # type: ignore[attr-defined]
 
-    obs = _as_f32_2d(observed_factors, "observed_factors")
-    aligned = _as_f32_2d(aligned_factors, "aligned_factors")
-    counts = _as_f32_1d(interaction_counts, "interaction_counts")
-    return np.asarray(
-        _rs_blend_embeddings(obs, aligned, counts, prior_strength=float(prior_strength)),
-        dtype=np.float32,
-    )
+    obs = _f32_array(observed_factors, 2, "observed_factors")
+    aligned = _f32_array(aligned_factors, 2, "aligned_factors")
+    cnt = _f32_array(interaction_counts, 1, "interaction_counts")
+    return np.asarray(_rust_blend(obs, aligned, cnt, prior_strength=float(prior_strength)), dtype=np.float32)
 
 
 def mips_to_cosine_items(
@@ -346,17 +331,17 @@ def mips_to_cosine_items(
     """
     import numpy as np
 
-    from .._rusket import mips_to_cosine_items as _rs_mips_items  # type: ignore[attr-defined]
+    from .._rusket import mips_to_cosine_items as _rust_mips_items  # type: ignore[attr-defined]
 
-    factors = _as_f32_2d(item_factors, "item_factors")
-    biases = _as_f32_1d(item_biases, "item_biases") if item_biases is not None else None
-    aug, m_norm = _rs_mips_items(
-        factors,
+    fac = _f32_array(item_factors, 2, "item_factors")
+    biases = _f32_array(item_biases, 1, "item_biases") if item_biases is not None else None
+    aug, bound = _rust_mips_items(
+        fac,
         item_biases=biases,
-        max_norm=float(max_norm) if max_norm is not None else None,
+        max_norm=None if max_norm is None else float(max_norm),
         headroom=float(headroom),
     )
-    return np.asarray(aug, dtype=np.float32), float(m_norm)
+    return np.asarray(aug, dtype=np.float32), float(bound)
 
 
 def mips_to_cosine_queries(
@@ -381,10 +366,10 @@ def mips_to_cosine_queries(
     """
     import numpy as np
 
-    from .._rusket import mips_to_cosine_queries as _rs_mips_queries  # type: ignore[attr-defined]
+    from .._rusket import mips_to_cosine_queries as _rust_mips_queries  # type: ignore[attr-defined]
 
-    users = _as_f32_2d(user_factors, "user_factors")
-    return np.asarray(_rs_mips_queries(users, has_bias=bool(has_bias)), dtype=np.float32)
+    users = _f32_array(user_factors, 2, "user_factors")
+    return np.asarray(_rust_mips_queries(users, has_bias=bool(has_bias)), dtype=np.float32)
 
 
 def l2_normalize_rows(matrix: Any) -> np.ndarray:
@@ -402,10 +387,9 @@ def l2_normalize_rows(matrix: Any) -> np.ndarray:
     """
     import numpy as np
 
-    from .._rusket import l2_normalize_rows as _rs_l2_normalize_rows  # type: ignore[attr-defined]
+    from .._rusket import l2_normalize_rows as _rust_l2_rows  # type: ignore[attr-defined]
 
-    mat = _as_f32_2d(matrix, "matrix")
-    return np.asarray(_rs_l2_normalize_rows(mat), dtype=np.float32)
+    return np.asarray(_rust_l2_rows(_f32_array(matrix, 2, "matrix")), dtype=np.float32)
 
 
 def rrf_fuse(
@@ -436,23 +420,18 @@ def rrf_fuse(
     """
     import numpy as np
 
-    from .._rusket import rrf_fuse as _rs_rrf_fuse  # type: ignore[attr-defined]
+    from .._rusket import rrf_fuse as _rust_rrf  # type: ignore[attr-defined]
 
     if isinstance(top_n, bool) or top_n < 0:
         raise ValueError(f"top_n must be a non-negative integer, got {top_n!r}.")
-    coerced_rankings = _coerce_rankings(rankings)
-    w_list: list[float] | None = None
+    lists = _normalize_rankings(rankings)
+    w_vals: list[float] | None = None
     if weights is not None:
         if isinstance(weights, (str, bytes)):
             raise TypeError("weights must be a sequence of floats, not str or bytes.")
         w_arr = np.asarray(weights, dtype=np.float32)
         if w_arr.ndim != 1:
             raise ValueError(f"Expected 1-D weights, got shape {w_arr.shape}.")
-        w_list = [float(x) for x in w_arr.tolist()]
-    ids, scores = _rs_rrf_fuse(
-        coerced_rankings,
-        weights=w_list,
-        rrf_k=float(rrf_k),
-        top_n=int(top_n),
-    )
+        w_vals = [float(v) for v in w_arr.tolist()]
+    ids, scores = _rust_rrf(lists, weights=w_vals, rrf_k=float(rrf_k), top_n=int(top_n))
     return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)

@@ -14,7 +14,7 @@ def __getattr__(name: str) -> Any:
     if name in __all__:
         from . import metrics
 
-        val = getattr(metrics, name)
-        globals()[name] = val
-        return val
+        obj = getattr(metrics, name)
+        globals()[name] = obj
+        return obj
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

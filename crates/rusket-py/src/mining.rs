@@ -1,16 +1,15 @@
-//! PyO3 bindings for `rusket::mining`.
-
 use arrow_array::RecordBatchReader;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use rusket::data::Transactions;
 use rusket::mining::{
-    AssociationRules, Eclat, Efim, Fin, FpGrowth, FrequentItemsets, Lcm, NegFin, PrefixSpan, StreamingMiner,
+    AssociationRules, Eclat, Efim, Fin, FpGrowth, FrequentItemsets, Lcm, METRIC_NAMES, NegFin, PrefixSpan,
+    StreamingMiner,
 };
 
 use crate::arrow_ffi::{import_stream, read_int_column};
-use crate::errors::{IntoPyResult, slice1, slice2};
+use crate::errors::{IntoPyResult, slice1, slice2, to_py_err};
 
 type FlatMiningOutput<'py> = (
     Bound<'py, PyArray1<u64>>,
@@ -25,34 +24,66 @@ type StreamingOutput<'py> = (
     Bound<'py, PyArray1<u32>>,
 );
 
-fn flat_to_py<'py>(py: Python<'py>, fi: FrequentItemsets) -> FlatMiningOutput<'py> {
-    let offsets_u32: Vec<u32> = fi.offsets.into_iter().map(|v| v as u32).collect();
+fn map_mining_err(err: rusket::Error) -> PyErr {
+    let msg = err.to_string();
+    if msg.contains("missing support") {
+        PyKeyError::new_err(msg)
+    } else {
+        to_py_err(err)
+    }
+}
+
+fn pack_itemsets<'py>(py: Python<'py>, fi: FrequentItemsets) -> FlatMiningOutput<'py> {
+    let offsets: Vec<u32> = fi.offsets.into_iter().map(|o| o as u32).collect();
     (
         fi.counts.into_pyarray(py),
-        offsets_u32.into_pyarray(py),
+        offsets.into_pyarray(py),
         fi.items.into_pyarray(py),
     )
 }
 
-fn txns_from_dense_py(arr: &Bound<'_, PyAny>) -> PyResult<Transactions> {
-    let d: PyReadonlyArray2<'_, u8> = arr.extract()?;
-    let shape = d.shape();
-    let (n_rows, n_cols) = (shape[0], shape[1]);
-    let data = slice2(&d, "data")?;
-    Transactions::from_dense(data, n_rows, n_cols).into_py_result()
+fn pack_streaming<'py>(py: Python<'py>, fi: FrequentItemsets) -> StreamingOutput<'py> {
+    let n_txns = fi.n_transactions as usize;
+    let (counts, offsets, items) = pack_itemsets(py, fi);
+    (n_txns, counts, offsets, items)
 }
 
-fn txns_from_csr_py(
+fn parse_dense_txns(arr: &Bound<'_, PyAny>) -> PyResult<Transactions> {
+    let dense: PyReadonlyArray2<'_, u8> = arr.extract()?;
+    let [n_rows, n_cols] = [dense.shape()[0], dense.shape()[1]];
+    Transactions::from_dense(slice2(&dense, "data")?, n_rows, n_cols).into_py_result()
+}
+
+fn parse_csr_txns(
     indptr: &PyReadonlyArray1<'_, i32>,
     indices: &PyReadonlyArray1<'_, i32>,
     n_items: usize,
 ) -> PyResult<Transactions> {
-    let ip = slice1(indptr, "indptr")?;
-    let ix = slice1(indices, "indices")?;
-    Transactions::from_csr(ip, ix, n_items).into_py_result()
+    Transactions::from_csr(slice1(indptr, "indptr")?, slice1(indices, "indices")?, n_items).into_py_result()
 }
 
-/// FP-Growth from dense `uint8` matrix.
+fn mine_dense<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    runner: impl FnOnce(&Transactions) -> rusket::Result<FrequentItemsets> + Send,
+) -> PyResult<FlatMiningOutput<'py>> {
+    let txns = parse_dense_txns(data)?;
+    let fi = py.detach(|| runner(&txns)).map_err(map_mining_err)?;
+    Ok(pack_itemsets(py, fi))
+}
+
+fn mine_csr<'py>(
+    py: Python<'py>,
+    indptr: PyReadonlyArray1<'py, i32>,
+    indices: PyReadonlyArray1<'py, i32>,
+    n_items: usize,
+    runner: impl FnOnce(&Transactions) -> rusket::Result<FrequentItemsets> + Send,
+) -> PyResult<FlatMiningOutput<'py>> {
+    let txns = parse_csr_txns(&indptr, &indices, n_items)?;
+    let fi = py.detach(|| runner(&txns)).map_err(map_mining_err)?;
+    Ok(pack_itemsets(py, fi))
+}
+
 #[pyfunction]
 #[pyo3(signature = (data, min_count, max_len=None))]
 pub fn fpgrowth_from_dense<'py>(
@@ -61,21 +92,11 @@ pub fn fpgrowth_from_dense<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_dense_py(data)?;
-    let fi = py
-        .detach(|| FpGrowth::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_dense(py, data, |t| {
+        FpGrowth::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// FP-Growth from binary CSR arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_items, min_count, max_len=None))]
 pub fn fpgrowth_from_csr<'py>(
@@ -86,21 +107,11 @@ pub fn fpgrowth_from_csr<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
-    let fi = py
-        .detach(|| FpGrowth::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_csr(py, indptr, indices, n_items, |t| {
+        FpGrowth::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// Eclat from dense `uint8` matrix.
 #[pyfunction]
 #[pyo3(signature = (data, min_count, max_len=None))]
 pub fn eclat_from_dense<'py>(
@@ -109,21 +120,9 @@ pub fn eclat_from_dense<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_dense_py(data)?;
-    let fi = py
-        .detach(|| Eclat::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_dense(py, data, |t| Eclat::new().min_count(min_count).max_len(max_len).mine(t))
 }
 
-/// Eclat from binary CSR arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_items, min_count, max_len=None))]
 pub fn eclat_from_csr<'py>(
@@ -134,21 +133,11 @@ pub fn eclat_from_csr<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
-    let fi = py
-        .detach(|| Eclat::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_csr(py, indptr, indices, n_items, |t| {
+        Eclat::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// FIN from dense `uint8` matrix.
 #[pyfunction]
 #[pyo3(signature = (data, min_count, max_len=None))]
 pub fn fin_from_dense<'py>(
@@ -157,21 +146,9 @@ pub fn fin_from_dense<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_dense_py(data)?;
-    let fi = py
-        .detach(|| Fin::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_dense(py, data, |t| Fin::new().min_count(min_count).max_len(max_len).mine(t))
 }
 
-/// FIN from binary CSR arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_items, min_count, max_len=None))]
 pub fn fin_from_csr<'py>(
@@ -182,21 +159,11 @@ pub fn fin_from_csr<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
-    let fi = py
-        .detach(|| Fin::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_csr(py, indptr, indices, n_items, |t| {
+        Fin::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// NegFIN from dense `uint8` matrix.
 #[pyfunction]
 #[pyo3(signature = (data, min_count, max_len=None))]
 pub fn negfin_from_dense<'py>(
@@ -205,21 +172,11 @@ pub fn negfin_from_dense<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_dense_py(data)?;
-    let fi = py
-        .detach(|| NegFin::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_dense(py, data, |t| {
+        NegFin::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// NegFIN from binary CSR arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_items, min_count, max_len=None))]
 pub fn negfin_from_csr<'py>(
@@ -230,21 +187,11 @@ pub fn negfin_from_csr<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
-    let fi = py
-        .detach(|| NegFin::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_csr(py, indptr, indices, n_items, |t| {
+        NegFin::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// LCM closed itemset mining from dense `uint8` matrix.
 #[pyfunction]
 #[pyo3(signature = (data, min_count, max_len=None))]
 pub fn lcm_from_dense<'py>(
@@ -253,21 +200,9 @@ pub fn lcm_from_dense<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_dense_py(data)?;
-    let fi = py
-        .detach(|| Lcm::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_dense(py, data, |t| Lcm::new().min_count(min_count).max_len(max_len).mine(t))
 }
 
-/// LCM closed itemset mining from binary CSR arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_items, min_count, max_len=None))]
 pub fn lcm_from_csr<'py>(
@@ -278,21 +213,11 @@ pub fn lcm_from_csr<'py>(
     min_count: u64,
     max_len: Option<usize>,
 ) -> PyResult<FlatMiningOutput<'py>> {
-    let txns = txns_from_csr_py(&indptr, &indices, n_items)?;
-    let fi = py
-        .detach(|| Lcm::new().min_count(min_count).max_len(max_len).mine(&txns))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    Ok(flat_to_py(py, fi))
+    mine_csr(py, indptr, indices, n_items, |t| {
+        Lcm::new().min_count(min_count).max_len(max_len).mine(t)
+    })
 }
 
-/// Association rules generation from Python itemset/support lists.
 #[pyfunction]
 #[pyo3(signature = (itemsets, supports, num_itemsets, metric, min_threshold, support_only, return_metrics))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -309,17 +234,27 @@ pub fn association_rules_inner(
     let _ = num_itemsets;
     if itemsets.len() != supports.len() {
         return Err(PyValueError::new_err(format!(
-            "itemsets length {} != supports length {}",
+            "itemsets length ({}) != supports length ({})",
             itemsets.len(),
             supports.len()
         )));
     }
-    let rule_set = py
+    let col_positions: Vec<usize> = return_metrics
+        .iter()
+        .map(|name| {
+            METRIC_NAMES
+                .iter()
+                .position(|&m| m == name.as_str())
+                .ok_or_else(|| PyValueError::new_err(format!("unknown metric '{name}'")))
+        })
+        .collect::<PyResult<_>>()?;
+
+    let rules = py
         .detach(|| {
             let pairs: Vec<(&[u32], f64)> = itemsets
                 .iter()
                 .zip(supports.iter())
-                .map(|(iset, &s)| (iset.as_slice(), s))
+                .map(|(it, &sup)| (it.as_slice(), sup))
                 .collect();
             AssociationRules::new()
                 .metric(&metric)
@@ -327,44 +262,27 @@ pub fn association_rules_inner(
                 .support_only(support_only)
                 .generate_from_slices(&pairs)
         })
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
+        .map_err(map_mining_err)?;
 
-    let col_indices: Vec<usize> = return_metrics
-        .iter()
-        .map(|name| {
-            rusket::mining::METRIC_NAMES
-                .iter()
-                .position(|&m| m == name.as_str())
-                .ok_or_else(|| PyValueError::new_err(format!("unknown metric '{name}'")))
-        })
-        .collect::<PyResult<_>>()?;
-
-    let mut ants = Vec::with_capacity(rule_set.rules.len());
-    let mut cons = Vec::with_capacity(rule_set.rules.len());
-    let mut metric_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rule_set.rules.len()); col_indices.len()];
-    for r in rule_set.rules {
-        ants.push(r.antecedent);
-        cons.push(r.consequent);
-        for (col, &idx) in metric_cols.iter_mut().zip(col_indices.iter()) {
-            let v = if support_only && idx != 2 {
+    let n = rules.rules.len();
+    let mut antecedents = Vec::with_capacity(n);
+    let mut consequents = Vec::with_capacity(n);
+    let mut cols: Vec<Vec<f64>> = vec![Vec::with_capacity(n); col_positions.len()];
+    for rule in rules.rules {
+        antecedents.push(rule.antecedent);
+        consequents.push(rule.consequent);
+        for (dst, &pos) in cols.iter_mut().zip(&col_positions) {
+            // Index 2 in METRIC_NAMES is "support"; other metrics are NaN under support_only.
+            dst.push(if support_only && pos != 2 {
                 f64::NAN
             } else {
-                r.metrics[idx]
-            };
-            col.push(v);
+                rule.metrics[pos]
+            });
         }
     }
-    Ok((ants, cons, metric_cols))
+    Ok((antecedents, consequents, cols))
 }
 
-/// PrefixSpan sequential pattern mining from CSR sequence arrays.
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, min_count, max_len=None))]
 pub fn prefixspan_mine_py<'py>(
@@ -378,24 +296,16 @@ pub fn prefixspan_mine_py<'py>(
     let ix = slice1(&indices, "indices")?;
     let fi = py
         .detach(|| PrefixSpan::new(min_count).max_len(max_len).mine_csr(ip, ix))
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-    let supports: Vec<usize> = fi.counts.into_iter().map(|c| c as usize).collect();
+        .map_err(map_mining_err)?;
+    let counts: Vec<usize> = fi.counts.into_iter().map(|c| c as usize).collect();
     let patterns: Vec<Vec<u32>> = fi
         .offsets
         .windows(2)
         .map(|w| fi.items[w[0] as usize..w[1] as usize].to_vec())
         .collect();
-    Ok((supports, patterns))
+    Ok((counts, patterns))
 }
 
-/// EFIM / HUPM high-utility itemset mining.
 #[pyfunction]
 #[pyo3(signature = (items_list, utils_list, min_utility, max_len=None))]
 pub fn hupm_mine_py(
@@ -407,39 +317,25 @@ pub fn hupm_mine_py(
 ) -> PyResult<(Vec<f64>, Vec<Vec<u32>>)> {
     if items_list.len() != utils_list.len() {
         return Err(PyValueError::new_err(format!(
-            "items_list length {} != utils_list length {}",
+            "items_list length ({}) != utils_list length ({})",
             items_list.len(),
             utils_list.len()
         )));
     }
-    let res = py
+    let found = py
         .detach(|| {
-            let txns: Vec<(&[u32], &[f64])> = items_list
+            let rows: Vec<(&[u32], &[f64])> = items_list
                 .iter()
                 .zip(utils_list.iter())
                 .map(|(it, ut)| (it.as_slice(), ut.as_slice()))
                 .collect();
-            Efim::new(min_utility).max_len(max_len).mine(&txns)
+            Efim::new(min_utility).max_len(max_len).mine(&rows)
         })
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-
-    let mut utilities = Vec::with_capacity(res.len());
-    let mut itemsets = Vec::with_capacity(res.len());
-    for (u, s) in res.iter() {
-        utilities.push(u);
-        itemsets.push(s.to_vec());
-    }
+        .map_err(map_mining_err)?;
+    let (utilities, itemsets) = found.iter().map(|(u, s)| (u, s.to_vec())).unzip();
     Ok((utilities, itemsets))
 }
 
-/// Streaming transaction accumulator returning NumPy arrays directly (zero list boxing).
 #[pyclass]
 pub struct FPMiner {
     inner: StreamingMiner,
@@ -460,29 +356,28 @@ impl FPMiner {
         txn_ids: PyReadonlyArray1<'_, i64>,
         item_ids: PyReadonlyArray1<'_, i32>,
     ) -> PyResult<()> {
-        let txns = slice1(&txn_ids, "txn_ids")?;
-        let items = slice1(&item_ids, "item_ids")?;
-        self.inner.add_chunk(txns, items).into_py_result()
+        self.inner
+            .add_chunk(slice1(&txn_ids, "txn_ids")?, slice1(&item_ids, "item_ids")?)
+            .into_py_result()
     }
 
-    /// Ingest any Arrow PyCapsule stream (`__arrow_c_stream__`) directly into the accumulator.
     #[pyo3(signature = (stream_obj, txn_col, item_col))]
     pub fn add_arrow_stream(&mut self, stream_obj: &Bound<'_, PyAny>, txn_col: &str, item_col: &str) -> PyResult<()> {
         let reader = import_stream(stream_obj)?;
         let schema = reader.schema();
-        let txn_idx = schema
+        let t_col = schema
             .index_of(txn_col)
             .map_err(|_| PyValueError::new_err(format!("column '{txn_col}' not found")))?;
-        let item_idx = schema
+        let i_col = schema
             .index_of(item_col)
             .map_err(|_| PyValueError::new_err(format!("column '{item_col}' not found")))?;
         for batch_res in reader {
             let batch = batch_res.map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let txns_opt = read_int_column(batch.column(txn_idx))?;
-            let items_opt = read_int_column(batch.column(item_idx))?;
+            let raw_t = read_int_column(batch.column(t_col))?;
+            let raw_i = read_int_column(batch.column(i_col))?;
             let mut txns = Vec::with_capacity(batch.num_rows());
             let mut items = Vec::with_capacity(batch.num_rows());
-            for (t, i) in txns_opt.into_iter().zip(items_opt) {
+            for (t, i) in raw_t.into_iter().zip(raw_i) {
                 if let (Some(tv), Some(iv)) = (t, i) {
                     txns.push(tv);
                     items.push(iv as i32);
@@ -522,17 +417,8 @@ impl FPMiner {
     ) -> PyResult<StreamingOutput<'py>> {
         let fi = py
             .detach(|| self.inner.mine_fpgrowth(min_support, max_len))
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("missing support") {
-                    pyo3::exceptions::PyKeyError::new_err(msg)
-                } else {
-                    crate::errors::to_py_err(e)
-                }
-            })?;
-        let n_txn = fi.n_transactions as usize;
-        let (c, o, i) = flat_to_py(py, fi);
-        Ok((n_txn, c, o, i))
+            .map_err(map_mining_err)?;
+        Ok(pack_streaming(py, fi))
     }
 
     #[pyo3(signature = (min_support, max_len=None))]
@@ -542,17 +428,10 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py.detach(|| self.inner.mine_eclat(min_support, max_len)).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-        let n_txn = fi.n_transactions as usize;
-        let (c, o, i) = flat_to_py(py, fi);
-        Ok((n_txn, c, o, i))
+        let fi = py
+            .detach(|| self.inner.mine_eclat(min_support, max_len))
+            .map_err(map_mining_err)?;
+        Ok(pack_streaming(py, fi))
     }
 
     #[pyo3(signature = (min_support, max_len=None))]
@@ -562,17 +441,10 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py.detach(|| self.inner.mine_fin(min_support, max_len)).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-        let n_txn = fi.n_transactions as usize;
-        let (c, o, i) = flat_to_py(py, fi);
-        Ok((n_txn, c, o, i))
+        let fi = py
+            .detach(|| self.inner.mine_fin(min_support, max_len))
+            .map_err(map_mining_err)?;
+        Ok(pack_streaming(py, fi))
     }
 
     #[pyo3(signature = (min_support, max_len=None))]
@@ -584,17 +456,8 @@ impl FPMiner {
     ) -> PyResult<StreamingOutput<'py>> {
         let fi = py
             .detach(|| self.inner.mine_negfin(min_support, max_len))
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("missing support") {
-                    pyo3::exceptions::PyKeyError::new_err(msg)
-                } else {
-                    crate::errors::to_py_err(e)
-                }
-            })?;
-        let n_txn = fi.n_transactions as usize;
-        let (c, o, i) = flat_to_py(py, fi);
-        Ok((n_txn, c, o, i))
+            .map_err(map_mining_err)?;
+        Ok(pack_streaming(py, fi))
     }
 
     #[pyo3(signature = (min_support, max_len=None))]
@@ -604,17 +467,10 @@ impl FPMiner {
         min_support: f64,
         max_len: Option<usize>,
     ) -> PyResult<StreamingOutput<'py>> {
-        let fi = py.detach(|| self.inner.mine_lcm(min_support, max_len)).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("missing support") {
-                pyo3::exceptions::PyKeyError::new_err(msg)
-            } else {
-                crate::errors::to_py_err(e)
-            }
-        })?;
-        let n_txn = fi.n_transactions as usize;
-        let (c, o, i) = flat_to_py(py, fi);
-        Ok((n_txn, c, o, i))
+        let fi = py
+            .detach(|| self.inner.mine_lcm(min_support, max_len))
+            .map_err(map_mining_err)?;
+        Ok(pack_streaming(py, fi))
     }
 
     pub fn reset(&mut self) {

@@ -2,16 +2,65 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
+
+from .. import _rusket as _rust
+from .._internal._compat import to_dataframe
+from .._internal._dependencies import import_optional_dependency
+from .._internal._type_utils import try_import_polars
+from ..model import Miner
+from ..model._base import _reject_unknown_kwargs
+from ..model._miner import _validate_max_len
 
 if TYPE_CHECKING:
     import pandas as pd
 
-from .. import _rusket as _rust
-from .._internal._compat import to_dataframe
-from ..model import Miner
-from ..model._base import _reject_unknown_kwargs
-from ..model._miner import _validate_max_len
+
+def _group_utility_df(
+    data: Any,
+    transaction_col: str,
+    item_col: str,
+    utility_col: str,
+    *,
+    encode_non_int: bool,
+) -> tuple[list[list[int]], list[list[float]], list[Any] | None]:
+    frame = to_dataframe(data)
+    pl, has_polars = try_import_polars()
+    decoder: list[Any] | None = None
+
+    if has_polars and pl is not None and isinstance(frame, pl.DataFrame):
+        if encode_non_int and not frame.schema[item_col].is_integer():
+            uniques = frame[item_col].drop_nulls().unique(maintain_order=True).to_list()
+            decoder = uniques
+            lookup = {v: i for i, v in enumerate(uniques)}
+            frame = frame.with_columns(pl.col(item_col).replace_strict(lookup, return_dtype=pl.Int64))
+        grouped = frame.group_by(transaction_col).agg(
+            [pl.col(item_col).alias("items"), pl.col(utility_col).alias("utils")]
+        )
+        return grouped["items"].to_list(), grouped["utils"].to_list(), decoder
+
+    pd = import_optional_dependency("pandas")
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError(f"Expected Pandas or Polars DataFrame, got {type(frame)}")
+
+    if encode_non_int and not pd.api.types.is_integer_dtype(frame[item_col].dtype):
+        mask = frame[transaction_col].notna() & frame[item_col].notna() & frame[utility_col].notna()
+        frame = frame.loc[mask].copy()
+        codes, uniques = pd.factorize(frame[item_col], sort=False)
+        decoder = list(uniques)
+        frame[item_col] = codes.astype(int)
+
+    grouped = frame.groupby(transaction_col).agg(items=(item_col, list), utils=(utility_col, list))
+    return grouped["items"].tolist(), grouped["utils"].tolist(), decoder
+
+
+def _format_hupm(utils: Any, patterns: list[Any], pd: Any) -> pd.DataFrame:
+    return (
+        pd.DataFrame({"utility": utils, "itemset": patterns})
+        .sort_values(by="utility", ascending=False)
+        .reset_index(drop=True)
+    )
 
 
 class HUPM(Miner):
@@ -73,6 +122,7 @@ class HUPM(Miner):
             Must contain `utility_col` (str) and `min_utility` (float).
             Can optionally contain `max_len` (int).
         """
+        del verbose
         if "utility_col" not in kwargs or "min_utility" not in kwargs:
             raise ValueError("utility_col and min_utility must be provided for HUPM.from_transactions().")
         utility_col = kwargs.pop("utility_col")
@@ -82,53 +132,10 @@ class HUPM(Miner):
 
         if transaction_col is None or item_col is None:
             raise ValueError("transaction_col and item_col must be provided for HUPM.")
-        data = to_dataframe(data)
 
-        try:
-            from rusket._internal._dependencies import import_optional_dependency
-
-            pl = import_optional_dependency("polars")
-
-            is_polars = isinstance(data, pl.DataFrame)
-        except ImportError:
-            is_polars = False
-
-        item_decoder: list[Any] | None = None
-        if is_polars:
-            from rusket._internal._dependencies import import_optional_dependency
-
-            pl = import_optional_dependency("polars")
-
-            is_int = data.schema[item_col].is_integer()
-            if not is_int:
-                uniques = data[item_col].drop_nulls().unique(maintain_order=True).to_list()
-                item_decoder = uniques
-                item_map = {val: idx for idx, val in enumerate(uniques)}
-                data = data.with_columns(pl.col(item_col).replace_strict(item_map, return_dtype=pl.Int64))
-            grouped = data.group_by(transaction_col).agg(
-                [pl.col(item_col).alias("items"), pl.col(utility_col).alias("utils")]
-            )
-            transactions = grouped["items"].to_list()
-            utilities = grouped["utils"].to_list()
-        else:
-            from rusket._internal._dependencies import import_optional_dependency
-
-            pd = import_optional_dependency("pandas")
-
-            if not isinstance(data, pd.DataFrame):
-                raise TypeError(f"Expected Pandas or Polars DataFrame, got {type(data)}")
-            if not pd.api.types.is_integer_dtype(data[item_col].dtype):
-                valid_mask = data[transaction_col].notna() & data[item_col].notna() & data[utility_col].notna()
-                data = data.loc[valid_mask].copy()
-                codes, uniques = pd.factorize(data[item_col], sort=False)
-                item_decoder = list(uniques)
-                data[item_col] = codes.astype(int)
-            grouped = data.groupby(transaction_col).agg(items=(item_col, list), utils=(utility_col, list))
-            transactions = grouped["items"].tolist()
-            utilities = grouped["utils"].tolist()
-
-        model = cls(transactions=transactions, utilities=utilities, min_utility=min_utility, max_len=max_len)
-        model._item_decoder = item_decoder
+        txns, utils, decoder = _group_utility_df(data, transaction_col, item_col, utility_col, encode_non_int=True)
+        model = cls(transactions=txns, utilities=utils, min_utility=min_utility, max_len=max_len)
+        model._item_decoder = decoder
         return model
 
     def mine(self, **kwargs: Any) -> pd.DataFrame:
@@ -145,28 +152,17 @@ class HUPM(Miner):
 
         from typing import cast
 
-        from rusket._internal._dependencies import import_optional_dependency
-
         pd = import_optional_dependency("pandas")
-
-        data_list = cast(list[list[int]], self.data)
-        total_utils, patterns = _rust.hupm_mine_py(data_list, self.utilities, min_utility, max_len)
-        if self._item_decoder is not None:
-            decoder = self._item_decoder
-            decoded_patterns: list[list[Any]] = [[decoder[int(i)] for i in p] for p in patterns]
-        else:
-            decoded_patterns = patterns
-
-        res = (
-            pd.DataFrame(
-                {
-                    "utility": total_utils,
-                    "itemset": decoded_patterns,
-                }
-            )
-            .sort_values(by="utility", ascending=False)
-            .reset_index(drop=True)
+        total_utils, patterns = _rust.hupm_mine_py(
+            cast("list[list[int]]", self.data), self.utilities, min_utility, max_len
         )
+        if self._item_decoder is not None:
+            dec = self._item_decoder
+            decoded: list[list[Any]] = [[dec[int(i)] for i in p] for p in patterns]
+        else:
+            decoded = patterns
+
+        res = _format_hupm(total_utils, decoded, pd)
         self._result = res
         self.fitted = True
         return res
@@ -247,28 +243,14 @@ def hupm(
     pd.DataFrame
         A DataFrame containing 'utility' and 'itemset' columns.
     """
-    import warnings
-
     warnings.warn(
-        "rusket.hupm() is deprecated. Use HUPM.from_transactions() instead.", DeprecationWarning, stacklevel=2
+        "rusket.hupm() is deprecated. Use HUPM.from_transactions() instead.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-
-    from rusket._internal._dependencies import import_optional_dependency
-
     pd = import_optional_dependency("pandas")
-
     total_utils, patterns = _rust.hupm_mine_py(transactions, utilities, min_utility, max_len)
-
-    return (
-        pd.DataFrame(
-            {
-                "utility": total_utils,
-                "itemset": patterns,
-            }
-        )
-        .sort_values(by="utility", ascending=False)
-        .reset_index(drop=True)
-    )
+    return _format_hupm(total_utils, patterns, pd)
 
 
 def mine_hupm(
@@ -304,50 +286,10 @@ def mine_hupm(
     pd.DataFrame
         A DataFrame containing 'utility' and 'itemset' columns.
     """
-    import warnings
-
     warnings.warn(
-        "rusket.mine_hupm() is deprecated. Use HUPM.from_transactions() instead.", DeprecationWarning, stacklevel=2
+        "rusket.mine_hupm() is deprecated. Use HUPM.from_transactions() instead.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-    from rusket._internal._dependencies import import_optional_dependency
-
-    pd = import_optional_dependency("pandas")
-
-    from .._internal._compat import to_dataframe
-
-    data = to_dataframe(data)
-
-    try:
-        from rusket._internal._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        is_polars = isinstance(data, pl.DataFrame)
-    except ImportError:
-        is_polars = False
-
-    if is_polars:
-        from rusket._internal._dependencies import import_optional_dependency
-
-        pl = import_optional_dependency("polars")
-
-        # Polars native grouping
-        grouped = data.group_by(transaction_col).agg(
-            [pl.col(item_col).alias("items"), pl.col(utility_col).alias("utils")]
-        )
-        transactions = grouped["items"].to_list()
-        utilities = grouped["utils"].to_list()
-    elif isinstance(data, pd.DataFrame):
-        # Pandas native grouping
-        grouped = data.groupby(transaction_col).agg(items=(item_col, list), utils=(utility_col, list))
-        transactions = grouped["items"].tolist()
-        utilities = grouped["utils"].tolist()
-    else:
-        raise TypeError(f"Expected Pandas or Polars DataFrame, got {type(data)}")
-
-    return hupm(
-        transactions=transactions,
-        utilities=utilities,
-        min_utility=min_utility,
-        max_len=max_len,
-    )
+    txns, utils, _ = _group_utility_df(data, transaction_col, item_col, utility_col, encode_non_int=False)
+    return hupm(transactions=txns, utilities=utils, min_utility=min_utility, max_len=max_len)

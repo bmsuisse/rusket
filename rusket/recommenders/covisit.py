@@ -9,7 +9,16 @@ if TYPE_CHECKING:
     import numpy as np
 
 from ..model import SequentialRecommender
+from ._linear_graph_ops import ensure_nonneg_int
 from .graph_prior import ScoreExplanation, SparsePrior, _build_active_mask, _score_explanation_from_rust
+
+
+def _pack_score_rows(rows: list[np.ndarray]) -> np.ndarray:
+    import numpy as np
+
+    if len({len(r) for r in rows}) > 1:
+        return np.array(rows, dtype=object)
+    return np.asarray(rows, dtype=np.float32)
 
 
 class CoVisitation(SequentialRecommender):
@@ -90,6 +99,10 @@ class CoVisitation(SequentialRecommender):
             f"alpha={self.alpha}, beta={self.beta})"
         )
 
+    def _require_ready(self) -> None:
+        if not self.fitted or self._rust_model is None:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+
     @classmethod
     def from_transactions(  # ty: ignore[incompatible-method-override]
         cls,
@@ -103,55 +116,49 @@ class CoVisitation(SequentialRecommender):
     ) -> CoVisitation:
         """Prepare :class:`CoVisitation` from Pandas, Polars, PyArrow, Spark, or DuckDB."""
         from .._internal._compat import to_dataframe
+        from .._internal._dependencies import import_optional_dependency
         from .._internal._type_utils import series_to_epoch_seconds, to_python_scalar
 
-        user_col = kwargs.pop("user_col", None)
-        if transaction_col is None:
-            transaction_col = user_col
+        txn_col_opt = transaction_col if transaction_col is not None else kwargs.pop("user_col", None)
+        if transaction_col is not None:
+            kwargs.pop("user_col", None)
 
-        df = to_dataframe(data)
-        if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
-            df = df.to_pandas()
+        frame = to_dataframe(data)
+        if hasattr(frame, "to_pandas") and not hasattr(frame, "iloc"):
+            frame = frame.to_pandas()
 
-        txn_col = transaction_col or str(df.columns[0])
-        it_col = item_col or str(df.columns[1])
+        txn_col = txn_col_opt or str(frame.columns[0])
+        it_col = item_col or str(frame.columns[1])
+        order_cols = [txn_col, timestamp_col] if timestamp_col is not None else [txn_col]
+        frame = frame.sort_values(order_cols, kind="stable")
 
-        sort_cols = [txn_col]
-        if timestamp_col is not None:
-            sort_cols.append(timestamp_col)
-        df = df.sort_values(sort_cols, kind="stable")
-
-        ts_is_dt = False
         epoch_ts: Any = None
         if timestamp_col is not None:
-            import pandas as pd
-
-            ts_is_dt = bool(pd.api.types.is_datetime64_any_dtype(df[timestamp_col].dtype))
-            if ts_is_dt:
-                epoch_ts = series_to_epoch_seconds(df[timestamp_col])
+            pd = import_optional_dependency("pandas")
+            if pd.api.types.is_datetime64_any_dtype(frame[timestamp_col].dtype):
+                epoch_ts = series_to_epoch_seconds(frame[timestamp_col])
 
         sessions: list[list[Any]] = []
         times: list[list[float]] | None = [] if timestamp_col is not None else None
         events: list[list[Any]] | None = [] if event_col is not None else None
-
-        offset = 0
-        for _, g in df.groupby(txn_col, sort=False):
-            g_len = len(g)
-            sessions.append([to_python_scalar(v) for v in g[it_col].tolist()])
+        pos = 0
+        for _, grp in frame.groupby(txn_col, sort=False):
+            glen = len(grp)
+            sessions.append([to_python_scalar(v) for v in grp[it_col].tolist()])
             if times is not None and timestamp_col is not None:
-                if ts_is_dt and epoch_ts is not None:
-                    times.append([float(v) for v in epoch_ts[offset : offset + g_len]])
+                if epoch_ts is not None:
+                    times.append([float(v) for v in epoch_ts[pos : pos + glen]])
                 else:
-                    times.append(g[timestamp_col].astype("float64").tolist())
+                    times.append(grp[timestamp_col].astype("float64").tolist())
             if events is not None and event_col is not None:
-                events.append([to_python_scalar(v) for v in g[event_col].tolist()])
-            offset += g_len
+                events.append([to_python_scalar(v) for v in grp[event_col].tolist()])
+            pos += glen
 
-        model = cls(verbose=verbose, **kwargs)
-        model._pending_sessions = sessions
-        model._pending_times = times
-        model._pending_events = events
-        return model
+        inst = cls(verbose=verbose, **kwargs)
+        inst._pending_sessions = sessions
+        inst._pending_times = times
+        inst._pending_events = events
+        return inst
 
     def fit(
         self,
@@ -161,7 +168,7 @@ class CoVisitation(SequentialRecommender):
         session_events: Sequence[Sequence[Any]] | None = None,
     ) -> CoVisitation:
         """Fit the sparse top-K Co-Visitation index in parallel Rust."""
-        from .._rusket import covisit_fit_model  # type: ignore[attr-defined]
+        from .._rusket import covisit_fit_model
 
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
@@ -169,46 +176,45 @@ class CoVisitation(SequentialRecommender):
         if sessions is None:
             if self._pending_sessions is None:
                 raise ValueError("No sessions provided. Pass sessions or call from_transactions() first.")
-            raw_sessions = self._pending_sessions
-            raw_times = session_times if session_times is not None else self._pending_times
-            raw_events = session_events if session_events is not None else self._pending_events
+            raw_s = self._pending_sessions
+            raw_t = session_times if session_times is not None else self._pending_times
+            raw_e = session_events if session_events is not None else self._pending_events
         else:
-            raw_sessions = [list(s) for s in sessions]
-            raw_times = [list(t) for t in session_times] if session_times is not None else None
-            raw_events = [list(e) for e in session_events] if session_events is not None else None
+            raw_s = [list(s) for s in sessions]
+            raw_t = [list(t) for t in session_times] if session_times is not None else None
+            raw_e = [list(e) for e in session_events] if session_events is not None else None
 
-        all_items = sorted({it for s in raw_sessions for it in s}, key=lambda x: str(x))
-        if not all_items:
+        vocab = sorted({it for s in raw_s for it in s}, key=str)
+        if not vocab:
             raise ValueError("Cannot fit CoVisitation on empty sessions.")
 
-        self._rev_item_map = all_items
-        self._item_map = {it: idx for idx, it in enumerate(all_items)}
-        self._item_labels = list(all_items)
-        self.item_names = list(all_items)
-        self._n_items = len(all_items)
+        self._rev_item_map = vocab
+        self._item_map = {it: i for i, it in enumerate(vocab)}
+        self._item_labels = list(vocab)
+        self.item_names = list(vocab)
+        self._n_items = len(vocab)
 
-        enc_sessions = [[self._item_map[it] for it in s] for s in raw_sessions]
-        enc_times = [[float(t) for t in ts] for ts in raw_times] if raw_times is not None else None
-
-        enc_events: list[list[int]] | None = None
-        enc_weights: list[tuple[int, int, float]] | None = None
-        if raw_events is not None:
-            unique_ev = sorted({e for evs in raw_events for e in evs}, key=lambda x: str(x))
-            self._event_labels = unique_ev
-            self._event_map = {e: idx for idx, e in enumerate(unique_ev)}
-            enc_events = [[self._event_map[e] for e in evs] for evs in raw_events]
+        enc_s = [[self._item_map[it] for it in s] for s in raw_s]
+        enc_t = [[float(t) for t in ts] for ts in raw_t] if raw_t is not None else None
+        enc_e: list[list[int]] | None = None
+        enc_w: list[tuple[int, int, float]] | None = None
+        if raw_e is not None:
+            ev_vocab = sorted({ev for row in raw_e for ev in row}, key=str)
+            self._event_labels = ev_vocab
+            self._event_map = {ev: i for i, ev in enumerate(ev_vocab)}
+            enc_e = [[self._event_map[ev] for ev in row] for row in raw_e]
             if self.event_weights:
-                enc_weights = [
-                    (self._event_map[e1], self._event_map[e2], float(w))
-                    for (e1, e2), w in self.event_weights.items()
-                    if e1 in self._event_map and e2 in self._event_map
+                enc_w = [
+                    (self._event_map[a], self._event_map[b], float(w))
+                    for (a, b), w in self.event_weights.items()
+                    if a in self._event_map and b in self._event_map
                 ]
 
         self._rust_model = covisit_fit_model(
-            enc_sessions,
+            enc_s,
             self._n_items,
-            session_times=enc_times,
-            session_events=enc_events,
+            session_times=enc_t,
+            session_events=enc_e,
             max_time_gap=self.max_time_gap,
             time_decay=self.time_decay,
             time_decay_tau=self.time_decay_tau,
@@ -218,7 +224,7 @@ class CoVisitation(SequentialRecommender):
             top_k_neighbors=self.top_k_neighbors,
             max_session_len=self.max_session_len,
             symmetric=self.symmetric,
-            event_weights=enc_weights,
+            event_weights=enc_w,
         )
         self._pending_sessions = None
         self._pending_times = None
@@ -256,12 +262,11 @@ class CoVisitation(SequentialRecommender):
         CoVisitation
             ``self`` with the blended sparse matrix installed.
         """
-        self._check_fitted()
+        self._require_ready()
         if prior.n_items != self._n_items:
             raise ValueError(f"prior.n_items ({prior.n_items}) must match model n_items ({self._n_items}).")
-        prior_inner = getattr(prior, "_inner", prior)
         self._rust_model.blend_prior(
-            prior_inner,
+            getattr(prior, "_inner", prior),
             weight=float(weight),
             top_k=top_k,
             preserve_empty_prior_rows=bool(preserve_empty_prior_rows),
@@ -271,7 +276,42 @@ class CoVisitation(SequentialRecommender):
         self._prior_weight = float(weight)
         return self
 
-    def recommend_items(  # type: ignore[override]
+    def _encode_history(
+        self,
+        history: Sequence[Any],
+        history_times: Sequence[float] | None = None,
+        history_events: Sequence[Any] | None = None,
+    ) -> tuple[list[int], list[float] | None, list[int] | None]:
+        n_hist = len(history)
+        if history_times is not None and len(history_times) != n_hist:
+            raise ValueError(f"history_times length ({len(history_times)}) != history length ({n_hist}).")
+        if history_events is not None and len(history_events) != n_hist:
+            raise ValueError(f"history_events length ({len(history_events)}) != history length ({n_hist}).")
+
+        items_out: list[int] = []
+        times_out: list[float] | None = [] if history_times is not None else None
+        events_out: list[int] | None = [] if history_events is not None else None
+        for i, lbl in enumerate(history):
+            idx = self._item_map.get(lbl)
+            if idx is None:
+                continue
+            items_out.append(idx)
+            if times_out is not None and history_times is not None:
+                times_out.append(float(history_times[i]))
+            if events_out is not None and history_events is not None:
+                events_out.append(self._event_map.get(history_events[i], 0))
+        return items_out, times_out, events_out
+
+    def _unpack_rows(self, ids: np.ndarray, scores: np.ndarray) -> tuple[list[list[Any]], np.ndarray]:
+        items_list: list[list[Any]] = []
+        score_rows: list[np.ndarray] = []
+        for r_ids, r_sc in zip(ids, scores, strict=False):
+            keep = r_ids >= 0
+            items_list.append([self._rev_item_map[int(i)] for i in r_ids[keep]])
+            score_rows.append(r_sc[keep])
+        return items_list, _pack_score_rows(score_rows)
+
+    def recommend_items(
         self,
         history: Sequence[Any],
         n: int = 10,
@@ -305,19 +345,18 @@ class CoVisitation(SequentialRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
-        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        self._require_ready()
+        enc_i, enc_t, enc_e = self._encode_history(history, history_times, history_events)
+        mask = _build_active_mask(active_items, self._item_map, self._n_items)
         ids, scores = self._rust_model.recommend_items(
-            enc_items,
+            enc_i,
             n,
-            history_times=enc_times,
-            history_events=enc_events,
+            history_times=enc_t,
+            history_events=enc_e,
             exclude_seen=exclude_seen,
-            active_mask=active_mask,
+            active_mask=mask,
         )
-        labels = np.array([self._rev_item_map[int(i)] for i in ids])
-        return labels, np.asarray(scores, dtype=np.float32)
+        return np.array([self._rev_item_map[int(i)] for i in ids]), np.asarray(scores, dtype=np.float32)
 
     def recommend_from_items(
         self,
@@ -354,41 +393,40 @@ class CoVisitation(SequentialRecommender):
         """
         import numpy as np
 
-        from .._rusket import recommend_from_items_csr  # type: ignore[attr-defined]
+        from .._rusket import recommend_from_items_csr
 
-        self._check_fitted()
+        self._require_ready()
         if weights is not None and len(weights) != len(items):
-            raise ValueError(f"weights length ({len(weights)}) must match items length ({len(items)}).")
-        enc_items: list[int] = []
-        enc_weights: list[float] | None = [] if weights is not None else None
-        for idx, it in enumerate(items):
-            item_idx = self._item_map.get(it)
-            if item_idx is None:
-                continue
-            enc_items.append(item_idx)
-            if enc_weights is not None and weights is not None:
-                enc_weights.append(float(weights[idx]))
-        if not enc_items or n == 0:
-            return np.array([]), np.array([], dtype=np.float32)
+            raise ValueError(f"weights length ({len(weights)}) != items length ({len(items)}).")
 
-        indptr, indices, data, n_items = self._rust_model.csr()
-        hist_indices = np.ascontiguousarray(enc_items, dtype=np.int32)
-        hist_weights = np.ascontiguousarray(enc_weights, dtype=np.float32) if enc_weights is not None else None
-        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        enc_i: list[int] = []
+        enc_w: list[float] | None = [] if weights is not None else None
+        for pos, lbl in enumerate(items):
+            idx = self._item_map.get(lbl)
+            if idx is None:
+                continue
+            enc_i.append(idx)
+            if enc_w is not None and weights is not None:
+                enc_w.append(float(weights[pos]))
+
+        if not enc_i or n == 0:
+            return np.array([]), np.empty(0, dtype=np.float32)
+
+        ip, ix, dt, n_items = self._rust_model.csr()
+        mask = _build_active_mask(active_items, self._item_map, self._n_items)
         ids, scores = recommend_from_items_csr(
-            indptr,
-            indices,
-            data,
+            ip,
+            ix,
+            dt,
             int(n_items),
-            hist_indices,
-            hist_weights,
+            np.ascontiguousarray(enc_i, dtype=np.int32),
+            np.ascontiguousarray(enc_w, dtype=np.float32) if enc_w is not None else None,
             int(n),
             exclude_seen=exclude_seen,
-            active_mask=active_mask,
+            active_mask=mask,
             positive_only=positive_only,
         )
-        labels = np.array([self._rev_item_map[int(i)] for i in ids])
-        return labels, np.asarray(scores, dtype=np.float32)
+        return np.array([self._rev_item_map[int(i)] for i in ids]), np.asarray(scores, dtype=np.float32)
 
     def recommend_batch(
         self,
@@ -399,13 +437,13 @@ class CoVisitation(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
     ) -> tuple[list[list[Any]], np.ndarray]:
         """Recommend top-N items for a batch of histories in parallel Rust."""
-        self._check_fitted()
-        enc = [[self._item_map[it] for it in h if it in self._item_map] for h in histories]
-        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
-        ids, scores = self._rust_model.recommend_batch(enc, n, exclude_seen=exclude_seen, active_mask=active_mask)
-        return self._unpack_batch_pairs(ids, scores)
+        self._require_ready()
+        encoded = [[self._item_map[it] for it in h if it in self._item_map] for h in histories]
+        mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = self._rust_model.recommend_batch(encoded, n, exclude_seen=exclude_seen, active_mask=mask)
+        return self._unpack_rows(ids, scores)
 
-    def recommend_table(  # type: ignore[override]
+    def recommend_table(
         self,
         histories: Sequence[Sequence[Any]],
         n: int = 10,
@@ -415,24 +453,24 @@ class CoVisitation(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | frozenset[Any] | np.ndarray | None = None,
     ) -> Any:
         """Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`."""
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from .. import _rusket as _rust
 
-        items_batch, scores_batch = self.recommend_batch(
+        items_rows, scores_rows = self.recommend_batch(
             histories,
             n=n,
             exclude_seen=exclude_seen,
             active_items=active_items,
         )
-        out_users: list[str] = []
-        out_items: list[str] = []
-        out_scores: list[float] = []
-        for idx, (row_items, row_scores) in enumerate(zip(items_batch, scores_batch, strict=False)):
-            u_str = str(users[idx]) if users is not None else str(idx)
-            for it, sc in zip(row_items, row_scores, strict=False):
-                out_users.append(u_str)
-                out_items.append(str(it))
-                out_scores.append(float(sc))
-        return _rust.make_recommendations_table(out_users, out_items, out_scores)
+        u_col: list[str] = []
+        i_col: list[str] = []
+        s_col: list[float] = []
+        for r, (r_items, r_scores) in enumerate(zip(items_rows, scores_rows, strict=False)):
+            u_lbl = str(users[r]) if users is not None else str(r)
+            for it, sc in zip(r_items, r_scores, strict=False):
+                u_col.append(u_lbl)
+                i_col.append(str(it))
+                s_col.append(float(sc))
+        return _rust.make_recommendations_table(u_col, i_col, s_col)
 
     def similar_items(
         self,
@@ -444,11 +482,12 @@ class CoVisitation(SequentialRecommender):
         """Return top-N co-visited neighbor items for ``item_id``."""
         import numpy as np
 
-        self._check_fitted()
-        if item_id not in self._item_map:
-            return np.array([]), np.array([], dtype=np.float32)
-        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
-        ids, scores = self._rust_model.similar_items(self._item_map[item_id], n, active_mask=active_mask)
+        self._require_ready()
+        idx = self._item_map.get(item_id)
+        if idx is None:
+            return np.array([]), np.empty(0, dtype=np.float32)
+        mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        ids, scores = self._rust_model.similar_items(idx, n, active_mask=mask)
         return np.array([self._rev_item_map[int(i)] for i in ids]), np.asarray(scores, dtype=np.float32)
 
     def similar_items_batch(
@@ -476,35 +515,22 @@ class CoVisitation(SequentialRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-        n_queries = len(item_ids)
-        if n_queries == 0:
+        self._require_ready()
+        n_q = len(item_ids)
+        if n_q == 0:
             return [], np.empty((0, 0), dtype=np.float32)
 
-        known_positions: list[int] = []
-        known_enc: list[int] = []
-        for pos, it in enumerate(item_ids):
-            item_idx = self._item_map.get(it)
-            if item_idx is not None:
-                known_positions.append(pos)
-                known_enc.append(item_idx)
-
-        out_items: list[list[Any]] = [[] for _ in range(n_queries)]
-        out_scores: list[np.ndarray] = [np.empty(0, dtype=np.float32) for _ in range(n_queries)]
-        if known_enc:
-            active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
-            ids, scores = self._rust_model.similar_items_batch(known_enc, n, active_mask=active_mask)
-            known_items, known_scores = self._unpack_batch_pairs(ids, scores)
-            for pos, row_items, row_scores in zip(known_positions, known_items, known_scores, strict=False):
-                out_items[pos] = row_items
-                out_scores[pos] = np.asarray(row_scores, dtype=np.float32)
-
-        packed = (
-            np.array(out_scores, dtype=object)
-            if len({len(s) for s in out_scores}) > 1
-            else np.asarray(out_scores, dtype=np.float32)
-        )
-        return out_items, packed
+        hits = [(pos, self._item_map[lbl]) for pos, lbl in enumerate(item_ids) if lbl in self._item_map]
+        out_items: list[list[Any]] = [[] for _ in range(n_q)]
+        out_scores: list[np.ndarray] = [np.empty(0, dtype=np.float32) for _ in range(n_q)]
+        if hits:
+            mask = _build_active_mask(active_items, self._item_map, self._n_items)
+            ids, scores = self._rust_model.similar_items_batch([idx for _, idx in hits], n, active_mask=mask)
+            k_items, k_scores = self._unpack_rows(ids, scores)
+            for (pos, _), r_items, r_scores in zip(hits, k_items, k_scores, strict=False):
+                out_items[pos] = r_items
+                out_scores[pos] = np.asarray(r_scores, dtype=np.float32)
+        return out_items, _pack_score_rows(out_scores)
 
     def export_neighbors(
         self,
@@ -533,35 +559,31 @@ class CoVisitation(SequentialRecommender):
 
         from .._internal._dependencies import import_optional_dependency
 
-        self._check_fitted()
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
+        self._require_ready()
+        k = ensure_nonneg_int(n, "n")
         pd = import_optional_dependency("pandas")
-        active_mask = _build_active_mask(active_items, self._item_map, self._n_items)
-        all_items = np.arange(self._n_items, dtype=np.int32)
-        if n == 0 or self._n_items == 0:
+        mask = _build_active_mask(active_items, self._item_map, self._n_items)
+        if k == 0 or self._n_items == 0:
+            id_dtype = object if include_labels else np.int32
             return pd.DataFrame(
                 {
-                    "item_id": np.empty(0, dtype=object if include_labels else np.int32),
-                    "neighbor_id": np.empty(0, dtype=object if include_labels else np.int32),
+                    "item_id": np.empty(0, dtype=id_dtype),
+                    "neighbor_id": np.empty(0, dtype=id_dtype),
                     "score": np.empty(0, dtype=np.float32),
                 }
             )
-        ids, scores = self._rust_model.similar_items_batch(list(range(self._n_items)), n, active_mask=active_mask)
-        ids_arr = np.asarray(ids, dtype=np.int32)
-        scores_arr = np.asarray(scores, dtype=np.float32)
-        valid_mask = ids_arr >= 0
-        src_col = np.repeat(all_items, n)[valid_mask.ravel()]
-        dst_col = ids_arr[valid_mask]
-        score_col = scores_arr[valid_mask].astype(np.float32, copy=False)
+
+        ids_raw, scores_raw = self._rust_model.similar_items_batch(list(range(self._n_items)), k, active_mask=mask)
+        ids_mat = np.asarray(ids_raw, dtype=np.int32)
+        sc_mat = np.asarray(scores_raw, dtype=np.float32)
+        keep = ids_mat >= 0
+        src = np.repeat(np.arange(self._n_items, dtype=np.int32), k)[keep.ravel()]
+        dst = ids_mat[keep]
+        vals = sc_mat[keep].astype(np.float32, copy=False)
         if include_labels and self._rev_item_map:
-            labels_arr = np.asarray(self._rev_item_map, dtype=object)
-            item_out: Any = labels_arr[src_col]
-            nbr_out: Any = labels_arr[dst_col]
-        else:
-            item_out = src_col.astype(np.int32, copy=False)
-            nbr_out = dst_col.astype(np.int32, copy=False)
-        return pd.DataFrame({"item_id": item_out, "neighbor_id": nbr_out, "score": score_col})
+            lbls = np.asarray(self._rev_item_map, dtype=object)
+            return pd.DataFrame({"item_id": lbls[src], "neighbor_id": lbls[dst], "score": vals})
+        return pd.DataFrame({"item_id": src, "neighbor_id": dst, "score": vals})
 
     def score_candidates(
         self,
@@ -591,31 +613,26 @@ class CoVisitation(SequentialRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
-        n_cands = len(candidate_ids)
-        if n_cands == 0:
+        self._require_ready()
+        enc_i, enc_t, enc_e = self._encode_history(history, history_times, history_events)
+        n_c = len(candidate_ids)
+        if n_c == 0:
             return np.empty(0, dtype=np.float32)
-        out = np.zeros(n_cands, dtype=np.float32)
-        known_positions: list[int] = []
-        known_enc: list[int] = []
-        for pos, cand in enumerate(candidate_ids):
-            item_idx = self._item_map.get(cand)
-            if item_idx is not None:
-                known_positions.append(pos)
-                known_enc.append(item_idx)
-        if not known_enc or not enc_items:
+
+        out = np.zeros(n_c, dtype=np.float32)
+        hits = [(pos, self._item_map[c]) for pos, c in enumerate(candidate_ids) if c in self._item_map]
+        if not hits or not enc_i:
             return out
-        scores = np.asarray(
+        scored = np.asarray(
             self._rust_model.score_candidates(
-                enc_items,
-                known_enc,
-                history_times=enc_times,
-                history_events=enc_events,
+                enc_i,
+                [idx for _, idx in hits],
+                history_times=enc_t,
+                history_events=enc_e,
             ),
             dtype=np.float32,
         )
-        out[np.asarray(known_positions, dtype=np.int64)] = scores
+        out[np.asarray([pos for pos, _ in hits], dtype=np.int64)] = scored
         return out
 
     def rank_candidates(
@@ -649,25 +666,23 @@ class CoVisitation(SequentialRecommender):
         """
         import numpy as np
 
-        if n is not None and n < 0:
-            raise ValueError(f"n must be >= 0, got {n}.")
+        limit = ensure_nonneg_int(n, "n", negative_msg=f"n must be >= 0, got {n}.") if n is not None else None
         scores = self.score_candidates(
             history,
             candidate_ids,
             history_times=history_times,
             history_events=history_events,
         )
-        if scores.size == 0 or n == 0:
-            return np.array([]), np.array([], dtype=np.float32)
-        finite_indices = [i for i, s in enumerate(scores) if np.isfinite(s)]
-        if not finite_indices:
-            return np.array([]), np.array([], dtype=np.float32)
-        finite_indices.sort(key=lambda i: (-float(scores[i]), str(candidate_ids[i])))
-        if n is not None:
-            finite_indices = finite_indices[:n]
-        order = np.asarray(finite_indices, dtype=np.int64)
-        ranked_labels = np.array([candidate_ids[i] for i in finite_indices])
-        return ranked_labels, scores[order]
+        if scores.size == 0 or limit == 0:
+            return np.array([]), np.empty(0, dtype=np.float32)
+
+        finite = [i for i, sc in enumerate(scores) if np.isfinite(sc)]
+        if not finite:
+            return np.array([]), np.empty(0, dtype=np.float32)
+        finite.sort(key=lambda i: (-float(scores[i]), str(candidate_ids[i])))
+        if limit is not None:
+            finite = finite[:limit]
+        return np.array([candidate_ids[i] for i in finite]), scores[np.asarray(finite, dtype=np.int64)]
 
     def explain(
         self,
@@ -704,10 +719,10 @@ class CoVisitation(SequentialRecommender):
         ScoreExplanation
             Exact additive score attribution with ``.to_dict()`` JSON serialization.
         """
-        self._check_fitted()
-        enc_items, enc_times, enc_events = self._encode_history(history, history_times, history_events)
-        target_idx = self._item_map.get(item_id)
-        if target_idx is None:
+        self._require_ready()
+        enc_i, enc_t, enc_e = self._encode_history(history, history_times, history_events)
+        target = self._item_map.get(item_id)
+        if target is None:
             return ScoreExplanation(
                 item_id=-1,
                 item_label=item_id,
@@ -716,69 +731,22 @@ class CoVisitation(SequentialRecommender):
                 residual=0.0,
                 contributions=(),
             )
-        prior = getattr(self, "_prior", None)
-        prior_inner = getattr(prior, "_inner", prior) if prior is not None else None
+        prior_inner = getattr(self._prior, "_inner", self._prior) if self._prior is not None else None
         raw = self._rust_model.explain_score(
-            enc_items,
-            target_idx,
+            enc_i,
+            target,
             top_k=int(top_k),
-            history_times=enc_times,
-            history_events=enc_events,
+            history_times=enc_t,
+            history_events=enc_e,
             prior=prior_inner,
             sort_by_abs=bool(sort_by_abs),
         )
-        return _score_explanation_from_rust(raw, target_idx, item_labels=self._rev_item_map)
-
-    def _encode_history(
-        self,
-        history: Sequence[Any],
-        history_times: Sequence[float] | None = None,
-        history_events: Sequence[Any] | None = None,
-    ) -> tuple[list[int], list[float] | None, list[int] | None]:
-        if history_times is not None and len(history_times) != len(history):
-            raise ValueError(f"history_times length ({len(history_times)}) must match history length ({len(history)}).")
-        if history_events is not None and len(history_events) != len(history):
-            raise ValueError(
-                f"history_events length ({len(history_events)}) must match history length ({len(history)})."
-            )
-        enc_items: list[int] = []
-        enc_times: list[float] | None = [] if history_times is not None else None
-        enc_events: list[int] | None = [] if history_events is not None else None
-        for idx, it in enumerate(history):
-            item_idx = self._item_map.get(it)
-            if item_idx is None:
-                continue
-            enc_items.append(item_idx)
-            if enc_times is not None and history_times is not None:
-                enc_times.append(float(history_times[idx]))
-            if enc_events is not None and history_events is not None:
-                enc_events.append(self._event_map.get(history_events[idx], 0))
-        return enc_items, enc_times, enc_events
-
-    def _unpack_batch_pairs(self, ids: np.ndarray, scores: np.ndarray) -> tuple[list[list[Any]], np.ndarray]:
-        import numpy as np
-
-        out_items: list[list[Any]] = []
-        out_scores: list[np.ndarray] = []
-        for row_ids, row_sc in zip(ids, scores, strict=False):
-            valid = row_ids >= 0
-            out_items.append([self._rev_item_map[int(i)] for i in row_ids[valid]])
-            out_scores.append(row_sc[valid])
-        packed = (
-            np.array(out_scores, dtype=object)
-            if len({len(s) for s in out_scores}) > 1
-            else np.asarray(out_scores, dtype=np.float32)
-        )
-        return out_items, packed
+        return _score_explanation_from_rust(raw, target, item_labels=self._rev_item_map)
 
     def _restore_lookup_maps(self) -> None:
         if self._rev_item_map:
-            self._item_map = {it: idx for idx, it in enumerate(self._rev_item_map)}
+            self._item_map = {it: i for i, it in enumerate(self._rev_item_map)}
             self._item_labels = list(self._rev_item_map)
             self.item_names = list(self._rev_item_map)
         if self._event_labels:
-            self._event_map = {e: idx for idx, e in enumerate(self._event_labels)}
-
-    def _check_fitted(self) -> None:
-        if not self.fitted or self._rust_model is None:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+            self._event_map = {ev: i for i, ev in enumerate(self._event_labels)}

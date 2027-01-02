@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from rusket._internal._dependencies import import_optional_dependency
-
+from .._internal._dependencies import import_optional_dependency
 from .._internal.typing import SupportsItemFactors, SupportsUserFactors
 
 
-def _export_factors(
+def _build_factor_table(
     factors: Any,
     labels: Any,
     id_col: str,
@@ -16,66 +15,50 @@ def _export_factors(
     normalize: bool,
     format: str,
 ) -> Any:
-    """Build a factor table directly in the requested format."""
     import numpy as np
 
     if factors is None:
         raise ValueError("Model has not been fitted yet.")
-
-    factors = np.ascontiguousarray(factors, dtype=np.float32)
-    n, d = factors.shape
-
+    mat = np.ascontiguousarray(factors, dtype=np.float32)
+    n_rows, dim = mat.shape
     if normalize:
-        norms = np.linalg.norm(factors, axis=1, keepdims=True)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
         norms[norms == 0] = 1e-9
-        factors = factors / norms
+        mat = mat / norms
 
-    ids = np.arange(n, dtype=np.int32)
-    has_labels = include_labels and labels is not None and len(labels) == n
+    ids = np.arange(n_rows, dtype=np.int32)
+    with_labels = include_labels and labels is not None and len(labels) == n_rows
 
     if format == "polars":
         pl = import_optional_dependency("polars")
-        data: dict[str, Any] = {id_col: ids}
-        if has_labels:
-            data[label_col] = list(labels)
-        data["vector"] = pl.Series("vector", factors, dtype=pl.Array(pl.Float32, d))
-        return pl.DataFrame(data)
+        cols: dict[str, Any] = {id_col: ids}
+        if with_labels:
+            cols[label_col] = list(labels)
+        cols["vector"] = pl.Series("vector", mat, dtype=pl.Array(pl.Float32, dim))
+        return pl.DataFrame(cols)
 
     if format == "arrow":
         pa = import_optional_dependency("pyarrow")
-        arrays: list[Any] = [pa.array(ids, type=pa.int32())]
-        names: list[str] = [id_col]
-        if has_labels:
-            arrays.append(pa.array(list(labels)))
-            names.append(label_col)
-        vec_arr = pa.FixedSizeListArray.from_arrays(pa.array(factors.ravel(), type=pa.float32()), d)
-        arrays.append(vec_arr)
-        names.append("vector")
-        return pa.table(dict(zip(names, arrays, strict=True)))
+        fields: dict[str, Any] = {id_col: pa.array(ids, type=pa.int32())}
+        if with_labels:
+            fields[label_col] = pa.array(list(labels))
+        fields["vector"] = pa.FixedSizeListArray.from_arrays(pa.array(mat.ravel(), type=pa.float32()), dim)
+        return pa.table(fields)
 
-    if format == "pandas":
+    if format in ("pandas", "spark"):
         pd = import_optional_dependency("pandas")
-        df_data: dict[str, Any] = {id_col: ids, "vector": list(factors)}
-        cols = [id_col]
-        if has_labels:
-            df_data[label_col] = labels
-            cols.append(label_col)
-        cols.append("vector")
-        return pd.DataFrame(df_data, columns=cols)
-
-    if format == "spark":
-        pd = import_optional_dependency("pandas")
+        payload: dict[str, Any] = {id_col: ids}
+        if with_labels:
+            payload[label_col] = labels
+        payload["vector"] = list(mat)
+        frame = pd.DataFrame(payload)
+        if format == "pandas":
+            return frame
         pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
         spark = pyspark_sql.SparkSession.getActiveSession()
         if spark is None:
             raise RuntimeError("No active SparkSession found.")
-        df_data = {id_col: ids, "vector": list(factors)}
-        cols = [id_col]
-        if has_labels:
-            df_data[label_col] = labels
-            cols.append(label_col)
-        cols.append("vector")
-        return spark.createDataFrame(pd.DataFrame(df_data, columns=cols))
+        return spark.createDataFrame(frame)
 
     raise ValueError(f"Unknown format: {format}")
 
@@ -117,7 +100,7 @@ def export_item_factors(
     >>> # Ingest into FAISS / Pinecone / Qdrant
     >>> vectors = np.stack(df["vector"].values)
     """
-    return _export_factors(
+    return _build_factor_table(
         factors=model.item_factors,
         labels=getattr(model, "_item_labels", None),
         id_col="item_id",
@@ -154,7 +137,7 @@ def export_user_factors(
         A DataFrame (or ``pyarrow.Table``) where each row is a user with
         columns ``user_id``, optionally ``user_label``, and ``vector``.
     """
-    return _export_factors(
+    return _build_factor_table(
         factors=model.user_factors,
         labels=getattr(model, "_user_labels", None),
         id_col="user_id",

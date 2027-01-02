@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from .._rusket import AnnIndex as _AnnIndex
+from .._rusket import AnnIndex as _RustAnnIndex
 
-_VALID_METRICS = ("euclidean", "cosine", "inner_product")
+_METRICS = ("euclidean", "cosine", "inner_product")
 
 
 class ApproximateNearestNeighbors:
@@ -34,8 +34,8 @@ class ApproximateNearestNeighbors:
         seed: int = 42,
         metric: str = "euclidean",
     ) -> None:
-        if metric not in _VALID_METRICS:
-            raise ValueError(f"Unknown metric {metric!r}. Must be one of {_VALID_METRICS}.")
+        if metric not in _METRICS:
+            raise ValueError(f"Unknown metric {metric!r}. Must be one of {_METRICS}.")
         self.n_trees = n_trees
         self.leaf_size = leaf_size
         self.seed = seed
@@ -68,12 +68,11 @@ class ApproximateNearestNeighbors:
         self : ApproximateNearestNeighbors
             The fitted index instance.
         """
-        X = np.ascontiguousarray(X, dtype=np.float32)
-        if X.ndim != 2:
+        mat = np.ascontiguousarray(X, dtype=np.float32)
+        if mat.ndim != 2:
             raise ValueError("X must be a 2D array.")
-
-        self._index = _AnnIndex(
-            data=X,
+        self._index = _RustAnnIndex(
+            data=mat,
             n_trees=self.n_trees,
             leaf_size=self.leaf_size,
             seed=self.seed,
@@ -109,10 +108,7 @@ class ApproximateNearestNeighbors:
         """
         if self._index is None:
             raise RuntimeError("Index has not been built. Call fit() first.")
-
-        X = np.ascontiguousarray(X, dtype=np.float32)
-        if X.ndim != 2:
+        mat = np.ascontiguousarray(X, dtype=np.float32)
+        if mat.ndim != 2:
             raise ValueError("X must be a 2D array.")
-
-        indices, distances = self._index.kneighbors(X, n_neighbors, search_k)
-        return indices, distances
+        return self._index.kneighbors(mat, n_neighbors, search_k)

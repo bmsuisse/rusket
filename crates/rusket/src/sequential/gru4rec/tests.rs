@@ -5,7 +5,7 @@ use ahash::AHashSet;
 use crate::math::activations::{sigmoid, softmax_in_place};
 use crate::math::simd::{axpy, dot};
 
-use super::optim::GruGrads;
+use super::train::GruGradients;
 use super::{BOS_TOKEN, Gru4Rec, Gru4RecModel, SPECIAL_TOKENS};
 
 fn single_example_loss_ext(
@@ -53,7 +53,7 @@ fn finite_difference_gradient_check_extended() {
     for (target, y_end) in [(Some(3usize), 0.0f32), (None, 1.0f32)] {
         let cache = m.forward_cache(&tokens, user_id, &ctx_ids);
         let h_last = &cache.h_states[tokens.len() * d..(tokens.len() + 1) * d];
-        let mut grads = GruGrads::new(&m);
+        let mut grads = GruGradients::new(&m);
         let mut d_h = vec![0.0f32; d];
 
         if let Some(tgt) = target {
@@ -79,13 +79,10 @@ fn finite_difference_gradient_check_extended() {
         axpy(dz, h_last, &mut grads.w_eos);
         axpy(dz, &m.w_eos, &mut d_h);
 
-        let mut ti = AHashSet::new();
-        let mut tu = AHashSet::new();
-        let mut tc = AHashSet::new();
-        let mut te = vec![AHashSet::new(), AHashSet::new()];
+        let mut touched = super::train::TouchedSets::new(2);
         let mut d_h_prev = vec![0.0f32; d];
         let mut d_x = vec![0.0f32; d];
-        m.backward_cache_with_scratch(
+        m.bptt(
             &tokens,
             user_id,
             &ctx_ids,
@@ -94,10 +91,7 @@ fn finite_difference_gradient_check_extended() {
             &mut d_h_prev,
             &mut d_x,
             &mut grads,
-            &mut ti,
-            &mut tu,
-            &mut tc,
-            &mut te,
+            &mut touched,
         );
 
         let eps = 1e-3f32;

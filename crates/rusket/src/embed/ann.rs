@@ -1,11 +1,4 @@
-//! Hierarchical Navigable Small World (HNSW) approximate nearest neighbor index.
-//!
-//! Supports Euclidean (L2), Cosine, and InnerProduct (MIPS) metrics using
-//! SIMD-accelerated vector kernels, RNG-diversified neighbor pruning,
-//! deterministic seeding, parallel batch queries, and explicit state
-//! serialization.
-
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 #[cfg(feature = "parallel")]
@@ -15,80 +8,50 @@ use crate::error::{Error, Result};
 use crate::math::rng::XorShift64;
 use crate::math::simd;
 
-/// Distance / similarity metric used by [`AnnIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DistanceMetric {
-    /// Euclidean (L2) distance. Smaller is closer.
     #[default]
     Euclidean,
-    /// Cosine distance `1.0 - cosine_similarity(a, b)`. Smaller is closer.
     Cosine,
-    /// Negative inner product `-dot(a, b)` for Maximum Inner Product Search (MIPS). Smaller is closer.
     InnerProduct,
 }
 
-/// Alias for [`DistanceMetric`].
 pub type AnnMetric = DistanceMetric;
 
-/// Node descriptor retained for API compatibility inside [`AnnIndex`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AnnNode {
-    /// Internal hyperplane split node.
     Split {
-        /// Unit-normalized split normal vector offset inside `split_normals`.
         normal_offset: u32,
-        /// Split threshold (`dot(normal, x) <= threshold` goes left).
         threshold: f32,
-        /// Index of left child node.
         left: u32,
-        /// Index of right child node.
         right: u32,
     },
-    /// Leaf node covering `leaf_indices[start..end]`.
     Leaf {
-        /// Inclusive start offset into `leaf_indices`.
         start: u32,
-        /// Exclusive end offset into `leaf_indices`.
         end: u32,
     },
 }
 
-/// Serializable snapshot of an [`AnnIndex`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AnnIndexState {
-    /// Distance metric used when building the index.
     pub metric: DistanceMetric,
-    /// Number of indexed vectors.
     pub n_samples: usize,
-    /// Dimensionality of each vector.
     pub n_features: usize,
-    /// Row-major indexed vector data (unit-normalized if `metric == Cosine`).
     pub data: Vec<f32>,
-    /// Maximum number of neighbors per node on upper layers (`level >= 1`).
     pub m: usize,
-    /// Maximum number of neighbors per node on layer `0`.
     pub m_max0: usize,
-    /// Construction beam width used when building the graph.
     pub ef_construction: usize,
-    /// Caller-supplied forest size hint retained for API parity.
     pub n_trees: usize,
-    /// Entry-point node id at `max_level`.
     pub entry_point: u32,
-    /// Maximum active layer index (0-based).
     pub max_level: usize,
-    /// Assigned level for each node (`len == n_samples`).
     pub levels: Vec<u8>,
-    /// Adjacency lists grouped by layer: `layers[level][node_id]`.
-    /// For `level >= 1`, only nodes with `levels[node_id] >= level` have non-empty lists.
     pub layers: Vec<Vec<Vec<u32>>>,
-    /// Extra seed entry points on layer 0 for high-recall MIPS search.
     pub extra_entries: Vec<u32>,
 }
 
-/// Approximate nearest neighbor index backed by a multi-layer HNSW graph.
 #[derive(Debug, Clone)]
 pub struct AnnIndex {
     metric: DistanceMetric,
@@ -106,93 +69,61 @@ pub struct AnnIndex {
     extra_entries: Vec<u32>,
 }
 
-/// Candidate ordered as a **min-heap** (smallest distance popped first).
+// Ordered by ascending distance then ascending node id; wrap in `Reverse` for a min-heap.
 #[derive(Clone, Copy)]
-struct MinCandidate {
+struct ScoredNode {
     dist: f32,
-    idx: u32,
+    id: u32,
 }
 
-impl PartialEq for MinCandidate {
+impl PartialEq for ScoredNode {
     fn eq(&self, other: &Self) -> bool {
-        self.dist.total_cmp(&other.dist).is_eq() && self.idx == other.idx
+        self.dist.total_cmp(&other.dist).is_eq() && self.id == other.id
     }
 }
-impl Eq for MinCandidate {}
-impl PartialOrd for MinCandidate {
+impl Eq for ScoredNode {}
+impl PartialOrd for ScoredNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for MinCandidate {
+impl Ord for ScoredNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.dist.total_cmp(&self.dist).then_with(|| other.idx.cmp(&self.idx))
+        self.dist.total_cmp(&other.dist).then_with(|| self.id.cmp(&other.id))
     }
 }
 
-/// Candidate ordered as a **max-heap** (largest distance popped first).
-#[derive(Clone, Copy)]
-struct MaxCandidate {
-    dist: f32,
-    idx: u32,
+struct VisitBits {
+    words: Vec<u64>,
 }
 
-impl PartialEq for MaxCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.dist.total_cmp(&other.dist).is_eq() && self.idx == other.idx
-    }
-}
-impl Eq for MaxCandidate {}
-impl PartialOrd for MaxCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for MaxCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.dist.total_cmp(&other.dist).then_with(|| self.idx.cmp(&other.idx))
-    }
-}
-
-/// Lightweight per-query bitset to track visited node ids without hashing.
-struct VisitedSet {
-    bits: Vec<u64>,
-}
-
-impl VisitedSet {
-    #[inline]
-    fn new(n_samples: usize) -> Self {
+impl VisitBits {
+    fn new(n: usize) -> Self {
         Self {
-            bits: vec![0u64; n_samples.div_ceil(64)],
+            words: vec![0u64; n.div_ceil(64)],
         }
     }
 
-    #[inline]
-    fn clear(&mut self) {
-        self.bits.fill(0);
+    fn reset(&mut self) {
+        self.words.fill(0);
     }
 
-    /// Returns `true` if `idx` was newly inserted, `false` if already present.
     #[inline]
-    fn insert(&mut self, idx: usize) -> bool {
-        let word = idx >> 6;
+    fn mark(&mut self, idx: usize) -> bool {
         let mask = 1u64 << (idx & 63);
-        let entry = &mut self.bits[word];
-        if (*entry & mask) != 0 {
-            false
-        } else {
-            *entry |= mask;
-            true
-        }
+        let slot = &mut self.words[idx >> 6];
+        let fresh = (*slot & mask) == 0;
+        *slot |= mask;
+        fresh
     }
 }
 
 #[inline]
-fn normalize_into(src: &[f32], dst: &mut [f32]) {
-    let n = simd::norm(src);
-    if n > 0.0 && n.is_finite() {
-        let inv = 1.0 / n;
-        for (o, &v) in dst.iter_mut().zip(src.iter()) {
+fn l2_normalize_into(src: &[f32], dst: &mut [f32]) {
+    let mag = simd::norm(src);
+    if mag > 0.0 && mag.is_finite() {
+        let inv = 1.0 / mag;
+        for (o, &v) in dst.iter_mut().zip(src) {
             *o = v * inv;
         }
     } else {
@@ -200,10 +131,9 @@ fn normalize_into(src: &[f32], dst: &mut [f32]) {
     }
 }
 
-/// Fast internal distance used during graph navigation and construction.
-/// For `Euclidean`, returns squared L2 distance (monotonic with L2, avoids `sqrt`).
+// Returns squared L2 for Euclidean to avoid sqrt inside graph traversal; sqrt is applied on output.
 #[inline]
-fn search_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+fn raw_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     match metric {
         DistanceMetric::Euclidean => simd::dist_sq(a, b),
         DistanceMetric::Cosine => 1.0 - simd::dot(a, b),
@@ -211,9 +141,8 @@ fn search_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Convert internal search distance to user-facing metric distance.
 #[inline]
-fn finalize_distance(metric: DistanceMetric, raw: f32) -> f32 {
+fn output_distance(metric: DistanceMetric, raw: f32) -> f32 {
     match metric {
         DistanceMetric::Euclidean => raw.max(0.0).sqrt(),
         DistanceMetric::Cosine | DistanceMetric::InnerProduct => raw,
@@ -221,197 +150,168 @@ fn finalize_distance(metric: DistanceMetric, raw: f32) -> f32 {
 }
 
 #[inline]
-fn vector_at(data: &[f32], n_features: usize, idx: u32) -> &[f32] {
-    let start = idx as usize * n_features;
-    &data[start..start + n_features]
+fn row_slice(data: &[f32], dim: usize, id: u32) -> &[f32] {
+    let base = id as usize * dim;
+    &data[base..base + dim]
 }
 
-/// Sample an HNSW layer level using exponential decay `floor(-ln(u) * m_l)`.
-#[inline]
-fn sample_level(rng: &mut XorShift64, m_l: f64, max_cap: u8) -> u8 {
-    let u = (rng.next_f64()).clamp(1e-12, 1.0);
-    let lvl = (-u.ln() * m_l).floor() as usize;
-    lvl.min(max_cap as usize) as u8
-}
-
-/// Greedy single-step descent at upper layers to locate the closest node to `query`.
-fn greedy_search_layer(
+fn greedy_descend(
     data: &[f32],
-    n_features: usize,
+    dim: usize,
     metric: DistanceMetric,
     layer: &[Vec<u32>],
     query: &[f32],
-    mut entry: u32,
-    mut entry_dist: f32,
+    mut cur: u32,
+    mut cur_d: f32,
 ) -> (u32, f32) {
     loop {
-        let mut changed = false;
-        for &nbr in &layer[entry as usize] {
-            let d = search_distance(metric, query, vector_at(data, n_features, nbr));
-            if d.is_finite() && d.total_cmp(&entry_dist).is_lt() {
-                entry = nbr;
-                entry_dist = d;
-                changed = true;
+        let mut improved = false;
+        for &nb in &layer[cur as usize] {
+            let d = raw_distance(metric, query, row_slice(data, dim, nb));
+            if d.is_finite() && d.total_cmp(&cur_d).is_lt() {
+                cur = nb;
+                cur_d = d;
+                improved = true;
             }
         }
-        if !changed {
-            return (entry, entry_dist);
+        if !improved {
+            return (cur, cur_d);
         }
     }
 }
 
-/// Beam search on a single graph layer returning up to `ef` closest candidates (sorted ascending).
 #[allow(clippy::too_many_arguments)]
-fn search_layer(
+fn beam_search_layer(
     data: &[f32],
-    n_features: usize,
+    dim: usize,
     metric: DistanceMetric,
     layer: &[Vec<u32>],
     query: &[f32],
-    entries: &[u32],
+    seeds: &[u32],
     ef: usize,
-    visited: &mut VisitedSet,
-) -> Vec<MaxCandidate> {
-    visited.clear();
-    let mut candidates: BinaryHeap<MinCandidate> = BinaryHeap::with_capacity(ef.saturating_mul(2));
-    let mut results: BinaryHeap<MaxCandidate> = BinaryHeap::with_capacity(ef + 1);
+    visited: &mut VisitBits,
+) -> Vec<ScoredNode> {
+    visited.reset();
+    let mut frontier: BinaryHeap<Reverse<ScoredNode>> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+    let mut best: BinaryHeap<ScoredNode> = BinaryHeap::with_capacity(ef + 1);
 
-    for &ep in entries {
-        if !visited.insert(ep as usize) {
+    for &s in seeds {
+        if !visited.mark(s as usize) {
             continue;
         }
-        let d = search_distance(metric, query, vector_at(data, n_features, ep));
+        let d = raw_distance(metric, query, row_slice(data, dim, s));
         if !d.is_finite() {
             continue;
         }
-        candidates.push(MinCandidate { dist: d, idx: ep });
-        results.push(MaxCandidate { dist: d, idx: ep });
-        if results.len() > ef {
-            results.pop();
+        let node = ScoredNode { dist: d, id: s };
+        frontier.push(Reverse(node));
+        best.push(node);
+        if best.len() > ef {
+            best.pop();
         }
     }
 
-    while let Some(curr) = candidates.pop() {
-        let worst_dist = results.peek().map_or(f32::INFINITY, |w| w.dist);
-        if curr.dist.total_cmp(&worst_dist).is_gt() && results.len() >= ef {
+    while let Some(Reverse(curr)) = frontier.pop() {
+        let worst = best.peek().map_or(f32::INFINITY, |n| n.dist);
+        if best.len() >= ef && curr.dist.total_cmp(&worst).is_gt() {
             break;
         }
-        for &nbr in &layer[curr.idx as usize] {
-            if !visited.insert(nbr as usize) {
+        for &nb in &layer[curr.id as usize] {
+            if !visited.mark(nb as usize) {
                 continue;
             }
-            let d = search_distance(metric, query, vector_at(data, n_features, nbr));
+            let d = raw_distance(metric, query, row_slice(data, dim, nb));
             if !d.is_finite() {
                 continue;
             }
-            let worst = results.peek().map_or(f32::INFINITY, |w| w.dist);
-            if results.len() < ef || d.total_cmp(&worst).is_lt() {
-                candidates.push(MinCandidate { dist: d, idx: nbr });
-                results.push(MaxCandidate { dist: d, idx: nbr });
-                if results.len() > ef {
-                    results.pop();
+            let bound = best.peek().map_or(f32::INFINITY, |n| n.dist);
+            if best.len() < ef || d.total_cmp(&bound).is_lt() {
+                let node = ScoredNode { dist: d, id: nb };
+                frontier.push(Reverse(node));
+                best.push(node);
+                if best.len() > ef {
+                    best.pop();
                 }
             }
         }
     }
 
-    let mut out = results.into_vec();
-    out.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.idx.cmp(&b.idx)));
+    let mut out = best.into_vec();
+    out.sort_unstable();
     out
 }
 
-/// HNSW Algorithm 4: select up to `max_m` neighbors using RNG diversity pruning.
-///
-/// For `Euclidean` and `Cosine`, a candidate `e` is kept if it is closer to the
-/// base node than to every already-selected neighbor `r`. Pruned candidates are
-/// retained in fallback order (`keep_pruned = true`) so node degree remains rich.
-/// For `InnerProduct` (MIPS), where the triangle inequality does not hold, the
-/// top `max_m` candidates by negative inner product are kept directly.
-fn select_neighbors(
+// HNSW RNG-diversified neighbor selection (keeps pruned candidates as fallback); skipped for MIPS.
+fn pick_neighbors(
     data: &[f32],
-    n_features: usize,
+    dim: usize,
     metric: DistanceMetric,
-    candidates_sorted: &[MaxCandidate],
-    max_m: usize,
-    exclude_idx: u32,
+    sorted_cands: &[ScoredNode],
+    max_deg: usize,
+    self_id: u32,
 ) -> Vec<u32> {
     if metric == DistanceMetric::InnerProduct {
-        return candidates_sorted
+        return sorted_cands
             .iter()
-            .filter(|c| c.idx != exclude_idx)
-            .take(max_m)
-            .map(|c| c.idx)
+            .filter(|c| c.id != self_id)
+            .take(max_deg)
+            .map(|c| c.id)
             .collect();
     }
 
-    let mut selected: Vec<u32> = Vec::with_capacity(max_m);
-    let mut discarded: Vec<u32> = Vec::new();
-
-    for cand in candidates_sorted {
-        if cand.idx == exclude_idx {
+    let mut kept = Vec::with_capacity(max_deg);
+    let mut overflow = Vec::new();
+    for cand in sorted_cands {
+        if cand.id == self_id {
             continue;
         }
-        if selected.len() >= max_m {
+        if kept.len() >= max_deg {
             break;
         }
-        let cand_vec = vector_at(data, n_features, cand.idx);
-        let mut is_diverse = true;
-        for &sel_idx in &selected {
-            let d_pair = search_distance(metric, cand_vec, vector_at(data, n_features, sel_idx));
-            if d_pair.total_cmp(&cand.dist).is_lt() {
-                is_diverse = false;
-                break;
-            }
-        }
-        if is_diverse {
-            selected.push(cand.idx);
+        let c_vec = row_slice(data, dim, cand.id);
+        let occluded = kept.iter().any(|&sel| {
+            raw_distance(metric, c_vec, row_slice(data, dim, sel))
+                .total_cmp(&cand.dist)
+                .is_lt()
+        });
+        if occluded {
+            overflow.push(cand.id);
         } else {
-            discarded.push(cand.idx);
+            kept.push(cand.id);
         }
     }
-
-    if selected.len() < max_m {
-        for idx in discarded {
-            if selected.len() >= max_m {
-                break;
-            }
-            selected.push(idx);
+    for id in overflow {
+        if kept.len() >= max_deg {
+            break;
         }
+        kept.push(id);
     }
-
-    selected
+    kept
 }
 
-/// Prune an existing neighbor list of node `owner` down to `max_m` using [`select_neighbors`].
-fn prune_neighbors(
+fn shrink_adjacency(
     data: &[f32],
-    n_features: usize,
+    dim: usize,
     metric: DistanceMetric,
     owner: u32,
-    neighbors: &[u32],
-    max_m: usize,
+    adj: &[u32],
+    max_deg: usize,
 ) -> Vec<u32> {
-    let owner_vec = vector_at(data, n_features, owner);
-    let mut cands: Vec<MaxCandidate> = Vec::with_capacity(neighbors.len());
-    for &nbr in neighbors {
-        if nbr == owner {
-            continue;
-        }
-        let d = search_distance(metric, owner_vec, vector_at(data, n_features, nbr));
-        if d.is_finite() {
-            cands.push(MaxCandidate { dist: d, idx: nbr });
-        }
-    }
-    cands.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.idx.cmp(&b.idx)));
-    cands.dedup_by_key(|c| c.idx);
-    select_neighbors(data, n_features, metric, &cands, max_m, owner)
+    let owner_vec = row_slice(data, dim, owner);
+    let mut scored: Vec<ScoredNode> = adj
+        .iter()
+        .filter(|&&nb| nb != owner)
+        .filter_map(|&nb| {
+            let d = raw_distance(metric, owner_vec, row_slice(data, dim, nb));
+            d.is_finite().then_some(ScoredNode { dist: d, id: nb })
+        })
+        .collect();
+    scored.sort_unstable();
+    scored.dedup_by_key(|c| c.id);
+    pick_neighbors(data, dim, metric, &scored, max_deg, owner)
 }
 
 impl AnnIndex {
-    /// Build a new [`AnnIndex`] from row-major `data` of shape `(n_samples, n_features)`.
-    ///
-    /// Parameters `n_trees` and `leaf_size` are preserved for API compatibility
-    /// and mapped to HNSW construction parameters (`ef_construction` and `M`).
     pub fn build(
         data: &[f32],
         n_samples: usize,
@@ -423,7 +323,7 @@ impl AnnIndex {
     ) -> Result<Self> {
         if n_samples == 0 || n_features == 0 {
             return Err(Error::InvalidShape(
-                "data must have at least one sample and one feature".into(),
+                "data must have at least one sample and feature".into(),
             ));
         }
         let expected = n_samples
@@ -431,7 +331,7 @@ impl AnnIndex {
             .ok_or_else(|| Error::CapacityExceeded("data matrix size overflows usize".into()))?;
         if data.len() != expected {
             return Err(Error::InvalidShape(format!(
-                "data length {} != {n_samples} * {n_features} ({expected})",
+                "data length {} != {n_samples} * {n_features}",
                 data.len()
             )));
         }
@@ -441,106 +341,82 @@ impl AnnIndex {
 
         let mut stored = vec![0.0f32; expected];
         if metric == DistanceMetric::Cosine {
-            for r in 0..n_samples {
-                normalize_into(
-                    &data[r * n_features..(r + 1) * n_features],
-                    &mut stored[r * n_features..(r + 1) * n_features],
-                );
+            for (src, dst) in data.chunks_exact(n_features).zip(stored.chunks_exact_mut(n_features)) {
+                l2_normalize_into(src, dst);
             }
         } else {
             stored.copy_from_slice(data);
         }
 
-        // Map legacy tree parameters into robust HNSW defaults.
         let m = leaf_size.clamp(16, 48);
         let m_max0 = m.saturating_mul(2);
         let ef_construction = n_trees.saturating_mul(16).clamp(160, 400);
-        let m_l = 1.0 / (m as f64).ln();
+        let inv_ln_m = 1.0 / (m as f64).ln();
 
         let mut rng = XorShift64::new(seed ^ 0x9e37_79b9_7f4a_7c15);
-        let max_level_cap = 16u8;
-        let mut levels: Vec<u8> = Vec::with_capacity(n_samples);
-        for _ in 0..n_samples {
-            levels.push(sample_level(&mut rng, m_l, max_level_cap));
-        }
+        let levels: Vec<u8> = (0..n_samples)
+            .map(|_| {
+                let u = rng.next_f64().clamp(1e-12, 1.0);
+                ((-u.ln() * inv_ln_m).floor() as usize).min(16) as u8
+            })
+            .collect();
 
-        let mut layers: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); n_samples]];
+        let peak_lvl = levels.iter().copied().max().unwrap_or(0) as usize;
+        let mut layers: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); n_samples]; peak_lvl + 1];
+        let mut visited = VisitBits::new(n_samples);
 
-        // Pre-allocate layer vectors up to the max sampled level.
-        let peak_level = levels.iter().copied().max().unwrap_or(0) as usize;
-        while layers.len() <= peak_level {
-            layers.push(vec![Vec::new(); n_samples]);
-        }
-
-        let mut visited = VisitedSet::new(n_samples);
-
-        // Seed the graph at the first finite row (fallback to 0 if all rows are non-finite).
-        let entry_idx = (0..n_samples)
-            .find(|&i| vector_at(&stored, n_features, i as u32).iter().all(|x| x.is_finite()))
+        let first_valid = (0..n_samples)
+            .find(|&i| row_slice(&stored, n_features, i as u32).iter().all(|v| v.is_finite()))
             .unwrap_or(0);
-        let mut max_level = levels[entry_idx] as usize;
-        let mut entry_point = entry_idx as u32;
+        let mut entry_point = first_valid as u32;
+        let mut max_level = levels[first_valid] as usize;
 
-        for node_idx in 0..n_samples {
-            if node_idx == entry_idx {
+        for idx in 0..n_samples {
+            if idx == first_valid {
                 continue;
             }
-            let node_id = node_idx as u32;
-            let node_lvl = levels[node_idx] as usize;
-            let q = vector_at(&stored, n_features, node_id);
+            let node_id = idx as u32;
+            let node_lvl = levels[idx] as usize;
+            let vec_q = row_slice(&stored, n_features, node_id);
 
-            let mut curr = entry_point;
-            let mut curr_dist = search_distance(metric, q, vector_at(&stored, n_features, curr));
-
-            // 1. Greedy descent through layers strictly above `node_lvl`.
+            let mut cur = entry_point;
+            let mut cur_d = raw_distance(metric, vec_q, row_slice(&stored, n_features, cur));
             if max_level > node_lvl {
                 for lvl in (node_lvl + 1..=max_level).rev() {
-                    let (next_ep, next_d) =
-                        greedy_search_layer(&stored, n_features, metric, &layers[lvl], q, curr, curr_dist);
-                    curr = next_ep;
-                    curr_dist = next_d;
+                    (cur, cur_d) = greedy_descend(&stored, n_features, metric, &layers[lvl], vec_q, cur, cur_d);
                 }
             }
 
-            // 2. Beam search and bidirectional link creation from min(max_level, node_lvl) down to 0.
-            let top = max_level.min(node_lvl);
-            let mut ep_buf = vec![curr];
-            for lvl in (0..=top).rev() {
-                let max_m = if lvl == 0 { m_max0 } else { m };
-                let found = search_layer(
+            let mut seeds = vec![cur];
+            for lvl in (0..=max_level.min(node_lvl)).rev() {
+                let cap = if lvl == 0 { m_max0 } else { m };
+                let found = beam_search_layer(
                     &stored,
                     n_features,
                     metric,
                     &layers[lvl],
-                    q,
-                    &ep_buf,
+                    vec_q,
+                    &seeds,
                     ef_construction,
                     &mut visited,
                 );
-                let neighbors = select_neighbors(&stored, n_features, metric, &found, max_m, node_id);
+                let neighbors = pick_neighbors(&stored, n_features, metric, &found, cap, node_id);
+                layers[lvl][idx] = neighbors.clone();
 
-                // Connect node -> neighbors.
-                layers[lvl][node_idx] = neighbors.clone();
-
-                // Connect neighbors -> node, pruning if degree exceeds `max_m`.
-                for nbr in neighbors {
-                    let adj = &mut layers[lvl][nbr as usize];
+                for nb in neighbors {
+                    let adj = &mut layers[lvl][nb as usize];
                     if !adj.contains(&node_id) {
                         adj.push(node_id);
                     }
-                    if adj.len() > max_m {
-                        let pruned = prune_neighbors(&stored, n_features, metric, nbr, adj, max_m);
-                        layers[lvl][nbr as usize] = pruned;
+                    if adj.len() > cap {
+                        layers[lvl][nb as usize] = shrink_adjacency(&stored, n_features, metric, nb, adj, cap);
                     }
                 }
 
-                // Feed best discovered nodes into the next layer down.
-                ep_buf.clear();
-                for c in found.iter().take(4) {
-                    ep_buf.push(c.idx);
-                }
-                if ep_buf.is_empty() {
-                    ep_buf.push(curr);
+                seeds.clear();
+                seeds.extend(found.iter().take(4).map(|c| c.id));
+                if seeds.is_empty() {
+                    seeds.push(cur);
                 }
             }
 
@@ -550,25 +426,24 @@ impl AnnIndex {
             }
         }
 
-        // For InnerProduct (MIPS), retain a small set of high-norm seed entries
-        // so searches start near strong inner-product regions regardless of query angle.
+        // Seed MIPS queries from top-norm vectors so traversal starts near large inner-product hubs.
         let extra_entries = if metric == DistanceMetric::InnerProduct {
             let mut norms: Vec<(f32, u32)> = (0..n_samples)
                 .filter_map(|i| {
-                    let v = vector_at(&stored, n_features, i as u32);
-                    if !v.iter().all(|x| x.is_finite()) {
+                    let v = row_slice(&stored, n_features, i as u32);
+                    if v.iter().any(|x| !x.is_finite()) {
                         return None;
                     }
-                    let norm_sq = simd::dot(v, v);
-                    norm_sq.is_finite().then_some((norm_sq, i as u32))
+                    let nsq = simd::dot(v, v);
+                    nsq.is_finite().then_some((nsq, i as u32))
                 })
                 .collect();
             norms.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut seeds: Vec<u32> = norms.into_iter().take(16).map(|(_, id)| id).collect();
-            if !seeds.contains(&entry_point) {
-                seeds.push(entry_point);
+            let mut top: Vec<u32> = norms.into_iter().take(16).map(|(_, id)| id).collect();
+            if !top.contains(&entry_point) {
+                top.push(entry_point);
             }
-            seeds
+            top
         } else {
             Vec::new()
         };
@@ -590,11 +465,6 @@ impl AnnIndex {
         })
     }
 
-    /// Query the approximate `n_neighbors` closest points for each row in `queries`.
-    ///
-    /// `search_k` specifies the layer-0 beam width (`ef_search`).
-    /// Returns `(indices, distances)` in row-major `(n_queries, n_neighbors)` order.
-    /// Returns empty vectors cleanly when `n_neighbors == 0` or `n_queries == 0`.
     pub fn kneighbors(
         &self,
         queries: &[f32],
@@ -607,7 +477,7 @@ impl AnnIndex {
             .ok_or_else(|| Error::CapacityExceeded("query matrix size overflows usize".into()))?;
         if queries.len() != expected {
             return Err(Error::InvalidShape(format!(
-                "queries length {} != {n_queries} * {} ({expected})",
+                "queries length {} != {n_queries} * {}",
                 queries.len(),
                 self.n_features
             )));
@@ -622,79 +492,76 @@ impl AnnIndex {
             .min(self.n_samples);
         let ef = search_k.unwrap_or(default_ef).max(n_neighbors).min(self.n_samples);
 
-        let query_one = |q_idx: usize| -> (Vec<u32>, Vec<f32>) {
+        let eval_query = |q_idx: usize| -> (Vec<u32>, Vec<f32>) {
             let raw_q = &queries[q_idx * self.n_features..(q_idx + 1) * self.n_features];
-            let mut norm_buf;
+            let mut norm_q = Vec::new();
             let q: &[f32] = if self.metric == DistanceMetric::Cosine {
-                norm_buf = vec![0.0f32; self.n_features];
-                normalize_into(raw_q, &mut norm_buf);
-                &norm_buf
+                norm_q.resize(self.n_features, 0.0);
+                l2_normalize_into(raw_q, &mut norm_q);
+                &norm_q
             } else {
                 raw_q
             };
 
-            let mut visited = VisitedSet::new(self.n_samples);
-            let entries: Vec<u32> = if !self.extra_entries.is_empty() {
-                self.extra_entries.clone()
+            let mut visited = VisitBits::new(self.n_samples);
+            let single_entry;
+            let seeds: &[u32] = if !self.extra_entries.is_empty() {
+                &self.extra_entries
             } else {
-                let mut curr = self.entry_point;
-                let mut curr_dist = search_distance(self.metric, q, vector_at(&self.data, self.n_features, curr));
+                let mut cur = self.entry_point;
+                let mut cur_d = raw_distance(self.metric, q, row_slice(&self.data, self.n_features, cur));
                 for lvl in (1..=self.max_level).rev() {
-                    let (next_ep, next_d) = greedy_search_layer(
+                    (cur, cur_d) = greedy_descend(
                         &self.data,
                         self.n_features,
                         self.metric,
                         &self.layers[lvl],
                         q,
-                        curr,
-                        curr_dist,
+                        cur,
+                        cur_d,
                     );
-                    curr = next_ep;
-                    curr_dist = next_d;
                 }
-                vec![curr]
+                single_entry = [cur];
+                &single_entry
             };
 
-            let found = search_layer(
+            let found = beam_search_layer(
                 &self.data,
                 self.n_features,
                 self.metric,
                 &self.layers[0],
                 q,
-                &entries,
+                seeds,
                 ef,
                 &mut visited,
             );
-
-            let mut out_idx = vec![u32::MAX; n_neighbors];
-            let mut out_dist = vec![f32::INFINITY; n_neighbors];
-            for (i, item) in found.into_iter().take(n_neighbors).enumerate() {
-                out_idx[i] = item.idx;
-                out_dist[i] = finalize_distance(self.metric, item.dist);
+            let mut ids = vec![u32::MAX; n_neighbors];
+            let mut dists = vec![f32::INFINITY; n_neighbors];
+            for (slot, item) in found.into_iter().take(n_neighbors).enumerate() {
+                ids[slot] = item.id;
+                dists[slot] = output_distance(self.metric, item.dist);
             }
-            (out_idx, out_dist)
+            (ids, dists)
         };
 
         #[cfg(feature = "parallel")]
-        let rows: Vec<_> = (0..n_queries).into_par_iter().map(query_one).collect();
+        let rows: Vec<_> = (0..n_queries).into_par_iter().map(eval_query).collect();
         #[cfg(not(feature = "parallel"))]
-        let rows: Vec<_> = (0..n_queries).map(query_one).collect();
+        let rows: Vec<_> = (0..n_queries).map(eval_query).collect();
 
-        let mut all_idx = Vec::with_capacity(n_queries * n_neighbors);
-        let mut all_dist = Vec::with_capacity(n_queries * n_neighbors);
-        for (ri, rd) in rows {
-            all_idx.extend_from_slice(&ri);
-            all_dist.extend_from_slice(&rd);
+        let mut all_ids = Vec::with_capacity(n_queries * n_neighbors);
+        let mut all_dists = Vec::with_capacity(n_queries * n_neighbors);
+        for (ids, dists) in rows {
+            all_ids.extend_from_slice(&ids);
+            all_dists.extend_from_slice(&dists);
         }
-        Ok((all_idx, all_dist))
+        Ok((all_ids, all_dists))
     }
 
-    /// Search for the `k` approximate nearest neighbors of a single query vector.
     pub fn search(&self, query: &[f32], k: usize, ef_search: Option<usize>) -> Result<(Vec<u32>, Vec<f32>)> {
         self.kneighbors(query, 1, k, ef_search)
     }
 
-    /// Batch search for `k` approximate nearest neighbors across `n_queries` row-major vectors.
     pub fn search_batch(
         &self,
         queries: &[f32],
@@ -705,7 +572,6 @@ impl AnnIndex {
         self.kneighbors(queries, n_queries, k, ef_search)
     }
 
-    /// Extract a serializable snapshot of this index.
     pub fn get_state(&self) -> AnnIndexState {
         AnnIndexState {
             metric: self.metric,
@@ -724,72 +590,43 @@ impl AnnIndex {
         }
     }
 
-    /// Alias for [`AnnIndex::get_state`].
     pub fn to_state(&self) -> AnnIndexState {
         self.get_state()
     }
 
-    /// Restore an [`AnnIndex`] from a previously saved [`AnnIndexState`].
     pub fn from_state(state: AnnIndexState) -> Result<Self> {
-        let expected_data = state
+        if state.n_samples == 0 || state.n_features == 0 {
+            return Err(Error::InvalidModel("state must have >= 1 sample and feature".into()));
+        }
+        let expected = state
             .n_samples
             .checked_mul(state.n_features)
-            .ok_or_else(|| Error::InvalidModel("n_samples * n_features overflows".into()))?;
-        if state.data.len() != expected_data {
+            .ok_or_else(|| Error::InvalidModel("state dimensions overflow".into()))?;
+        if state.data.len() != expected {
             return Err(Error::InvalidModel(format!(
-                "state data len {} != {expected_data}",
+                "state data len {} != {expected}",
                 state.data.len()
             )));
         }
-        if state.n_samples == 0 || state.n_features == 0 {
-            return Err(Error::InvalidModel(
-                "state must contain at least one sample and one feature".into(),
-            ));
-        }
         if (state.entry_point as usize) >= state.n_samples {
-            return Err(Error::InvalidModel(format!(
-                "entry_point {} out of bounds for {} samples",
-                state.entry_point, state.n_samples
-            )));
+            return Err(Error::InvalidModel("entry_point out of bounds".into()));
         }
         if state.layers.is_empty() || state.max_level >= state.layers.len() {
-            return Err(Error::InvalidModel(
-                "state layers missing or max_level out of bounds".into(),
-            ));
+            return Err(Error::InvalidModel("invalid layers or max_level".into()));
         }
         if state.levels.len() != state.n_samples {
-            return Err(Error::InvalidModel(format!(
-                "levels len {} != n_samples {}",
-                state.levels.len(),
-                state.n_samples
-            )));
+            return Err(Error::InvalidModel("levels length mismatch".into()));
         }
-        for (lvl_idx, layer) in state.layers.iter().enumerate() {
+        for (lvl, layer) in state.layers.iter().enumerate() {
             if layer.len() != state.n_samples {
-                return Err(Error::InvalidModel(format!(
-                    "layer {lvl_idx} len {} != n_samples {}",
-                    layer.len(),
-                    state.n_samples
-                )));
+                return Err(Error::InvalidModel(format!("layer {lvl} length mismatch")));
             }
-            for adj in layer {
-                for &nbr in adj {
-                    if (nbr as usize) >= state.n_samples {
-                        return Err(Error::InvalidModel(format!(
-                            "neighbor index {nbr} out of bounds for {} samples",
-                            state.n_samples
-                        )));
-                    }
-                }
+            if layer.iter().flatten().any(|&nb| nb as usize >= state.n_samples) {
+                return Err(Error::InvalidModel(format!("layer {lvl} has out-of-bounds neighbor")));
             }
         }
-        for &ep in &state.extra_entries {
-            if (ep as usize) >= state.n_samples {
-                return Err(Error::InvalidModel(format!(
-                    "extra_entry {ep} out of bounds for {} samples",
-                    state.n_samples
-                )));
-            }
+        if state.extra_entries.iter().any(|&ep| ep as usize >= state.n_samples) {
+            return Err(Error::InvalidModel("extra_entries contains out-of-bounds id".into()));
         }
         Ok(Self {
             metric: state.metric,
@@ -808,25 +645,21 @@ impl AnnIndex {
         })
     }
 
-    /// Number of indexed vectors.
     #[inline]
     pub fn n_samples(&self) -> usize {
         self.n_samples
     }
 
-    /// Dimensionality of indexed vectors.
     #[inline]
     pub fn n_features(&self) -> usize {
         self.n_features
     }
 
-    /// Metric used by the index.
     #[inline]
     pub fn metric(&self) -> DistanceMetric {
         self.metric
     }
 
-    /// Configured forest-size hint passed to [`AnnIndex::build`].
     #[inline]
     pub fn n_trees(&self) -> usize {
         self.n_trees
@@ -849,14 +682,14 @@ mod tests {
     fn exact_top_k(data: &[f32], n: usize, d: usize, query: &[f32], k: usize, metric: DistanceMetric) -> Vec<u32> {
         let mut q_norm = vec![0.0f32; d];
         let q = if metric == DistanceMetric::Cosine {
-            normalize_into(query, &mut q_norm);
+            l2_normalize_into(query, &mut q_norm);
             &q_norm
         } else {
             query
         };
         let mut dists: Vec<(f32, u32)> = (0..n)
             .map(|i| {
-                let raw = search_distance(metric, q, &data[i * d..(i + 1) * d]);
+                let raw = raw_distance(metric, q, &data[i * d..(i + 1) * d]);
                 (raw, i as u32)
             })
             .collect();
@@ -885,7 +718,7 @@ mod tests {
             if metric == DistanceMetric::Cosine {
                 for r in 0..n {
                     let src = data[r * d..(r + 1) * d].to_vec();
-                    normalize_into(&src, &mut ref_data[r * d..(r + 1) * d]);
+                    l2_normalize_into(&src, &mut ref_data[r * d..(r + 1) * d]);
                 }
             }
 

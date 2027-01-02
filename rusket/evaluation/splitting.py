@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -10,9 +11,47 @@ if TYPE_CHECKING:
 from .. import _rusket
 
 
-def _validate_test_size(test_size: float) -> None:
+def _check_test_size(test_size: float) -> None:
     if not (0.0 < test_size < 1.0):
         raise ValueError(f"test_size must be strictly between 0.0 and 1.0, got {test_size}.")
+
+
+def _require_pandas_df(df: Any) -> Any:
+    from .._internal._dependencies import import_optional_dependency
+
+    pd_mod = import_optional_dependency("pandas")
+    if not isinstance(df, pd_mod.DataFrame):
+        raise TypeError("df must be a pandas DataFrame.")
+    return pd_mod
+
+
+def _to_int32_column(series: Any, col_name: str) -> Any:
+    import numpy as np
+
+    arr = np.asarray(series.values)
+    i32_lo, i32_hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+    if arr.size == 0:
+        return arr.astype(np.int32)
+    if np.issubdtype(arr.dtype, np.integer):
+        if int(arr.min()) < i32_lo or int(arr.max()) > i32_hi:
+            raise ValueError(f"Column {col_name} values exceed int32 range.")
+    elif np.issubdtype(arr.dtype, np.floating):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Column {col_name} contains NaN or Inf values.")
+        if not np.all(arr == np.floor(arr)):
+            raise ValueError(f"Column {col_name} must contain integer values.")
+        if float(arr.min()) < i32_lo or float(arr.max()) > i32_hi:
+            raise ValueError(f"Column {col_name} values exceed int32 range.")
+    elif arr.dtype == object:
+        for val in arr.tolist():
+            if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+                raise ValueError(f"Column {col_name} must contain integer values.")
+            iv = int(val)
+            if iv < i32_lo or iv > i32_hi:
+                raise ValueError(f"Column {col_name} values exceed int32 range.")
+    elif not np.issubdtype(arr.dtype, np.number):
+        raise ValueError(f"Column {col_name} must be numeric/integer.")
+    return arr.astype(np.int32)
 
 
 def train_test_split(
@@ -45,18 +84,10 @@ def train_test_split(
     tuple[pd.DataFrame, pd.DataFrame]
         train_df, test_df
     """
-    import warnings
-
     import numpy as np
 
-    from .._internal._dependencies import import_optional_dependency
-
-    _pd = import_optional_dependency("pandas")
-
-    if not isinstance(df, _pd.DataFrame):
-        raise TypeError("df must be a pandas DataFrame.")
-
-    _validate_test_size(test_size)
+    _require_pandas_df(df)
+    _check_test_size(test_size)
 
     if random_state is not None:
         warnings.warn(
@@ -64,13 +95,12 @@ def train_test_split(
             DeprecationWarning,
             stacklevel=2,
         )
-        effective_seed = int(random_state)
+        eff_seed = int(random_state)
     else:
-        effective_seed = int(seed)
+        eff_seed = int(seed)
 
-    dummy_ids = np.zeros(len(df), dtype=np.int32)
-    train_idx, test_idx = _rusket.train_test_split(list(dummy_ids), test_size, effective_seed)
-
+    row_placeholders = np.zeros(len(df), dtype=np.int32).tolist()
+    train_idx, test_idx = _rusket.train_test_split(row_placeholders, test_size, eff_seed)
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 
 
@@ -106,61 +136,29 @@ def leave_one_out_split(
     """
     import numpy as np
 
-    from .._internal._dependencies import import_optional_dependency
-
-    _pd = import_optional_dependency("pandas")
-
-    if not isinstance(df, _pd.DataFrame):
-        raise TypeError("df must be a pandas DataFrame.")
-
+    _require_pandas_df(df)
     try:
-        raw_users = np.asarray(df[user_col].values)
-        raw_items = np.asarray(df[item_col].values)
-        for col_name, arr in ((user_col, raw_users), (item_col, raw_items)):
-            if arr.size == 0:
-                continue
-            if np.issubdtype(arr.dtype, np.integer):
-                if int(arr.min()) < np.iinfo(np.int32).min or int(arr.max()) > np.iinfo(np.int32).max:
-                    raise ValueError(f"Column {col_name} values exceed int32 range.")
-            elif np.issubdtype(arr.dtype, np.floating):
-                if not np.all(np.isfinite(arr)):
-                    raise ValueError(f"Column {col_name} contains NaN or Inf values.")
-                if not np.all(arr == np.floor(arr)):
-                    raise ValueError(f"Column {col_name} must contain integer values.")
-                if float(arr.min()) < np.iinfo(np.int32).min or float(arr.max()) > np.iinfo(np.int32).max:
-                    raise ValueError(f"Column {col_name} values exceed int32 range.")
-            elif arr.dtype == object:
-                for v in arr.tolist():
-                    if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
-                        raise ValueError(f"Column {col_name} must contain integer values.")
-                    iv = int(v)
-                    if iv < np.iinfo(np.int32).min or iv > np.iinfo(np.int32).max:
-                        raise ValueError(f"Column {col_name} values exceed int32 range.")
-            elif not np.issubdtype(arr.dtype, np.number):
-                raise ValueError(f"Column {col_name} must be numeric/integer.")
-        user_ids = raw_users.astype(np.int32)
-        item_ids = raw_items.astype(np.int32)
-    except ValueError as e:
+        user_ids = _to_int32_column(df[user_col], user_col)
+        item_ids = _to_int32_column(df[item_col], item_col)
+    except ValueError as err:
         raise ValueError(
             f"Columns {user_col} and {item_col} must be numeric/integer to use leave_one_out_split."
-        ) from e
+        ) from err
 
-    timestamps: list[int] | list[float] | None = None
+    ts_list: list[int] | list[float] | None = None
     if timestamp_col is not None:
         try:
-            raw_ts = df[timestamp_col].values
-            ts_arr = np.asarray(raw_ts)
-            if np.issubdtype(ts_arr.dtype, np.integer) or np.issubdtype(ts_arr.dtype, np.datetime64):
-                if ts_arr.dtype == np.uint64 and ts_arr.size > 0 and int(ts_arr.max()) > np.iinfo(np.int64).max:
+            raw_ts = np.asarray(df[timestamp_col].values)
+            if np.issubdtype(raw_ts.dtype, np.integer) or np.issubdtype(raw_ts.dtype, np.datetime64):
+                if raw_ts.dtype == np.uint64 and raw_ts.size > 0 and int(raw_ts.max()) > np.iinfo(np.int64).max:
                     raise ValueError(f"Column {timestamp_col} uint64 timestamps exceed int64 range.")
-                timestamps = ts_arr.astype(np.int64).tolist()
+                ts_list = raw_ts.astype(np.int64).tolist()
             else:
-                timestamps = np.asarray(raw_ts, dtype=np.float64).tolist()
-        except ValueError as e:
-            raise ValueError(f"Column {timestamp_col} must be numeric float to use leave_one_out_split.") from e
+                ts_list = np.asarray(raw_ts, dtype=np.float64).tolist()
+        except ValueError as err:
+            raise ValueError(f"Column {timestamp_col} must be numeric float to use leave_one_out_split.") from err
 
-    train_idx, test_idx = _rusket.leave_one_out(list(user_ids), list(item_ids), timestamps, int(seed))
-
+    train_idx, test_idx = _rusket.leave_one_out(user_ids.tolist(), item_ids.tolist(), ts_list, int(seed))
     return df.iloc[train_idx].copy().reset_index(drop=True), df.iloc[test_idx].copy().reset_index(drop=True)
 
 
@@ -188,12 +186,10 @@ def chronological_split(
     tuple[pd.DataFrame, pd.DataFrame]
         train_df, test_df
     """
-    _validate_test_size(test_size)
-    df_sorted = df.sort_values(by=timestamp_col)
-    split_idx = int(len(df_sorted) * (1 - test_size))
-    train_df = df_sorted.iloc[:split_idx].copy().reset_index(drop=True)
-    test_df = df_sorted.iloc[split_idx:].copy().reset_index(drop=True)
-    return train_df, test_df
+    _check_test_size(test_size)
+    ordered = df.sort_values(by=timestamp_col)
+    cut = int(len(ordered) * (1.0 - test_size))
+    return ordered.iloc[:cut].copy().reset_index(drop=True), ordered.iloc[cut:].copy().reset_index(drop=True)
 
 
 def user_stratified_split(
@@ -230,38 +226,26 @@ def user_stratified_split(
     """
     import numpy as np
 
-    _validate_test_size(test_size)
+    _check_test_size(test_size)
     rng = np.random.default_rng(random_state)
+    perm = np.arange(len(df))
+    rng.shuffle(perm)
+    shuffled = df.iloc[perm].reset_index(drop=True)
 
-    # Shuffle the dataframe
-    indices = np.arange(len(df))
-    rng.shuffle(indices)
-
-    shuffled_df = df.iloc[indices].reset_index(drop=True)
-    group_indices = shuffled_df.groupby(user_col).indices
-
-    train_indices = []
-    test_indices = []
-
-    for _user, user_idxs in group_indices.items():
-        n_inter = len(user_idxs)
-        n_test = int(n_inter * test_size)
-
-        # Ensure minimum train items
-        if n_inter - n_test < min_train_items:
-            n_test = n_inter - min_train_items
-
-        n_test = max(0, n_test)
-
+    train_rows: list[int] = []
+    test_rows: list[int] = []
+    for rows in shuffled.groupby(user_col).indices.values():
+        n_total = len(rows)
+        n_test = min(int(n_total * test_size), n_total - min_train_items)
         if n_test > 0:
-            test_indices.extend(user_idxs[:n_test])
-            train_indices.extend(user_idxs[n_test:])
+            test_rows.extend(rows[:n_test])
+            train_rows.extend(rows[n_test:])
         else:
-            train_indices.extend(user_idxs)
+            train_rows.extend(rows)
 
-    train_df = shuffled_df.iloc[train_indices].copy().reset_index(drop=True)
-    test_df = shuffled_df.iloc[test_indices].copy().reset_index(drop=True)
-    return train_df, test_df
+    return shuffled.iloc[train_rows].copy().reset_index(drop=True), shuffled.iloc[test_rows].copy().reset_index(
+        drop=True
+    )
 
 
 def group_temporal_split(
@@ -306,17 +290,17 @@ def group_temporal_split(
     if pdf[group_col].isna().any():
         raise ValueError(f"group_col '{group_col}' must not contain null values.")
 
-    # Quarantine any group containing a missing timestamp so zero-leakage holds strictly.
-    null_ts_groups = set(pdf.loc[pdf[timestamp_col].isna(), group_col].unique())
-    valid_pdf = pdf[~pdf[group_col].isin(null_ts_groups)] if null_ts_groups else pdf
+    # Quarantine any group containing missing timestamps or crossing split boundaries.
+    bad_ts_groups = set(pdf.loc[pdf[timestamp_col].isna(), group_col].unique())
+    clean = pdf[~pdf[group_col].isin(bad_ts_groups)] if bad_ts_groups else pdf
 
-    stats = valid_pdf.groupby(group_col, sort=False)[timestamp_col].agg(["min", "max"])
-    train_groups = set(stats.index[stats["max"] < val_from])
-    test_groups = set(stats.index[stats["min"] >= test_from])
-    val_groups = set(stats.index[(stats["min"] >= val_from) & (stats["max"] < test_from)])
-    excluded_groups = int(len(null_ts_groups) + len(stats) - len(train_groups) - len(val_groups) - len(test_groups))
+    bounds = clean.groupby(group_col, sort=False)[timestamp_col].agg(["min", "max"])
+    train_g = set(bounds.index[bounds["max"] < val_from])
+    test_g = set(bounds.index[bounds["min"] >= test_from])
+    val_g = set(bounds.index[(bounds["min"] >= val_from) & (bounds["max"] < test_from)])
+    excluded = int(len(bad_ts_groups) + len(bounds) - len(train_g) - len(val_g) - len(test_g))
 
-    train_df = valid_pdf[valid_pdf[group_col].isin(train_groups)].copy().reset_index(drop=True)
-    val_df = valid_pdf[valid_pdf[group_col].isin(val_groups)].copy().reset_index(drop=True)
-    test_df = valid_pdf[valid_pdf[group_col].isin(test_groups)].copy().reset_index(drop=True)
-    return train_df, val_df, test_df, excluded_groups
+    train_df = clean[clean[group_col].isin(train_g)].copy().reset_index(drop=True)
+    val_df = clean[clean[group_col].isin(val_g)].copy().reset_index(drop=True)
+    test_df = clean[clean[group_col].isin(test_g)].copy().reset_index(drop=True)
+    return train_df, val_df, test_df, excluded

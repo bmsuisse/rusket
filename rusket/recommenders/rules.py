@@ -8,11 +8,20 @@ if TYPE_CHECKING:
 
 from .. import _rusket as _rust
 from ..model import ImplicitRecommender
+from ._linear_graph_ops import ensure_nonneg_int, ensure_scalar_id, read_fit_csr
+
+
+def _resolve_rule_id(val: Any, item_map: dict[Any, int] | None, n_items: int) -> int | None:
+    if item_map is not None:
+        mapped = item_map.get(val)
+        return mapped if mapped is not None and 0 <= mapped < n_items else None
+    if val is None or (isinstance(val, int) and (val < 0 or val >= n_items)):
+        return None
+    return int(val)
 
 
 class RuleBasedRecommender(ImplicitRecommender):
-    """
-    A recommender that injects explicit business rules or curated lists.
+    """A recommender that injects explicit business rules or curated lists.
 
     Rules can be defined as a mapping from item to a list of associated items,
     or as a pandas DataFrame containing antecedent, consequent, and optionally score.
@@ -42,16 +51,16 @@ class RuleBasedRecommender(ImplicitRecommender):
         self.w_indptr: np.ndarray | None = None
         self.w_indices: np.ndarray | None = None
         self.w_data: np.ndarray | None = None
+        self._n_users: int = 0
+        self._n_items: int = 0
         self.fitted: bool = False
 
     def __repr__(self) -> str:
-        rules_input = getattr(self, "rules_input", None)
-        count = len(rules_input) if rules_input is not None else 0
-        return f"RuleBasedRecommender(rules_count={count})"
+        raw = getattr(self, "rules_input", None)
+        return f"RuleBasedRecommender(rules_count={len(raw) if raw is not None else 0})"
 
     def fit(self, interactions: Any = None) -> RuleBasedRecommender:
-        """
-        Builds the item-to-item recommendation matrix based on the provided explicit rules.
+        """Builds the item-to-item recommendation matrix based on the provided explicit rules.
 
         Parameters
         ----------
@@ -64,134 +73,71 @@ class RuleBasedRecommender(ImplicitRecommender):
         RuleBasedRecommender
             The fitted model.
         """
+        import numpy as np
+        import scipy.sparse as sp
+
+        from .._internal._dependencies import import_optional_dependency
+
         if interactions is None:
             interactions = getattr(self, "_prepared_interactions", None)
             if interactions is None:
                 raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
 
-        import scipy.sparse as sp
-
         if not sp.isspmatrix_csr(interactions):
-            interactions = sp.csr_matrix(interactions) if not hasattr(interactions, "tocsr") else interactions.tocsr()
+            interactions = interactions.tocsr() if hasattr(interactions, "tocsr") else sp.csr_matrix(interactions)
 
         n_users, n_items = interactions.shape
         self._n_users = n_users
         self._n_items = n_items
-
-        # Store fit interactions to omit seen items in recommend_items.
-        # Cast ONCE here (not per-call in recommend_items) to the exact dtypes Rust
-        # wants, so PyReadonlyArray1 is zero-copy on every recommend_items() call.
-        import numpy as np
-
         self._fit_indptr = interactions.indptr.astype(np.int64)
         self._fit_indices = interactions.indices.astype(np.int32)
         self._fit_data = interactions.data.astype(np.float32)
 
-        # We must map the external item labels to the internal integer IDs (0 to n_items-1)
-        item_labels = getattr(self, "_item_labels", None)
-        if item_labels is None:
-            # If no labels, assume rules use internal integer IDs directly
-            item_map: dict[Any, int] | None = None
-        else:
-            item_map = {label: idx for idx, label in enumerate(item_labels)}
+        labels = getattr(self, "_item_labels", None)
+        item_map = {lbl: idx for idx, lbl in enumerate(labels)} if labels is not None else None
 
-        # Extract rules into (source_id, target_id, score)
-        sources: list[int] = []
-        targets: list[int] = []
-        scores: list[float] = []
-
-        from rusket._internal._dependencies import import_optional_dependency
-
-        _pd = import_optional_dependency("pandas")
+        src_ids: list[int] = []
+        dst_ids: list[int] = []
+        weights: list[float] = []
+        pd = import_optional_dependency("pandas")
 
         if isinstance(self.rules_input, dict):
-            # Format: {item_A: [item_B, item_C], ...}
-            for src, tgt_list in self.rules_input.items():
-                src_id = (
-                    item_map[src] if item_map is not None and src in item_map else (src if item_map is None else None)
-                )
-                if src_id is None or (isinstance(src_id, int) and (src_id < 0 or src_id >= n_items)):
+            for ant, cons_list in self.rules_input.items():
+                s_id = _resolve_rule_id(ant, item_map, n_items)
+                if s_id is None:
                     continue
-
-                for tgt in tgt_list:
-                    tgt_id = (
-                        item_map[tgt]
-                        if item_map is not None and tgt in item_map
-                        else (tgt if item_map is None else None)
-                    )
-                    if tgt_id is None or (isinstance(tgt_id, int) and (tgt_id < 0 or tgt_id >= n_items)):
-                        continue
-
-                    sources.append(int(src_id))
-                    targets.append(int(tgt_id))
-                    scores.append(self.default_score)
-
-        elif isinstance(self.rules_input, _pd.DataFrame):
-            # Format: DataFrame with antecedent, consequent, and optional score
-            for row in self.rules_input.itertuples(index=False):
-                row_dict = row._asdict()  # type: ignore[attr-defined]
-                src = row_dict[self.antecedent_col]
-                tgt = row_dict[self.consequent_col]
-                score = (
-                    row_dict[self.score_col]
-                    if self.score_col is not None and self.score_col in row_dict
-                    else self.default_score
-                )
-
-                src_id = (
-                    item_map[src] if item_map is not None and src in item_map else (src if item_map is None else None)
-                )
-                if src_id is None or (isinstance(src_id, int) and (src_id < 0 or src_id >= n_items)):
-                    continue
-
-                tgt_id = (
-                    item_map[tgt] if item_map is not None and tgt in item_map else (tgt if item_map is None else None)
-                )
-                if tgt_id is None or (isinstance(tgt_id, int) and (tgt_id < 0 or tgt_id >= n_items)):
-                    continue
-
-                sources.append(int(src_id))
-                targets.append(int(tgt_id))
-                scores.append(float(score))
+                for cons in cons_list:
+                    d_id = _resolve_rule_id(cons, item_map, n_items)
+                    if d_id is not None:
+                        src_ids.append(s_id)
+                        dst_ids.append(d_id)
+                        weights.append(self.default_score)
+        elif isinstance(self.rules_input, pd.DataFrame):
+            has_score = self.score_col is not None and self.score_col in self.rules_input.columns
+            ants = self.rules_input[self.antecedent_col].tolist()
+            conss = self.rules_input[self.consequent_col].tolist()
+            vals = self.rules_input[self.score_col].tolist() if has_score else [self.default_score] * len(ants)
+            for ant, cons, sc in zip(ants, conss, vals, strict=False):
+                s_id = _resolve_rule_id(ant, item_map, n_items)
+                d_id = _resolve_rule_id(cons, item_map, n_items)
+                if s_id is not None and d_id is not None:
+                    src_ids.append(s_id)
+                    dst_ids.append(d_id)
+                    weights.append(float(sc))
         else:
             raise TypeError("rules must be a dict or a pandas DataFrame.")
 
-        # If duplicate rules exist, we sum their scores or take max? We'll construct a CSR matrix which sums duplicates.
-        import numpy as np
-
-        if len(sources) > 0:
-            W = sp.csr_matrix((scores, (sources, targets)), shape=(n_items, n_items))
-            W.eliminate_zeros()
+        if src_ids:
+            w_mat = sp.csr_matrix((weights, (src_ids, dst_ids)), shape=(n_items, n_items))
+            w_mat.eliminate_zeros()
         else:
-            # Empty rules matrix
-            W = sp.csr_matrix((n_items, n_items))
+            w_mat = sp.csr_matrix((n_items, n_items))
 
-        # We don't prune to top-K here because rules are usually explicit and sparse enough.
-        # But we could optionally. For now, just store W.
-        self.w_indptr = W.indptr.astype(np.int64)
-        self.w_indices = W.indices.astype(np.int32)
-        self.w_data = W.data.astype(np.float32)
-
+        self.w_indptr = w_mat.indptr.astype(np.int64)
+        self.w_indices = w_mat.indices.astype(np.int32)
+        self.w_data = w_mat.data.astype(np.float32)
         self.fitted = True
         return self
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
-
-    def _fit_csr_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        import numpy as np
-
-        fit_indptr = getattr(self, "_fit_indptr", None)
-        fit_indices = getattr(self, "_fit_indices", None)
-        if fit_indptr is None:
-            fit_indptr = np.zeros(self._n_users + 1, dtype=np.int64)
-        if fit_indices is None:
-            fit_indices = np.array([], dtype=np.int32)
-        fit_data = getattr(self, "_fit_data", None)
-        if fit_data is None:
-            fit_data = np.ones_like(fit_indices, dtype=np.float32)
-        return fit_indptr, fit_indices, fit_data
 
     def recommend_items(
         self,
@@ -220,36 +166,30 @@ class RuleBasedRecommender(ImplicitRecommender):
             ``(item_ids, scores)`` sorted by descending score with ascending
             item-ID tie breaking (strictly positive scores only).
         """
-        self._check_fitted()
-        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
-
         import numpy as np
 
-        if user_id < 0 or user_id >= self._n_users:
-            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        self._require_fitted()
+        assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
+        uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
+        limit = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        if limit == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
-        fit_indptr, fit_indices, user_data = self._fit_csr_arrays()
-        exc_indptr = fit_indptr if exclude_seen else None
-        exc_indices = fit_indices if exclude_seen else None
-
-        ids, scores = _rust.itemknn_recommend_items(  # type: ignore[call-arg]
+        f_ip, f_ix, f_dt = read_fit_csr(self)
+        ids, scores = _rust.itemknn_recommend_items(
             self.w_indptr,
             self.w_indices,
             self.w_data,
-            fit_indptr,
-            fit_indices,
-            user_data,
-            user_id,
-            n,
-            exc_indptr,
-            exc_indices,
+            f_ip,
+            f_ix,
+            f_dt,
+            uid,
+            limit,
+            f_ip if exclude_seen else None,
+            f_ix if exclude_seen else None,
             self._n_items,
-            active_mask,
+            mask,
         )
         return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
@@ -270,24 +210,20 @@ class RuleBasedRecommender(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
+        self._require_fitted()
         assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
-        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
-            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
-        uid = int(user_id)
-        if uid < 0 or uid >= self._n_users:
-            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
         cids = self._validate_candidate_ids(candidate_ids)
         if cids.size == 0:
             return np.empty(0, dtype=np.float32)
-        fit_indptr, fit_indices, user_data = self._fit_csr_arrays()
-        scores = _rust.itemknn_score_candidates(  # type: ignore[attr-defined]
+        f_ip, f_ix, f_dt = read_fit_csr(self)
+        scores = _rust.itemknn_score_candidates(
             self.w_indptr,
             self.w_indices,
             self.w_data,
-            fit_indptr,
-            fit_indices,
-            user_data,
+            f_ip,
+            f_ix,
+            f_dt,
             uid,
             cids,
             self._n_items,
@@ -326,29 +262,27 @@ class RuleBasedRecommender(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
+        self._require_fitted()
         assert self.w_indptr is not None and self.w_indices is not None and self.w_data is not None
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        item_ids, item_weights = self._canonicalize_item_weights(items, weights)
-        if n == 0 or item_ids.size == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
-        row_indptr = np.array([0, item_ids.size], dtype=np.int64)
-        exc_indptr = row_indptr if exclude_seen else None
-        exc_indices = item_ids if exclude_seen else None
-        ids, scores = _rust.itemknn_recommend_items(  # type: ignore[call-arg]
+        limit = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        ids_in, ws_in = self._canonicalize_item_weights(items, weights)
+        if limit == 0 or ids_in.size == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+        row_ip = np.array([0, ids_in.size], dtype=np.int64)
+        ids, scores = _rust.itemknn_recommend_items(
             self.w_indptr,
             self.w_indices,
             self.w_data,
-            row_indptr,
-            item_ids,
-            item_weights,
+            row_ip,
+            ids_in,
+            ws_in,
             0,
-            n,
-            exc_indptr,
-            exc_indices,
+            limit,
+            row_ip if exclude_seen else None,
+            ids_in if exclude_seen else None,
             self._n_items,
-            active_mask,
+            mask,
         )
         return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)

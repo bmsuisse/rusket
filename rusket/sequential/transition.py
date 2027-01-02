@@ -9,18 +9,25 @@ from typing import Any
 import numpy as np
 
 from ..model import SequentialRecommender
+from ._common import (
+    encode_active_items,
+    ensure_fitted,
+    is_missing,
+    make_recs_table,
+    to_pandas_frame,
+    unpack_batch_results,
+)
 
 
-def _join_key(values: Sequence[Any]) -> str | None:
-    """Format a composite profile key string; returns ``None`` if any component is missing."""
+def _format_composite_key(values: Sequence[Any]) -> str | None:
     parts: list[str] = []
-    for v in values:
-        if v is None:
+    for val in values:
+        if is_missing(val):
             return None
-        s = str(v)
-        if not s or s == "nan" or s == "None":
+        text = str(val)
+        if not text or text in ("nan", "None"):
             return None
-        parts.append(s)
+        parts.append(text)
     return "\x1f".join(parts)
 
 
@@ -74,8 +81,8 @@ class NextItemTransition(SequentialRecommender):
         distance_decay: float = 1.0,
         first_item_weight: float = 0.0,
         anchor_positions: int = 3,
-        user_weight: float = 0.50,
-        context_weight: float = 0.20,
+        user_weight: float = 0.5,
+        context_weight: float = 0.2,
         start_weight: float = 0.05,
         popularity_weight: float = 0.01,
         min_item_groups: int = 1,
@@ -89,6 +96,7 @@ class NextItemTransition(SequentialRecommender):
         super().__init__(**kwargs)
         if not math.isfinite(user_purchase_weight) or user_purchase_weight < 0.0:
             raise ValueError("user_purchase_weight must be finite and >= 0")
+
         self.verbose = verbose
         self.window = window
         self.distance_decay = distance_decay
@@ -151,78 +159,63 @@ class NextItemTransition(SequentialRecommender):
 
         Does **not** auto-fit — chain ``.fit()`` explicitly.
         """
-        from .._internal._compat import to_dataframe
         from .._internal._type_utils import to_python_scalar
 
-        df = to_dataframe(data)
-        if hasattr(df, "to_pandas") and not hasattr(df, "iloc"):
-            df = df.to_pandas()
-
-        txn_col = transaction_col or str(df.columns[0])
-        it_col = item_col or str(df.columns[1])
-
-        sort_cols = [txn_col]
-        if timestamp_col is not None:
-            sort_cols.append(timestamp_col)
-        df = df.sort_values(sort_cols, kind="stable")
+        frame = to_pandas_frame(data)
+        txn_col = transaction_col or str(frame.columns[0])
+        it_col = item_col or str(frame.columns[1])
+        order_cols = [txn_col, timestamp_col] if timestamp_col is not None else [txn_col]
+        frame = frame.sort_values(order_cols, kind="stable")
 
         model = cls(verbose=verbose, **kwargs)
 
-        # Normalize profile tier specs.
-        norm_tiers: list[tuple[str, ...]] = []
-        if profile_cols is not None:
-            for spec in profile_cols:
-                norm_tiers.append((spec,) if isinstance(spec, str) else tuple(spec))
-        model._profile_cols = norm_tiers
-        if profile_min_counts is not None:
-            model._profile_min_counts = list(profile_min_counts)
-        else:
-            model._profile_min_counts = [1] * len(norm_tiers)
+        tier_specs = [(spec,) if isinstance(spec, str) else tuple(spec) for spec in (profile_cols or ())]
+        model._profile_cols = tier_specs
+        model._profile_min_counts = (
+            list(profile_min_counts) if profile_min_counts is not None else [1] * len(tier_specs)
+        )
 
-        # Normalize boost specs.
-        norm_boosts: list[tuple[tuple[str, ...], float, int]] = []
-        if boost_cols is not None:
-            for key_spec, (weight, min_count) in boost_cols.items():
-                cols_tuple = (key_spec,) if isinstance(key_spec, str) else tuple(key_spec)
-                norm_boosts.append((cols_tuple, float(weight), int(min_count)))
-        model._boost_cols = norm_boosts
+        boost_specs = [
+            ((key,) if isinstance(key, str) else tuple(key), float(w), int(mc))
+            for key, (w, mc) in (boost_cols or {}).items()
+        ]
+        model._boost_cols = boost_specs
 
-        # Convert timestamps to days if datetime-like (handles timezone-aware dtypes too).
-        ts_is_datetime = False
+        pd_mod = None
+        is_dt = False
         if timestamp_col is not None:
             import pandas as pd
 
-            ts_is_datetime = bool(pd.api.types.is_datetime64_any_dtype(df[timestamp_col].dtype))
+            pd_mod = pd
+            is_dt = bool(pd.api.types.is_datetime64_any_dtype(frame[timestamp_col].dtype))
 
         seqs: list[list[Any]] = []
         users: list[Any] | None = [] if user_col is not None else None
         contexts: list[Any] | None = [] if context_col is not None else None
         groups: list[Any] | None = [] if group_col is not None else None
         timestamps: list[float] | None = [] if timestamp_col is not None else None
-        tier_rows: list[list[str | None]] = [[] for _ in norm_tiers]
-        boost_rows: list[list[str | None]] = [[] for _ in norm_boosts]
+        tier_rows: list[list[str | None]] = [[] for _ in tier_specs]
+        boost_rows: list[list[str | None]] = [[] for _ in boost_specs]
 
-        for _, g in df.groupby(txn_col, sort=False):
-            seqs.append([to_python_scalar(v) for v in g[it_col].tolist()])
-            first_row = g.iloc[0]
+        for _, grp in frame.groupby(txn_col, sort=False):
+            seqs.append([to_python_scalar(v) for v in grp[it_col].tolist()])
+            first = grp.iloc[0]
             if users is not None and user_col is not None:
-                users.append(to_python_scalar(first_row[user_col]))
+                users.append(to_python_scalar(first[user_col]))
             if contexts is not None and context_col is not None:
-                contexts.append(to_python_scalar(first_row[context_col]))
+                contexts.append(to_python_scalar(first[context_col]))
             if groups is not None and group_col is not None:
-                groups.append(to_python_scalar(first_row[group_col]))
+                groups.append(to_python_scalar(first[group_col]))
             if timestamps is not None and timestamp_col is not None:
-                val = first_row[timestamp_col]
-                if ts_is_datetime:
-                    import pandas as pd
-
-                    timestamps.append(0.0 if pd.isna(val) else float(val.timestamp()) / 86_400.0)
+                val = first[timestamp_col]
+                if is_dt and pd_mod is not None:
+                    timestamps.append(0.0 if pd_mod.isna(val) else float(val.timestamp()) / 86_400.0)
                 else:
                     timestamps.append(float(val))
-            for t_idx, cols_t in enumerate(norm_tiers):
-                tier_rows[t_idx].append(_join_key([first_row[c] for c in cols_t]))
-            for b_idx, (cols_b, _, _) in enumerate(norm_boosts):
-                boost_rows[b_idx].append(_join_key([first_row[c] for c in cols_b]))
+            for idx, cols_t in enumerate(tier_specs):
+                tier_rows[idx].append(_format_composite_key([first[c] for c in cols_t]))
+            for idx, (cols_b, _, _) in enumerate(boost_specs):
+                boost_rows[idx].append(_format_composite_key([first[c] for c in cols_b]))
 
         model._pending_sequences = seqs
         model._pending_users = users
@@ -230,11 +223,11 @@ class NextItemTransition(SequentialRecommender):
         model._pending_groups = groups
         model._pending_timestamps = timestamps
         model._pending_profile_tiers = (
-            [(model._profile_min_counts[i], tier_rows[i]) for i in range(len(norm_tiers))] if norm_tiers else None
+            [(model._profile_min_counts[i], tier_rows[i]) for i in range(len(tier_specs))] if tier_specs else None
         )
         model._pending_boost_profiles = (
-            [(norm_boosts[i][1], norm_boosts[i][2], boost_rows[i]) for i in range(len(norm_boosts))]
-            if norm_boosts
+            [(boost_specs[i][1], boost_specs[i][2], boost_rows[i]) for i in range(len(boost_specs))]
+            if boost_specs
             else None
         )
         return model
@@ -252,7 +245,7 @@ class NextItemTransition(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | None = None,
     ) -> NextItemTransition:
         """Fit the pure-Rust multi-order transition model."""
-        from .._rusket import transition_fit_model  # type: ignore[attr-defined]
+        from .._rusket import transition_fit_model
 
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
@@ -268,7 +261,7 @@ class NextItemTransition(SequentialRecommender):
             raw_tiers = profile_tiers if profile_tiers is not None else self._pending_profile_tiers
             raw_boosts = boost_profiles if boost_profiles is not None else self._pending_boost_profiles
         else:
-            raw_seqs = [list(s) for s in sequences]
+            raw_seqs = [list(row) for row in sequences]
             raw_users = list(users) if users is not None else None
             raw_contexts = list(contexts) if contexts is not None else None
             raw_groups = list(groups) if groups is not None else None
@@ -276,52 +269,42 @@ class NextItemTransition(SequentialRecommender):
             raw_tiers = profile_tiers
             raw_boosts = boost_profiles
 
-        all_items = sorted({it for seq in raw_seqs for it in seq}, key=lambda x: str(x))
-        if not all_items:
+        vocab = sorted({item for row in raw_seqs for item in row}, key=str)
+        if not vocab:
             raise ValueError("Cannot fit NextItemTransition on empty sequences.")
-        self._rev_item_map = all_items
-        self._item_map = {it: idx for idx, it in enumerate(all_items)}
-        self._item_labels = list(all_items)
-        self.item_names = list(all_items)
-        n_items = len(all_items)
 
-        enc_seqs = [[self._item_map[it] for it in seq] for seq in raw_seqs]
+        self._rev_item_map = vocab
+        self._item_map = {item: idx for idx, item in enumerate(vocab)}
+        self._item_labels = list(vocab)
+        self.item_names = list(vocab)
+        n_items = len(vocab)
+        self._n_items = n_items
+
+        enc_seqs = [[self._item_map[item] for item in row] for row in raw_seqs]
 
         enc_users: list[int] | None = None
         if raw_users is not None:
-            uniq_users = sorted({u for u in raw_users if u is not None}, key=lambda x: str(x))
-            self._user_labels = list(uniq_users)
-            self._user_map = {u: idx + 1 for idx, u in enumerate(uniq_users)}
+            uniq_u = sorted({u for u in raw_users if u is not None}, key=str)
+            self._user_labels = list(uniq_u)
+            self._user_map = {u: idx + 1 for idx, u in enumerate(uniq_u)}
             enc_users = [self._user_map.get(u, 0) if u is not None else 0 for u in raw_users]
 
         enc_contexts: list[int] | None = None
         if raw_contexts is not None:
-            uniq_ctx = sorted({c for c in raw_contexts if c is not None}, key=lambda x: str(x))
-            self._context_labels = list(uniq_ctx)
-            # 1-based; 0 reserved strictly for unknown/missing contexts.
-            self._context_map = {c: idx + 1 for idx, c in enumerate(uniq_ctx)}
+            uniq_c = sorted({c for c in raw_contexts if c is not None}, key=str)
+            self._context_labels = list(uniq_c)
+            # 1-based; 0 reserved for unknown/missing contexts.
+            self._context_map = {c: idx + 1 for idx, c in enumerate(uniq_c)}
             enc_contexts = [self._context_map.get(c, 0) if c is not None else 0 for c in raw_contexts]
 
         enc_groups: list[int] | None = None
         if raw_groups is not None:
-            gmap: dict[Any, int] = {}
-            enc_groups = []
-            for g in raw_groups:
-                if g not in gmap:
-                    gmap[g] = len(gmap)
-                enc_groups.append(gmap[g])
+            group_map: dict[Any, int] = {}
+            enc_groups = [group_map.setdefault(g, len(group_map)) for g in raw_groups]
 
-        enc_tiers: list[tuple[int, list[str | None]]] | None = None
-        if raw_tiers is not None:
-            enc_tiers = [(int(mc), list(keys)) for mc, keys in raw_tiers]
-
-        enc_boosts: list[tuple[float, int, list[str | None]]] | None = None
-        if raw_boosts is not None:
-            enc_boosts = [(float(w), int(mc), list(keys)) for w, mc, keys in raw_boosts]
-
-        enc_active = (
-            [self._item_map[it] for it in active_items if it in self._item_map] if active_items is not None else None
-        )
+        enc_tiers = [(int(mc), list(keys)) for mc, keys in raw_tiers] if raw_tiers is not None else None
+        enc_boosts = [(float(w), int(mc), list(keys)) for w, mc, keys in raw_boosts] if raw_boosts is not None else None
+        enc_active = encode_active_items(active_items, self._item_map)
 
         self._rust_model = transition_fit_model(
             enc_seqs,
@@ -347,6 +330,7 @@ class NextItemTransition(SequentialRecommender):
             active_items=enc_active,
             user_purchase_weight=float(self.user_purchase_weight),
         )
+
         self._pending_sequences = None
         self._pending_users = None
         self._pending_contexts = None
@@ -359,31 +343,37 @@ class NextItemTransition(SequentialRecommender):
 
     def set_active_items(self, active_items: Sequence[Any] | set[Any] | None) -> None:
         """Update or clear the default active-catalog filter."""
-        self._check_fitted()
-        enc_active = (
-            [self._item_map[it] for it in active_items if it in self._item_map] if active_items is not None else None
-        )
-        self._rust_model.set_active_items(enc_active)
+        ensure_fitted(self.fitted, self._rust_model)
+        self._rust_model.set_active_items(encode_active_items(active_items, self._item_map))
 
     @property
     def eligible_items(self) -> list[Any]:
         """Item labels retained after ``min_item_groups`` filtering."""
-        self._check_fitted()
-        return [self._rev_item_map[i] for i in self._rust_model.eligible_items()]
+        ensure_fitted(self.fitted, self._rust_model)
+        return [self._rev_item_map[idx] for idx in self._rust_model.eligible_items()]
 
-    def _encode_profile_row(self, values: Mapping[str, Any] | Sequence[str | None] | None) -> list[str | None]:
+    def _encode_key_row(
+        self,
+        values: Mapping[str, Any] | Sequence[str | None] | None,
+        specs: Sequence[tuple[str, ...]],
+    ) -> list[str | None]:
         if values is None:
             return []
         if isinstance(values, Mapping):
-            return [_join_key([values.get(c) for c in cols_t]) for cols_t in self._profile_cols]
+            return [_format_composite_key([values.get(col) for col in cols]) for cols in specs]
         return list(values)
 
-    def _encode_boost_row(self, values: Mapping[str, Any] | Sequence[str | None] | None) -> list[str | None]:
-        if values is None:
-            return []
-        if isinstance(values, Mapping):
-            return [_join_key([values.get(c) for c in cols_b]) for cols_b, _, _ in self._boost_cols]
-        return list(values)
+    def _encode_sequences_and_contexts(
+        self,
+        sequences: Sequence[Sequence[Any]],
+        contexts: Sequence[Any] | None,
+    ) -> tuple[list[list[int]], list[int] | None]:
+        oov = len(self._rev_item_map)
+        enc_seqs = [[self._item_map.get(item, oov) for item in row] for row in sequences]
+        enc_ctx = (
+            [self._context_map.get(c, 0) if c is not None else 0 for c in contexts] if contexts is not None else None
+        )
+        return enc_seqs, enc_ctx
 
     def recommend_items(
         self,
@@ -398,8 +388,8 @@ class NextItemTransition(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Recommend top-N next items for a single prefix sequence (may be empty ``[]``)."""
-        self._check_fitted()
-        items_list, scores_arr = self.recommend_batch(
+        ensure_fitted(self.fitted, self._rust_model)
+        items_batch, scores_batch = self.recommend_batch(
             [sequence],
             n=n,
             users=[user] if user is not None else None,
@@ -409,7 +399,7 @@ class NextItemTransition(SequentialRecommender):
             exclude_seen=exclude_seen,
             active_items=active_items,
         )
-        return np.array(items_list[0]), scores_arr[0]
+        return np.array(items_batch[0]), scores_batch[0]
 
     def recommend_batch(
         self,
@@ -424,38 +414,25 @@ class NextItemTransition(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | None = None,
     ) -> tuple[list[list[Any]], np.ndarray]:
         """Recommend top-N next items for a batch of prefix sequences in parallel Rust."""
-        self._check_fitted()
-        n_items = len(self._rev_item_map)
-        enc_seqs = [[self._item_map.get(it, n_items) for it in seq] for seq in sequences]
+        ensure_fitted(self.fitted, self._rust_model)
+        enc_seqs, enc_ctx = self._encode_sequences_and_contexts(sequences, contexts)
         enc_users = [self._user_map.get(u, 0) if u is not None else 0 for u in users] if users is not None else None
-        enc_contexts = (
-            [self._context_map.get(c, 0) if c is not None else 0 for c in contexts] if contexts is not None else None
-        )
-        enc_profiles = [self._encode_profile_row(p) for p in profiles] if profiles is not None else None
-        enc_boosts = [self._encode_boost_row(b) for b in boosts] if boosts is not None else None
-        enc_active = (
-            [self._item_map[it] for it in active_items if it in self._item_map] if active_items is not None else None
-        )
+        enc_profiles = [self._encode_key_row(p, self._profile_cols) for p in profiles] if profiles is not None else None
+        boost_specs = [cols for cols, _, _ in self._boost_cols]
+        enc_boosts = [self._encode_key_row(b, boost_specs) for b in boosts] if boosts is not None else None
+        enc_active = encode_active_items(active_items, self._item_map)
 
         ids, scores = self._rust_model.recommend_batch(
             enc_seqs,
             n,
             users=enc_users,
-            contexts=enc_contexts,
+            contexts=enc_ctx,
             profile_keys=enc_profiles,
             boost_keys=enc_boosts,
             exclude_seen=exclude_seen,
             active_items=enc_active,
         )
-        out_items: list[list[Any]] = []
-        out_scores: list[np.ndarray] = []
-        for row_ids, row_scores in zip(ids, scores, strict=False):
-            valid = row_ids >= 0
-            out_items.append([self._rev_item_map[int(i)] for i in row_ids[valid]])
-            out_scores.append(row_scores[valid])
-        return out_items, np.array(out_scores, dtype=object) if len({len(s) for s in out_scores}) > 1 else np.asarray(
-            out_scores, dtype=np.float32
-        )
+        return unpack_batch_results(ids, scores, self._rev_item_map)
 
     def recommend_table(
         self,
@@ -470,8 +447,6 @@ class NextItemTransition(SequentialRecommender):
         active_items: Sequence[Any] | set[Any] | None = None,
     ) -> Any:
         """Return recommendations as a zero-copy Arrow PyCapsule :class:`rusket.Table`."""
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
-
         items_batch, scores_batch = self.recommend_batch(
             sequences,
             n=n,
@@ -482,34 +457,27 @@ class NextItemTransition(SequentialRecommender):
             exclude_seen=exclude_seen,
             active_items=active_items,
         )
-        out_users: list[str] = []
-        out_items: list[str] = []
-        out_scores: list[float] = []
-        for idx, (row_items, row_scores) in enumerate(zip(items_batch, scores_batch, strict=False)):
-            u_str = str(users[idx]) if users is not None and users[idx] is not None else str(idx)
-            for it, sc in zip(row_items, row_scores, strict=False):
-                out_users.append(u_str)
-                out_items.append(str(it))
-                out_scores.append(float(sc))
-        return _rust.make_recommendations_table(out_users, out_items, out_scores)
+        return make_recs_table(items_batch, scores_batch, users)
 
     def predict_end_probability(self, sequence: Sequence[Any], *, context: Any = None) -> float:
         """Estimate the probability in ``[0, 1]`` that the sequence ends after ``sequence``."""
-        self._check_fitted()
+        ensure_fitted(self.fitted, self._rust_model)
         probs = self.predict_end_probabilities([sequence], contexts=[context] if context is not None else None)
         return float(probs[0])
 
     def predict_end_probabilities(
-        self, sequences: Sequence[Sequence[Any]], *, contexts: Sequence[Any] | None = None
+        self,
+        sequences: Sequence[Sequence[Any]],
+        *,
+        contexts: Sequence[Any] | None = None,
     ) -> np.ndarray:
         """Estimate termination probabilities in ``[0, 1]`` for a batch of prefixes."""
-        self._check_fitted()
-        n_items = len(self._rev_item_map)
-        enc_seqs = [[self._item_map.get(it, n_items) for it in seq] for seq in sequences]
-        enc_contexts = (
-            [self._context_map.get(c, 0) if c is not None else 0 for c in contexts] if contexts is not None else None
+        ensure_fitted(self.fitted, self._rust_model)
+        enc_seqs, enc_ctx = self._encode_sequences_and_contexts(sequences, contexts)
+        return np.asarray(
+            self._rust_model.predict_end_probabilities(enc_seqs, contexts=enc_ctx),
+            dtype=np.float32,
         )
-        return np.asarray(self._rust_model.predict_end_probabilities(enc_seqs, contexts=enc_contexts), dtype=np.float32)
 
     @property
     def item_factors(self) -> Any:
@@ -517,28 +485,28 @@ class NextItemTransition(SequentialRecommender):
 
     def _restore_lookup_maps(self) -> None:
         """Rebuild typed lookup dicts from ordered label lists after portable ``.rusket`` load."""
-        rev_item_map = getattr(self, "_rev_item_map", None)
-        if rev_item_map:
-            self._item_map = {it: idx for idx, it in enumerate(rev_item_map)}
-            self._item_labels = list(rev_item_map)
-            self.item_names = list(rev_item_map)
+        rev_items = getattr(self, "_rev_item_map", None)
+        if rev_items:
+            self._item_map = {item: idx for idx, item in enumerate(rev_items)}
+            self._item_labels = list(rev_items)
+            self.item_names = list(rev_items)
+            self._n_items = len(rev_items)
         elif not hasattr(self, "_item_map"):
             self._item_map = {}
+
         user_labels = getattr(self, "_user_labels", None)
         if user_labels:
             self._user_map = {u: idx + 1 for idx, u in enumerate(user_labels)}
         elif not hasattr(self, "_user_map"):
             self._user_map = {}
-        context_labels = getattr(self, "_context_labels", None)
-        if context_labels:
-            self._context_map = {c: idx + 1 for idx, c in enumerate(context_labels)}
+
+        ctx_labels = getattr(self, "_context_labels", None)
+        if ctx_labels:
+            self._context_map = {c: idx + 1 for idx, c in enumerate(ctx_labels)}
         elif not hasattr(self, "_context_map"):
             self._context_map = {}
+
         self._profile_cols = [tuple(cols) for cols in getattr(self, "_profile_cols", [])]
         self._boost_cols = [(tuple(cols), float(w), int(mc)) for cols, w, mc in getattr(self, "_boost_cols", [])]
         if not hasattr(self, "user_purchase_weight"):
             self.user_purchase_weight = 0.0
-
-    def _check_fitted(self) -> None:
-        if not self.fitted or self._rust_model is None:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")

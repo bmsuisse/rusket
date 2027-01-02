@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import typing
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..model import ImplicitRecommender
+from ._linear_graph_ops import ensure_nonneg_int, ensure_scalar_id, resolve_csr_matrix
 
 
 class PopularityRecommender(ImplicitRecommender):
@@ -36,8 +37,6 @@ class PopularityRecommender(ImplicitRecommender):
     def __repr__(self) -> str:
         return "PopularityRecommender()"
 
-    # ── fit ────────────────────────────────────────────────────────────
-
     def fit(self, interactions: Any = None) -> PopularityRecommender:
         """Fit the model by counting interactions per item.
 
@@ -52,44 +51,24 @@ class PopularityRecommender(ImplicitRecommender):
         PopularityRecommender
             The fitted model.
         """
-        if interactions is None:
-            interactions = getattr(self, "_prepared_interactions", None)
-            if interactions is None:
-                raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
+        import numpy as np
 
-        from scipy import sparse as sp
-
-        if self.fitted:
-            raise RuntimeError("Model is already fitted. Create a new instance to refit.")
-
-        if sp.issparse(interactions):
-            csr = sp.csr_matrix(interactions, dtype=np.float32)
-        elif isinstance(interactions, np.ndarray):
-            csr = sp.csr_matrix(interactions.astype(np.float32))
-        else:
-            raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        if not isinstance(csr, sp.csr_matrix):
-            csr = csr.tocsr()
-
-        n_users, n_items = typing.cast(tuple[int, int], csr.shape)
-
-        # Global popularity = sum of interactions per item (column-wise)
+        csr, n_users, n_items, indptr, indices, _ = resolve_csr_matrix(
+            self,
+            interactions,
+            dtype=np.float32,
+            canonicalize=False,
+        )
         self._item_scores = np.asarray(csr.sum(axis=0), dtype=np.float64).ravel()
-
         self._n_users = n_users
         self._n_items = n_items
-        self._fit_indptr = np.asarray(csr.indptr, dtype=np.int64)
-        self._fit_indices = np.asarray(csr.indices, dtype=np.int32)
+        self._fit_indptr = indptr
+        self._fit_indices = indices
         self.fitted = True
-
         if self.verbose:
-            top_score = float(self._item_scores.max()) if n_items > 0 else 0.0
-            print(f"PopularityRecommender fitted: {n_items} items, top score={top_score:.0f}")
-
+            peak = float(self._item_scores.max()) if n_items > 0 else 0.0
+            print(f"PopularityRecommender fitted: {n_items} items, top score={peak:.0f}")
         return self
-
-    # ── recommend ──────────────────────────────────────────────────────
 
     def recommend_items(
         self,
@@ -118,30 +97,25 @@ class PopularityRecommender(ImplicitRecommender):
             ``(item_ids, scores)`` sorted by descending popularity with
             ascending item-ID tie breaking.
         """
-        self._check_fitted()
-        assert self._item_scores is not None  # for type narrowing
-
-        if user_id < 0 or user_id >= self._n_users:
-            raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.intp), np.array([], dtype=np.float32)
+        import numpy as np
 
         from .._internal._validation import top_n_finite
 
+        self._require_fitted()
+        assert self._item_scores is not None
+        uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
+        limit = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        if limit == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float32)
+
         scores = self._item_scores.copy()
-
         if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-            start = self._fit_indptr[user_id]
-            end = self._fit_indptr[user_id + 1]
-            seen = self._fit_indices[start:end]
-            scores[seen] = -np.inf
-        if active_mask is not None:
-            scores[~active_mask] = -np.inf
-
-        return top_n_finite(scores, n, index_dtype=np.intp)
+            lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+            scores[self._fit_indices[lo:hi]] = -np.inf
+        if mask is not None:
+            scores[~mask] = -np.inf
+        return top_n_finite(scores, limit, index_dtype=np.intp)
 
     def score_candidates(self, user_id: int, candidate_ids: Any) -> np.ndarray:
         """Return global popularity scores for an explicit list of candidates.
@@ -158,13 +132,11 @@ class PopularityRecommender(ImplicitRecommender):
         np.ndarray of float32
             Popularity scores aligned 1:1 with ``candidate_ids``.
         """
-        self._check_fitted()
+        import numpy as np
+
+        self._require_fitted()
         assert self._item_scores is not None
-        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
-            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
-        uid = int(user_id)
-        if uid < 0 or uid >= self._n_users:
-            raise ValueError(f"user_id {uid} is out of bounds for model with {self._n_users} users.")
+        ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
         cids = self._validate_candidate_ids(candidate_ids)
         if cids.size == 0:
             return np.empty(0, dtype=np.float32)
@@ -200,32 +172,28 @@ class PopularityRecommender(ImplicitRecommender):
             ``(item_ids_int32, scores_float32)`` sorted by descending popularity
             with ascending item-ID tie breaking.
         """
+        import numpy as np
+
         from .._internal._validation import top_n_finite
 
-        self._check_fitted()
+        self._require_fitted()
         assert self._item_scores is not None
-        if n < 0:
-            raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        item_ids, _ = self._canonicalize_item_weights(items, weights)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        limit = ensure_nonneg_int(n, "n")
+        mask = self._resolve_active_mask(active_items)
+        ids_in, _ = self._canonicalize_item_weights(items, weights)
+        if limit == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
         scores = np.asarray(self._item_scores, dtype=np.float32).copy()
-        if exclude_seen and item_ids.size > 0:
-            scores[item_ids] = -np.inf
-        if active_mask is not None:
-            scores[~active_mask] = -np.inf
-        return top_n_finite(scores, n, index_dtype=np.int32)
-
-    # ── helpers ────────────────────────────────────────────────────────
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
+        if exclude_seen and ids_in.size > 0:
+            scores[ids_in] = -np.inf
+        if mask is not None:
+            scores[~mask] = -np.inf
+        return top_n_finite(scores, limit, index_dtype=np.int32)
 
     @property
     def item_popularity(self) -> np.ndarray:
         """Raw item popularity scores (interaction counts)."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._item_scores is not None
         return self._item_scores

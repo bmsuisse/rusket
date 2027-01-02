@@ -1,19 +1,15 @@
-//! Arrow PyCapsule interface (both directions) on `arrow-array`'s `ffi_stream`.
-//!
-//! Modeled directly on `bmsuisse/arrowbricks`'s zero-dependency Arrow bridge so
-//! Pandas 3.0+, Polars, PyArrow, DuckDB, and PySpark `applyInArrow` all pass
-//! tables zero-copy via `__arrow_c_stream__` without pulling in `pyo3-arrow`.
-
 use std::ffi::CStr;
 use std::sync::Arc;
 
+use ahash::AHashMap;
 use arrow_array::cast::AsArray;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_array::types::{
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowPrimitiveType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray};
+use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -23,12 +19,19 @@ use rusket::data::CsrMatrix;
 
 use crate::errors::IntoPyResult;
 
-const STREAM_CAPSULE: &CStr = c"arrow_array_stream";
+const ARROW_STREAM_NAME: &CStr = c"arrow_array_stream";
+const ARROW_SCHEMA_NAME: &CStr = c"arrow_schema";
 
-/// In-memory Arrow table exposed via `__arrow_c_stream__` and `__arrow_c_schema__`.
-///
-/// Works with Pandas 3.0+, Polars, PyArrow, DuckDB, and any Arrow PyCapsule consumer
-/// with zero required Python dependencies.
+fn schemas_match(actual: &Schema, expected: &Schema) -> bool {
+    let lhs = actual.fields();
+    let rhs = expected.fields();
+    lhs.len() == rhs.len()
+        && lhs
+            .iter()
+            .zip(rhs.iter())
+            .all(|(a, b)| a.name() == b.name() && a.data_type().equals_datatype(b.data_type()))
+}
+
 #[pyclass(name = "Table", module = "rusket._rusket", frozen)]
 pub struct PyTable {
     batches: Vec<RecordBatch>,
@@ -36,16 +39,9 @@ pub struct PyTable {
 }
 
 impl PyTable {
-    /// Construct a validated [`PyTable`] verifying every batch matches `schema`.
     pub fn try_new(batches: Vec<RecordBatch>, schema: SchemaRef) -> PyResult<Self> {
-        if batches.iter().any(|batch| {
-            let fields = batch.schema_ref().fields();
-            fields.len() != schema.fields().len()
-                || fields.iter().zip(schema.fields()).any(|(actual, expected)| {
-                    actual.name() != expected.name() || !actual.data_type().equals_datatype(expected.data_type())
-                })
-        }) {
-            return Err(PyRuntimeError::new_err("all batches must share the same schema"));
+        if batches.iter().any(|b| !schemas_match(b.schema_ref(), &schema)) {
+            return Err(PyRuntimeError::new_err("all record batches must match table schema"));
         }
         Ok(Self { batches, schema })
     }
@@ -87,183 +83,108 @@ impl PyTable {
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
-        let reader = RecordBatchIterator::new(self.batches.clone().into_iter().map(Ok), self.schema.clone());
-        PyCapsule::new_with_value(py, FFI_ArrowArrayStream::new(Box::new(reader)), c"arrow_array_stream")
+        let iter = RecordBatchIterator::new(self.batches.clone().into_iter().map(Ok), self.schema.clone());
+        PyCapsule::new_with_value(py, FFI_ArrowArrayStream::new(Box::new(iter)), ARROW_STREAM_NAME)
     }
 
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let schema =
+        let ffi =
             FFI_ArrowSchema::try_from(self.schema.as_ref()).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        PyCapsule::new_with_value(py, schema, c"arrow_schema")
+        PyCapsule::new_with_value(py, ffi, ARROW_SCHEMA_NAME)
     }
 }
 
-/// Import any Python object implementing `__arrow_c_stream__` (Pandas 3+, Polars, PyArrow, DuckDB).
 pub fn import_stream(obj: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
-    let capsule = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
-    let ptr = capsule
-        .pointer_checked(Some(STREAM_CAPSULE))?
+    let cap = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
+    let raw = cap
+        .pointer_checked(Some(ARROW_STREAM_NAME))?
         .cast::<FFI_ArrowArrayStream>();
-    // SAFETY: capsule name check guarantees `FFI_ArrowArrayStream`; `from_raw` moves it out
-    // and marks the capsule's copy released to avoid double-free.
-    unsafe { ArrowArrayStreamReader::from_raw(ptr.as_ptr()) }.map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    // SAFETY: pointer_checked verified the capsule name; from_raw takes ownership and marks it released.
+    unsafe { ArrowArrayStreamReader::from_raw(raw.as_ptr()) }.map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Extract an integer column element as `Option<i64>` (returning `None` for nulls).
+fn map_prim<P, O>(col: &ArrayRef, f: impl Fn(P::Native) -> PyResult<O>) -> PyResult<Vec<Option<O>>>
+where
+    P: ArrowPrimitiveType,
+{
+    let arr = col.as_primitive::<P>();
+    let mut out = Vec::with_capacity(arr.len());
+    for i in 0..arr.len() {
+        out.push(if arr.is_null(i) { None } else { Some(f(arr.value(i))?) });
+    }
+    Ok(out)
+}
+
 pub fn read_int_column(col: &ArrayRef) -> PyResult<Vec<Option<i64>>> {
-    let n = col.len();
-    let mut out = Vec::with_capacity(n);
     match col.data_type() {
-        DataType::Int64 => {
-            let a = col.as_primitive::<Int64Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i)) });
-            }
-        }
-        DataType::Int32 => {
-            let a = col.as_primitive::<Int32Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        DataType::Int16 => {
-            let a = col.as_primitive::<Int16Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        DataType::Int8 => {
-            let a = col.as_primitive::<Int8Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        DataType::UInt64 => {
-            let a = col.as_primitive::<UInt64Type>();
-            for i in 0..n {
-                if a.is_null(i) {
-                    out.push(None);
-                } else {
-                    let v = a.value(i);
-                    let iv = i64::try_from(v)
-                        .map_err(|_| PyValueError::new_err(format!("UInt64 value {v} exceeds i64::MAX")))?;
-                    out.push(Some(iv));
-                }
-            }
-        }
-        DataType::UInt32 => {
-            let a = col.as_primitive::<UInt32Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        DataType::UInt16 => {
-            let a = col.as_primitive::<UInt16Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        DataType::UInt8 => {
-            let a = col.as_primitive::<UInt8Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as i64) });
-            }
-        }
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported integer Arrow dtype: {other}"
-            )));
-        }
+        DataType::Int64 => map_prim::<Int64Type, _>(col, Ok),
+        DataType::Int32 => map_prim::<Int32Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::Int16 => map_prim::<Int16Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::Int8 => map_prim::<Int8Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::UInt32 => map_prim::<UInt32Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::UInt16 => map_prim::<UInt16Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::UInt8 => map_prim::<UInt8Type, _>(col, |v| Ok(i64::from(v))),
+        DataType::UInt64 => map_prim::<UInt64Type, _>(col, |v| {
+            i64::try_from(v).map_err(|_| PyValueError::new_err(format!("UInt64 value {v} exceeds i64::MAX")))
+        }),
+        dt => Err(PyValueError::new_err(format!("unsupported integer Arrow dtype: {dt}"))),
     }
-    Ok(out)
 }
 
-fn read_float_column(col: &ArrayRef) -> PyResult<Vec<Option<f32>>> {
-    let n = col.len();
-    let mut out = Vec::with_capacity(n);
+fn read_f32_column(col: &ArrayRef) -> PyResult<Vec<Option<f32>>> {
     match col.data_type() {
-        DataType::Float32 => {
-            let a = col.as_primitive::<Float32Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i)) });
-            }
-        }
-        DataType::Float64 => {
-            let a = col.as_primitive::<Float64Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as f32) });
-            }
-        }
-        DataType::UInt64 => {
-            let a = col.as_primitive::<UInt64Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) { None } else { Some(a.value(i) as f32) });
-            }
-        }
-        _ => {
-            for v in read_int_column(col)? {
-                out.push(v.map(|x| x as f32));
-            }
-        }
+        DataType::Float32 => map_prim::<Float32Type, _>(col, Ok),
+        DataType::Float64 => map_prim::<Float64Type, _>(col, |v| Ok(v as f32)),
+        DataType::UInt64 => map_prim::<UInt64Type, _>(col, |v| Ok(v as f32)),
+        _ => Ok(read_int_column(col)?.into_iter().map(|v| v.map(|x| x as f32)).collect()),
     }
-    Ok(out)
 }
 
-fn read_key_column(col: &ArrayRef) -> PyResult<Vec<Option<String>>> {
-    let n = col.len();
-    let mut out = Vec::with_capacity(n);
+fn read_str_key_column(col: &ArrayRef) -> PyResult<Vec<Option<String>>> {
     match col.data_type() {
         DataType::Utf8 => {
             let a = col.as_string::<i32>();
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i).to_owned())
-                });
-            }
+            Ok((0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).to_owned()))
+                .collect())
         }
         DataType::LargeUtf8 => {
             let a = col.as_string::<i64>();
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i).to_owned())
-                });
-            }
+            Ok((0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).to_owned()))
+                .collect())
         }
         DataType::Utf8View => {
             let a = col.as_string_view();
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i).to_owned())
-                });
-            }
+            Ok((0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| a.value(i).to_owned()))
+                .collect())
         }
-        DataType::UInt64 => {
-            let a = col.as_primitive::<UInt64Type>();
-            for i in 0..n {
-                out.push(if a.is_null(i) {
-                    None
-                } else {
-                    Some(a.value(i).to_string())
-                });
-            }
-        }
-        _ => {
-            for v in read_int_column(col)? {
-                out.push(v.map(|x| x.to_string()));
-            }
-        }
+        DataType::UInt64 => map_prim::<UInt64Type, _>(col, |v| Ok(v.to_string())),
+        _ => Ok(read_int_column(col)?
+            .into_iter()
+            .map(|v| v.map(|x| x.to_string()))
+            .collect()),
     }
-    Ok(out)
 }
 
-/// Factorize any Arrow PyCapsule stream `(row_col, col_col, [val_col])` directly in Rust
-/// into a canonical, deduplicated CSR matrix plus string label tables.
+fn lookup_col(schema: &Schema, name: &str) -> PyResult<usize> {
+    schema
+        .index_of(name)
+        .map_err(|_| PyValueError::new_err(format!("column '{name}' not found in Arrow stream")))
+}
+
+fn intern_label(key: &str, map: &mut AHashMap<String, i32>, labels: &mut Vec<String>) -> i32 {
+    if let Some(&id) = map.get(key) {
+        return id;
+    }
+    let id = labels.len() as i32;
+    let owned = key.to_owned();
+    map.insert(owned.clone(), id);
+    labels.push(owned);
+    id
+}
+
 #[pyfunction]
 #[pyo3(signature = (stream_obj, row_col, col_col, val_col=None))]
 #[allow(clippy::type_complexity)]
@@ -282,72 +203,40 @@ pub fn arrow_to_csr<'py>(
 )> {
     let reader = import_stream(stream_obj)?;
     let schema = reader.schema();
-    let row_idx = schema
-        .index_of(row_col)
-        .map_err(|_| PyValueError::new_err(format!("column '{row_col}' not found in Arrow stream")))?;
-    let col_idx = schema
-        .index_of(col_col)
-        .map_err(|_| PyValueError::new_err(format!("column '{col_col}' not found in Arrow stream")))?;
-    let val_idx = match val_col {
-        Some(name) => Some(
-            schema
-                .index_of(name)
-                .map_err(|_| PyValueError::new_err(format!("column '{name}' not found in Arrow stream")))?,
-        ),
-        None => None,
-    };
+    let r_idx = lookup_col(&schema, row_col)?;
+    let c_idx = lookup_col(&schema, col_col)?;
+    let v_idx = val_col.map(|n| lookup_col(&schema, n)).transpose()?;
 
-    let mut row_map: ahash::AHashMap<String, i32> = ahash::AHashMap::new();
-    let mut col_map: ahash::AHashMap<String, i32> = ahash::AHashMap::new();
-    let mut row_labels: Vec<String> = Vec::new();
-    let mut col_labels: Vec<String> = Vec::new();
-    let mut coo_rows: Vec<i32> = Vec::new();
-    let mut coo_cols: Vec<i32> = Vec::new();
-    let mut coo_vals: Vec<f32> = Vec::new();
+    let mut row_map = AHashMap::new();
+    let mut col_map = AHashMap::new();
+    let mut row_labels = Vec::new();
+    let mut col_labels = Vec::new();
+    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
 
     for batch_res in reader {
         let batch = batch_res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let r_vals = read_key_column(batch.column(row_idx))?;
-        let c_vals = read_key_column(batch.column(col_idx))?;
-        let v_vals = match val_idx {
-            Some(vi) => Some(read_float_column(batch.column(vi))?),
-            None => None,
-        };
+        let r_keys = read_str_key_column(batch.column(r_idx))?;
+        let c_keys = read_str_key_column(batch.column(c_idx))?;
+        let weights = v_idx.map(|vi| read_f32_column(batch.column(vi))).transpose()?;
+
         for i in 0..batch.num_rows() {
-            let (Some(rk), Some(ck)) = (&r_vals[i], &c_vals[i]) else {
+            let (Some(rk), Some(ck)) = (&r_keys[i], &c_keys[i]) else {
                 continue;
             };
-            let v = match &v_vals {
-                Some(vv) => match vv[i] {
-                    Some(x) => x,
+            let w = match &weights {
+                Some(ws) => match ws[i] {
+                    Some(v) => v,
                     None => continue,
                 },
                 None => 1.0f32,
             };
-            let r_id = if let Some(&id) = row_map.get(rk) {
-                id
-            } else {
-                let id = row_labels.len() as i32;
-                row_map.insert(rk.clone(), id);
-                row_labels.push(rk.clone());
-                id
-            };
-            let c_id = if let Some(&id) = col_map.get(ck) {
-                id
-            } else {
-                let id = col_labels.len() as i32;
-                col_map.insert(ck.clone(), id);
-                col_labels.push(ck.clone());
-                id
-            };
-            coo_rows.push(r_id);
-            coo_cols.push(c_id);
-            coo_vals.push(v);
+            rows.push(intern_label(rk, &mut row_map, &mut row_labels));
+            cols.push(intern_label(ck, &mut col_map, &mut col_labels));
+            vals.push(w);
         }
     }
 
-    let csr =
-        CsrMatrix::from_coo(&coo_rows, &coo_cols, &coo_vals, row_labels.len(), col_labels.len()).into_py_result()?;
+    let csr = CsrMatrix::from_coo(&rows, &cols, &vals, row_labels.len(), col_labels.len()).into_py_result()?;
     let (indptr, indices, data) = csr.into_parts();
     Ok((
         indptr.into_pyarray(py),
@@ -358,7 +247,6 @@ pub fn arrow_to_csr<'py>(
     ))
 }
 
-/// Build a [`PyTable`] from string label slices and float/int columns (helper for exporters).
 #[pyfunction]
 pub fn make_recommendations_table(user_ids: Vec<String>, item_ids: Vec<String>, scores: Vec<f32>) -> PyResult<PyTable> {
     let schema = Arc::new(Schema::new(vec![
@@ -371,7 +259,7 @@ pub fn make_recommendations_table(user_ids: Vec<String>, item_ids: Vec<String>, 
         vec![
             Arc::new(StringArray::from(user_ids)),
             Arc::new(StringArray::from(item_ids)),
-            Arc::new(arrow_array::Float32Array::from(scores)),
+            Arc::new(Float32Array::from(scores)),
         ],
     )
     .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;

@@ -1,5 +1,4 @@
-//! PyO3 bindings for `rusket::evaluation`.
-
+use ahash::AHashMap;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -36,6 +35,7 @@ pub fn hit_rate_at_k(actual: Vec<i32>, predicted: Vec<i32>, k: usize) -> f64 {
 }
 
 #[pyfunction]
+#[allow(clippy::type_complexity)]
 pub fn metrics_batch<'py>(
     py: Python<'py>,
     actual_indptr: PyReadonlyArray1<'py, i64>,
@@ -50,21 +50,17 @@ pub fn metrics_batch<'py>(
 )> {
     let ip = slice1(&actual_indptr, "actual_indptr")?;
     let flat = slice1(&actual_flat, "actual_flat")?;
-    let pred_slice = slice2(&pred, "pred")?;
-    let shape = pred.shape();
-    let (n_users, pred_width) = (shape[0], shape[1]);
+    let pred_s = slice2(&pred, "pred")?;
+    let (n_users, pred_width) = (pred.shape()[0], pred.shape()[1]);
     let res = py
-        .detach(|| core_metrics_batch(ip, flat, pred_slice, n_users, pred_width, k))
+        .detach(|| core_metrics_batch(ip, flat, pred_s, n_users, pred_width, k))
         .into_py_result()?;
-    let ndcg: Vec<f64> = res.ndcg.into_iter().map(f64::from).collect();
-    let hr: Vec<f64> = res.hit_rate.into_iter().map(f64::from).collect();
-    let prec: Vec<f64> = res.precision.into_iter().map(f64::from).collect();
-    let rec: Vec<f64> = res.recall.into_iter().map(f64::from).collect();
+    let to_f64 = |v: Vec<f32>| v.into_iter().map(f64::from).collect::<Vec<f64>>().into_pyarray(py);
     Ok((
-        ndcg.into_pyarray(py),
-        hr.into_pyarray(py),
-        prec.into_pyarray(py),
-        rec.into_pyarray(py),
+        to_f64(res.ndcg),
+        to_f64(res.hit_rate),
+        to_f64(res.precision),
+        to_f64(res.recall),
     ))
 }
 
@@ -74,44 +70,45 @@ pub enum Timestamps {
     Float(Vec<f64>),
 }
 
-fn leave_one_out_f64(user_ids: &[i32], timestamps: &[f64]) -> rusket::Result<Vec<bool>> {
-    let n = user_ids.len();
-    if timestamps.len() != n {
+fn split_mask_indices(mask: Vec<bool>) -> (Vec<usize>, Vec<usize>) {
+    let (mut train, mut test) = (Vec::new(), Vec::new());
+    for (i, is_test) in mask.into_iter().enumerate() {
+        if is_test {
+            test.push(i);
+        } else {
+            train.push(i);
+        }
+    }
+    (train, test)
+}
+
+fn loo_by_f64_time(user_ids: &[i32], timestamps: &[f64]) -> rusket::Result<Vec<bool>> {
+    if timestamps.len() != user_ids.len() {
         return Err(rusket::Error::InvalidShape(format!(
-            "timestamps length {} does not match user_ids length {n}",
-            timestamps.len()
+            "timestamps len {} != user_ids len {}",
+            timestamps.len(),
+            user_ids.len()
         )));
     }
-    if n == 0 {
-        return Ok(Vec::new());
+    let mut by_user: AHashMap<i32, Vec<usize>> = AHashMap::new();
+    for (idx, &u) in user_ids.iter().enumerate() {
+        by_user.entry(u).or_default().push(idx);
     }
-    let mut user_interactions: ahash::AHashMap<i32, Vec<usize>> = ahash::AHashMap::new();
-    let mut user_order: Vec<i32> = Vec::new();
-    for (i, &u) in user_ids.iter().enumerate() {
-        let entry = user_interactions.entry(u).or_insert_with(|| {
-            user_order.push(u);
-            Vec::new()
-        });
-        entry.push(i);
-    }
-    let mut is_test = vec![false; n];
-    for uid in user_order {
-        let Some(indices) = user_interactions.get(&uid) else {
-            continue;
-        };
-        if indices.len() <= 1 {
+    let mut is_test = vec![false; user_ids.len()];
+    for positions in by_user.values() {
+        if positions.len() < 2 {
             continue;
         }
-        let mut max_idx = indices[0];
-        let mut max_t = timestamps[max_idx];
-        for &idx in &indices[1..] {
-            let t = timestamps[idx];
-            if t.is_finite() && (!max_t.is_finite() || t > max_t) {
-                max_t = t;
-                max_idx = idx;
+        let mut best = positions[0];
+        let mut best_t = timestamps[best];
+        for &p in &positions[1..] {
+            let t = timestamps[p];
+            if t.is_finite() && (!best_t.is_finite() || t > best_t) {
+                best = p;
+                best_t = t;
             }
         }
-        is_test[max_idx] = true;
+        is_test[best] = true;
     }
     Ok(is_test)
 }
@@ -128,21 +125,12 @@ pub fn leave_one_out(
     let _ = item_ids;
     let mask = py
         .detach(|| match timestamps.as_ref() {
-            Some(Timestamps::Int(v)) => core_loo(&user_ids, Some(v.as_slice()), seed),
-            Some(Timestamps::Float(v)) => leave_one_out_f64(&user_ids, v.as_slice()),
+            Some(Timestamps::Int(ts)) => core_loo(&user_ids, Some(ts), seed),
+            Some(Timestamps::Float(ts)) => loo_by_f64_time(&user_ids, ts),
             None => core_loo(&user_ids, None, seed),
         })
         .into_py_result()?;
-    let mut train_idx = Vec::new();
-    let mut test_idx = Vec::new();
-    for (i, is_test) in mask.into_iter().enumerate() {
-        if is_test {
-            test_idx.push(i);
-        } else {
-            train_idx.push(i);
-        }
-    }
-    Ok((train_idx, test_idx))
+    Ok(split_mask_indices(mask))
 }
 
 #[pyfunction]
@@ -156,16 +144,25 @@ pub fn train_test_split(
     let mask = py
         .detach(|| core_split(user_ids.len(), test_ratio, seed))
         .into_py_result()?;
-    let mut train_idx = Vec::new();
-    let mut test_idx = Vec::new();
-    for (i, is_test) in mask.into_iter().enumerate() {
-        if is_test {
-            test_idx.push(i);
-        } else {
-            train_idx.push(i);
-        }
+    Ok(split_mask_indices(mask))
+}
+
+fn check_opt_bias<'a>(
+    arr: Option<&'a PyReadonlyArray1<'a, f32>>,
+    expected: usize,
+    label: &str,
+) -> PyResult<Option<&'a [f32]>> {
+    let Some(a) = arr else {
+        return Ok(None);
+    };
+    let s = slice1(a, label)?;
+    if s.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "{label} length {} != expected {expected}",
+            s.len()
+        )));
     }
-    Ok((train_idx, test_idx))
+    Ok(Some(s))
 }
 
 #[pyfunction]
@@ -193,6 +190,7 @@ pub fn train_test_split(
     reranker_user_biases=None,
     reranker_item_biases=None,
 ))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn pipeline_batch_recommend<'py>(
     py: Python<'py>,
     retriever_user_factors_list: Vec<PyReadonlyArray2<'py, f32>>,
@@ -228,137 +226,81 @@ pub fn pipeline_batch_recommend<'py>(
             "retriever_user_factors_list and retriever_item_factors_list must have equal length",
         ));
     }
-    if let Some(ref gb) = retriever_global_biases
-        && gb.len() != n_ret
-    {
-        return Err(PyValueError::new_err(format!(
-            "retriever_global_biases length {} does not match retriever count {n_ret}",
-            gb.len()
-        )));
+    if retriever_global_biases.as_ref().is_some_and(|v| v.len() != n_ret) {
+        return Err(PyValueError::new_err("retriever_global_biases length mismatch"));
     }
-    if let Some(ref ubs) = retriever_user_biases_list
-        && ubs.len() != n_ret
-    {
-        return Err(PyValueError::new_err(format!(
-            "retriever_user_biases_list length {} does not match retriever count {n_ret}",
-            ubs.len()
-        )));
+    if retriever_user_biases_list.as_ref().is_some_and(|v| v.len() != n_ret) {
+        return Err(PyValueError::new_err("retriever_user_biases_list length mismatch"));
     }
-    if let Some(ref ibs) = retriever_item_biases_list
-        && ibs.len() != n_ret
-    {
-        return Err(PyValueError::new_err(format!(
-            "retriever_item_biases_list length {} does not match retriever count {n_ret}",
-            ibs.len()
-        )));
+    if retriever_item_biases_list.as_ref().is_some_and(|v| v.len() != n_ret) {
+        return Err(PyValueError::new_err("retriever_item_biases_list length mismatch"));
     }
+
     let strategy = match merge_strategy {
         0 => MergeStrategy::Max,
         1 => MergeStrategy::Sum,
         2 => MergeStrategy::Mean,
         3 => MergeStrategy::Rrf { k: 60.0 },
-        other => {
-            return Err(PyValueError::new_err(format!("unknown merge_strategy code {other}")));
-        }
+        code => return Err(PyValueError::new_err(format!("unknown merge_strategy code {code}"))),
     };
+
     let mut retrievers = Vec::with_capacity(n_ret);
-    for (idx, (uf, itf)) in retriever_user_factors_list
-        .iter()
-        .zip(retriever_item_factors_list.iter())
-        .enumerate()
-    {
-        let uf_s = slice2(uf, "retriever_user_factors")?;
-        let if_s = slice2(itf, "retriever_item_factors")?;
+    for idx in 0..n_ret {
+        let uf = &retriever_user_factors_list[idx];
+        let itf = &retriever_item_factors_list[idx];
         let n_items = n_items_list.get(idx).copied().unwrap_or_else(|| itf.shape()[0]);
         let k_f = k_factors_list.get(idx).copied().unwrap_or_else(|| uf.shape()[1]);
-        let g_bias = retriever_global_biases.as_ref().map_or(0.0, |v| v[idx]);
-        let u_bias = if let Some(arr) = retriever_user_biases_list.as_ref().and_then(|v| v[idx].as_ref()) {
-            let s = slice1(arr, "retriever_user_biases")?;
-            if s.len() != n_users {
-                return Err(PyValueError::new_err(format!(
-                    "retriever[{idx}] user_biases length {} does not match n_users ({n_users})",
-                    s.len()
-                )));
-            }
-            Some(s)
-        } else {
-            None
-        };
-        let i_bias = if let Some(arr) = retriever_item_biases_list.as_ref().and_then(|v| v[idx].as_ref()) {
-            let s = slice1(arr, "retriever_item_biases")?;
-            if s.len() != n_items {
-                return Err(PyValueError::new_err(format!(
-                    "retriever[{idx}] item_biases length {} does not match n_items ({n_items})",
-                    s.len()
-                )));
-            }
-            Some(s)
-        } else {
-            None
-        };
+        let ub = check_opt_bias(
+            retriever_user_biases_list.as_ref().and_then(|v| v[idx].as_ref()),
+            n_users,
+            "retriever_user_biases",
+        )?;
+        let ib = check_opt_bias(
+            retriever_item_biases_list.as_ref().and_then(|v| v[idx].as_ref()),
+            n_items,
+            "retriever_item_biases",
+        )?;
         retrievers.push(RetrieverFactors {
-            user_factors: uf_s,
-            item_factors: if_s,
+            user_factors: slice2(uf, "retriever_user_factors")?,
+            item_factors: slice2(itf, "retriever_item_factors")?,
             n_items,
             k_factors: k_f,
             biases: ScoreBiases {
-                global: g_bias,
-                user: u_bias,
-                item: i_bias,
+                global: retriever_global_biases.as_ref().map_or(0.0, |v| v[idx]),
+                user: ub,
+                item: ib,
             },
         });
     }
+
     let reranker = match (&reranker_user_factors, &reranker_item_factors) {
         (Some(ruf), Some(rif)) => {
-            let rr_n_items = if n_reranker_items > 0 {
+            let rr_n = if n_reranker_items > 0 {
                 n_reranker_items
             } else {
                 rif.shape()[0]
             };
             let rr_k = if k_rerank > 0 { k_rerank } else { ruf.shape()[1] };
-            let rr_u_bias = if let Some(arr) = reranker_user_biases.as_ref() {
-                let s = slice1(arr, "reranker_user_biases")?;
-                if s.len() != n_users {
-                    return Err(PyValueError::new_err(format!(
-                        "reranker user_biases length {} does not match n_users ({n_users})",
-                        s.len()
-                    )));
-                }
-                Some(s)
-            } else {
-                None
-            };
-            let rr_i_bias = if let Some(arr) = reranker_item_biases.as_ref() {
-                let s = slice1(arr, "reranker_item_biases")?;
-                if s.len() != rr_n_items {
-                    return Err(PyValueError::new_err(format!(
-                        "reranker item_biases length {} does not match n_items ({rr_n_items})",
-                        s.len()
-                    )));
-                }
-                Some(s)
-            } else {
-                None
-            };
             Some(RerankerFactors {
                 user_factors: slice2(ruf, "reranker_user_factors")?,
                 item_factors: slice2(rif, "reranker_item_factors")?,
-                n_items: rr_n_items,
+                n_items: rr_n,
                 k_factors: rr_k,
                 biases: ScoreBiases {
                     global: reranker_global_bias,
-                    user: rr_u_bias,
-                    item: rr_i_bias,
+                    user: check_opt_bias(reranker_user_biases.as_ref(), n_users, "reranker_user_biases")?,
+                    item: check_opt_bias(reranker_item_biases.as_ref(), rr_n, "reranker_item_biases")?,
                 },
             })
         }
         _ => None,
     };
+
     let excl_ip = slice1(&exclude_indptr, "exclude_indptr")?;
     let excl_ix = slice1(&exclude_indices, "exclude_indices")?;
     let uids = user_ids.as_ref().map(|a| slice1(a, "user_ids")).transpose()?;
 
-    let res = py
+    let out = py
         .detach(|| {
             core_pipeline_batch(
                 &retrievers,
@@ -375,72 +317,70 @@ pub fn pipeline_batch_recommend<'py>(
         })
         .into_py_result()?;
     Ok((
-        res.user_ids.into_pyarray(py),
-        res.item_ids.into_pyarray(py),
-        res.scores.into_pyarray(py),
+        out.user_ids.into_pyarray(py),
+        out.item_ids.into_pyarray(py),
+        out.scores.into_pyarray(py),
     ))
 }
 
-struct ExtraParams {
+struct ModelExtra {
     solver: AlsSolver,
     cg_iters: usize,
     eals_iters: usize,
     anderson_m: usize,
     k_layers: usize,
-    popularity_weighting: String,
+    pop_weighting: String,
 }
 
-fn compute_item_pop_weights(train: &CsrView<'_>, mode: &str) -> rusket::Result<Option<Vec<f32>>> {
-    if mode == "none" || mode.is_empty() {
+fn item_popularity_weights(train: &CsrView<'_>, mode: &str) -> rusket::Result<Option<Vec<f32>>> {
+    if mode.is_empty() || mode == "none" {
         return Ok(None);
     }
     let n_items = train.n_cols();
-    let mut col_sums = vec![0.0f64; n_items];
-    for &idx in train.indices() {
-        if idx >= 0 && (idx as usize) < n_items {
-            col_sums[idx as usize] += 1.0;
+    let mut freqs = vec![0.0f64; n_items];
+    for &c in train.indices() {
+        if c >= 0 && (c as usize) < n_items {
+            freqs[c as usize] += 1.0;
         }
     }
-    let total = col_sums.iter().sum::<f64>().max(1.0);
-    for c in &mut col_sums {
-        *c /= total;
+    let inv_total = 1.0 / freqs.iter().sum::<f64>().max(1.0);
+    for f in &mut freqs {
+        *f *= inv_total;
     }
     let mut weights: Vec<f32> = match mode {
-        "sqrt" => col_sums.into_iter().map(|c| c.sqrt() as f32).collect(),
+        "sqrt" => freqs.into_iter().map(|f| f.sqrt() as f32).collect(),
+        "linear" => freqs.into_iter().map(|f| f as f32).collect(),
         "log" => {
             let n_f = n_items as f64;
-            let mut w: Vec<f32> = col_sums.into_iter().map(|c| (c * n_f).ln_1p() as f32).collect();
-            let max_w = w.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+            let mut w: Vec<f32> = freqs.into_iter().map(|f| (f * n_f).ln_1p() as f32).collect();
+            let peak = w.iter().copied().fold(0.0f32, f32::max).max(1e-9);
             for v in &mut w {
-                *v /= max_w;
+                *v /= peak;
             }
             w
         }
-        "linear" => col_sums.into_iter().map(|c| c as f32).collect(),
         other => {
             return Err(rusket::Error::InvalidParameter(format!(
-                "Unknown popularity_weighting: '{other}'. Must be one of: 'none', 'sqrt', 'log', 'linear'."
+                "Unknown popularity_weighting: '{other}'. Expected 'none', 'sqrt', 'log', or 'linear'."
             )));
         }
     };
     for v in &mut weights {
-        if *v < 1e-6 {
-            *v = 1e-6;
-        }
+        *v = v.max(1e-6);
     }
     Ok(Some(weights))
 }
 
-fn fit_cv_model(
+fn fit_fold_model(
     kind: &str,
     train: &CsrView<'_>,
     cfg: &CvConfig,
-    extra: &ExtraParams,
+    extra: &ModelExtra,
     seed: u64,
 ) -> rusket::Result<FittedFactors> {
     match kind {
         "als" => {
-            let mut builder = Als::new()
+            let mut b = Als::new()
                 .factors(cfg.factors)
                 .regularization(cfg.regularization)
                 .alpha(cfg.alpha)
@@ -452,17 +392,17 @@ fn fit_cv_model(
                 .use_biases(cfg.use_biases)
                 .seed(seed);
             if extra.solver == AlsSolver::Eals
-                && let Some(ipw) = compute_item_pop_weights(train, &extra.popularity_weighting)?
+                && let Some(w) = item_popularity_weights(train, &extra.pop_weighting)?
             {
-                builder = builder.item_pop_weights(ipw);
+                b = b.item_pop_weights(w);
             }
-            let m = builder.fit(train)?;
+            let m = b.fit(train)?;
             Ok(FittedFactors {
                 user_factors: m.user_factors,
                 item_factors: m.item_factors,
                 global_bias: m.global_bias,
-                user_biases: if m.use_biases { Some(m.user_biases) } else { None },
-                item_biases: if m.use_biases { Some(m.item_biases) } else { None },
+                user_biases: m.use_biases.then_some(m.user_biases),
+                item_biases: m.use_biases.then_some(m.item_biases),
             })
         }
         "bpr" => {
@@ -508,16 +448,15 @@ fn fit_cv_model(
             let mut u_eff = m.user_factors.clone();
             let k = m.factors;
             for u in 0..m.n_users {
-                let s = train.indptr()[u] as usize;
-                let e = train.indptr()[u + 1] as usize;
-                let cnt = e - s;
-                if cnt > 0 {
-                    let norm = 1.0 / (cnt as f32).sqrt();
+                let lo = train.indptr()[u] as usize;
+                let hi = train.indptr()[u + 1] as usize;
+                if hi > lo {
+                    let scale = 1.0 / ((hi - lo) as f32).sqrt();
                     let row = &mut u_eff[u * k..(u + 1) * k];
-                    for &item in &train.indices()[s..e] {
+                    for &item in &train.indices()[lo..hi] {
                         let y = &m.y_factors[item as usize * k..(item as usize + 1) * k];
-                        for f in 0..k {
-                            row[f] += norm * y[f];
+                        for (dst, &yv) in row.iter_mut().zip(y) {
+                            *dst += scale * yv;
                         }
                     }
                 }
@@ -550,7 +489,7 @@ fn fit_cv_model(
         "ease" => {
             let _ = Ease::new().regularization(cfg.regularization).fit(train)?;
             Err(rusket::Error::InvalidParameter(
-                "EASE cross-validation uses Python wrapper (no latent factors)".into(),
+                "EASE cross-validation requires Python wrapper (no latent factors)".into(),
             ))
         }
         other => Err(rusket::Error::InvalidParameter(format!(
@@ -561,7 +500,6 @@ fn fit_cv_model(
 
 type CvPyOutput = (usize, f32, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>);
 
-/// Unified cross-validation engine matching the legacy 5-tuple return signature.
 #[pyfunction]
 #[pyo3(signature = (
     kind,
@@ -590,6 +528,7 @@ type CvPyOutput = (usize, f32, Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)
     fold_seed,
     verbose,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn cross_validate_generic(
     py: Python<'_>,
     kind: String,
@@ -623,36 +562,38 @@ pub fn cross_validate_generic(
     let n_cfg = factors_list.len();
     let mut configs = Vec::with_capacity(n_cfg);
     let mut extras = Vec::with_capacity(n_cfg);
-    for (idx, &factors) in factors_list.iter().enumerate() {
-        let solver = if use_cholesky_list.get(idx).copied().unwrap_or(false) {
+
+    for (i, &factors) in factors_list.iter().enumerate() {
+        let solver = if use_cholesky_list.get(i).copied().unwrap_or(false) {
             AlsSolver::Cholesky
-        } else if use_eals_list.get(idx).copied().unwrap_or(false) {
+        } else if use_eals_list.get(i).copied().unwrap_or(false) {
             AlsSolver::Eals
         } else {
             AlsSolver::Cg
         };
         configs.push(CvConfig {
             factors,
-            regularization: *regularization_list.get(idx).unwrap_or(&0.01),
-            alpha: *alpha_list.get(idx).unwrap_or(&40.0),
-            iterations: *iterations_list.get(idx).unwrap_or(&15),
-            learning_rate: *learning_rate_list.get(idx).unwrap_or(&0.01),
-            use_biases: use_biases_list.get(idx).copied().unwrap_or(false),
-            seed: *seed_list.get(idx).unwrap_or(&42),
-            label: format!("{kind}-{idx}"),
+            regularization: regularization_list.get(i).copied().unwrap_or(0.01),
+            alpha: alpha_list.get(i).copied().unwrap_or(40.0),
+            iterations: iterations_list.get(i).copied().unwrap_or(15),
+            learning_rate: learning_rate_list.get(i).copied().unwrap_or(0.01),
+            use_biases: use_biases_list.get(i).copied().unwrap_or(false),
+            seed: seed_list.get(i).copied().unwrap_or(42),
+            label: format!("{kind}-{i}"),
         });
-        extras.push(ExtraParams {
+        extras.push(ModelExtra {
             solver,
-            cg_iters: *cg_iters_list.get(idx).unwrap_or(&10),
-            eals_iters: *eals_iters_list.get(idx).unwrap_or(&1),
-            anderson_m: *anderson_m_list.get(idx).unwrap_or(&0),
-            k_layers: *k_layers_list.get(idx).unwrap_or(&3),
-            popularity_weighting: popularity_weighting_list
-                .get(idx)
+            cg_iters: cg_iters_list.get(i).copied().unwrap_or(10),
+            eals_iters: eals_iters_list.get(i).copied().unwrap_or(1),
+            anderson_m: anderson_m_list.get(i).copied().unwrap_or(0),
+            k_layers: k_layers_list.get(i).copied().unwrap_or(3),
+            pop_weighting: popularity_weighting_list
+                .get(i)
                 .cloned()
                 .unwrap_or_else(|| "none".to_owned()),
         });
     }
+
     let res = py
         .detach(|| -> rusket::Result<_> {
             let folds = build_cv_folds(&users, &items, &values, n_users, n_items, n_folds, fold_seed)?;
@@ -668,24 +609,25 @@ pub fn cross_validate_generic(
                         .next()
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(0);
-                    fit_cv_model(&kind, train, cfg, &extras[pos], cfg.seed.wrapping_add(fold_idx as u64))
+                    fit_fold_model(&kind, train, cfg, &extras[pos], cfg.seed.wrapping_add(fold_idx as u64))
                 },
                 None,
                 None,
             )
         })
         .into_py_result()?;
-    let means: Vec<Vec<f32>> = res
+
+    let means = res
         .configs
         .iter()
         .map(|c| vec![c.mean.precision, c.mean.recall, c.mean.ndcg, c.mean.hit_rate])
         .collect();
-    let stds: Vec<Vec<f32>> = res
+    let stds = res
         .configs
         .iter()
         .map(|c| vec![c.std.precision, c.std.recall, c.std.ndcg, c.std.hit_rate])
         .collect();
-    let folds_out: Vec<Vec<Vec<f32>>> = res
+    let folds_out = res
         .configs
         .iter()
         .map(|c| {
@@ -698,7 +640,6 @@ pub fn cross_validate_generic(
     Ok((res.best_config_idx, res.best_mean_score, means, stds, folds_out))
 }
 
-/// ALS cross-validation matching the legacy positional signature.
 #[pyfunction]
 #[pyo3(signature = (
     users,
@@ -724,6 +665,7 @@ pub fn cross_validate_generic(
     fold_seed,
     verbose,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn cross_validate_als(
     py: Python<'_>,
     users: Vec<i32>,

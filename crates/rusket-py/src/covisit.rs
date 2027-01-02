@@ -1,109 +1,77 @@
-//! PyO3 bindings for `CoVisitation`.
-
 use ahash::AHashMap;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rusket::recommend::explain::explain_csr_score as rust_explain_csr_score;
 use rusket::recommend::{CoVisitation, CoVisitationModel, TimeDecay};
 
-use crate::errors::{IntoPyResult, slice1};
+use crate::errors::{IntoPyResult, reshape2, slice1};
 use crate::graph_prior::{ExplainScoreTuple, PySparsePrior, format_score_explanation, parse_row_norm, row_norm_str};
 
-fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-fn mat2_i32<'py>(py: Python<'py>, data: Vec<i32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<i32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-fn pack_pairs<'py>(
+fn pack_batch_top_k<'py>(
     py: Python<'py>,
-    batch: Vec<(Vec<i32>, Vec<f32>)>,
+    rows: Vec<(Vec<i32>, Vec<f32>)>,
     k: usize,
 ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-    let n = batch.len();
+    let n = rows.len();
     let total = n
         .checked_mul(k)
-        .ok_or_else(|| PyValueError::new_err("batch output size overflow"))?;
+        .ok_or_else(|| PyValueError::new_err("batch output dimensions overflow"))?;
     let mut ids = vec![-1i32; total];
     let mut scores = vec![f32::NEG_INFINITY; total];
-    for (r, (row_ids, row_sc)) in batch.into_iter().enumerate() {
-        for (c, (id, s)) in row_ids.into_iter().zip(row_sc).take(k).enumerate() {
-            ids[r * k + c] = id;
-            scores[r * k + c] = s;
+    for (r, (r_ids, r_scores)) in rows.into_iter().enumerate() {
+        let base = r * k;
+        for (c, (id, sc)) in r_ids.into_iter().zip(r_scores).take(k).enumerate() {
+            ids[base + c] = id;
+            scores[base + c] = sc;
         }
     }
-    let id_arr = mat2_i32(py, ids, n, k)?;
-    let sc_arr = mat2(py, scores, n, k)?;
-    Ok((id_arr, sc_arr))
+    Ok((reshape2(py, ids, n, k)?, reshape2(py, scores, n, k)?))
 }
 
-fn validate_active_mask<'a>(
-    active_mask: Option<&'a PyReadonlyArray1<'a, bool>>,
-    n_items: usize,
-) -> PyResult<Option<&'a [bool]>> {
-    match active_mask {
-        Some(arr) => {
-            let s = slice1(arr, "active_mask")?;
-            if s.len() != n_items {
-                return Err(PyValueError::new_err(format!(
-                    "active_mask length ({}) must match n_items ({n_items})",
-                    s.len()
-                )));
-            }
-            Ok(Some(s))
-        }
-        None => Ok(None),
-    }
-}
-
-fn validate_history_alignment(
-    history_len: usize,
-    history_times: Option<&[f64]>,
-    history_events: Option<&[u8]>,
-) -> PyResult<()> {
-    if let Some(ts) = history_times
-        && ts.len() != history_len
-    {
+fn check_mask<'a>(mask: Option<&'a PyReadonlyArray1<'a, bool>>, n_items: usize) -> PyResult<Option<&'a [bool]>> {
+    let Some(arr) = mask else {
+        return Ok(None);
+    };
+    let s = slice1(arr, "active_mask")?;
+    if s.len() != n_items {
         return Err(PyValueError::new_err(format!(
-            "history_times length ({}) must match history length ({history_len})",
-            ts.len()
+            "active_mask length ({}) != n_items ({n_items})",
+            s.len()
         )));
     }
-    if let Some(es) = history_events
-        && es.len() != history_len
+    Ok(Some(s))
+}
+
+fn check_history_meta(n: usize, times: Option<&[f64]>, events: Option<&[u8]>) -> PyResult<()> {
+    if let Some(t) = times
+        && t.len() != n
     {
         return Err(PyValueError::new_err(format!(
-            "history_events length ({}) must match history length ({history_len})",
-            es.len()
+            "history_times length ({}) != history length ({n})",
+            t.len()
+        )));
+    }
+    if let Some(e) = events
+        && e.len() != n
+    {
+        return Err(PyValueError::new_err(format!(
+            "history_events length ({}) != history length ({n})",
+            e.len()
         )));
     }
     Ok(())
 }
 
-fn extract_covisit_meta(val: &serde_json::Value) -> (f64, Vec<(u8, u8, f32)>) {
-    let recency_half_life = val
-        .get("recency_half_life")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
+fn load_model_json(val: serde_json::Value) -> PyResult<PyCoVisitationModel> {
+    let recency_half_life = val.get("recency_half_life").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let event_weights = val
         .get("event_weights")
         .and_then(|v| serde_json::from_value::<Vec<(u8, u8, f32)>>(v.clone()).ok())
         .unwrap_or_default();
-    (recency_half_life, event_weights)
-}
-
-fn decode_model_value(val: serde_json::Value) -> PyResult<PyCoVisitationModel> {
-    let (recency_half_life, event_weights) = extract_covisit_meta(&val);
     let inner: CoVisitationModel = serde_json::from_value(val)
-        .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
+        .map_err(|e| PyValueError::new_err(format!("failed to decode CoVisitationModel: {e}")))?;
     inner
         .validate()
         .map_err(|e| PyValueError::new_err(format!("invalid CoVisitationModel state: {e}")))?;
@@ -114,74 +82,64 @@ fn decode_model_value(val: serde_json::Value) -> PyResult<PyCoVisitationModel> {
     })
 }
 
-/// Fitted pure-Rust sparse top-K Co-Visitation recommender kept resident in Rust.
 #[pyclass(name = "CoVisitationModel", module = "rusket._rusket")]
 pub struct PyCoVisitationModel {
     pub(crate) inner: CoVisitationModel,
-    // Cached copy of private `CoVisitationModel` metadata so `explain_score` matches
-    // `score_candidates` / `recommend_items` without serializing the full CSR graph.
+    // Mirrored from config so explain_score matches recommend/score weights without re-serializing CSR.
     recency_half_life: f64,
     event_weights: Vec<(u8, u8, f32)>,
 }
 
 impl PyCoVisitationModel {
-    /// Mirror `CoVisitationModel::history_weights` for exact `explain_score` attribution.
-    fn compute_history_weights(
-        &self,
-        history_items: &[usize],
-        history_times: Option<&[f64]>,
-        history_events: Option<&[u8]>,
-    ) -> (Vec<i32>, Vec<f32>) {
+    fn weighted_history(&self, items: &[usize], times: Option<&[f64]>, events: Option<&[u8]>) -> (Vec<i32>, Vec<f32>) {
         let n_items = self.inner.n_items();
-        let times_opt = history_times.filter(|t| t.len() == history_items.len());
-        let events_opt = history_events.filter(|e| e.len() == history_items.len());
-        let t_ref = times_opt.map(|ts| {
-            ts.iter()
+        let ts = times.filter(|t| t.len() == items.len());
+        let evs = events.filter(|e| e.len() == items.len());
+        let max_t = ts.map(|v| {
+            v.iter()
                 .copied()
-                .filter(|v| v.is_finite())
+                .filter(|x| x.is_finite())
                 .fold(f64::NEG_INFINITY, f64::max)
         });
 
-        let mut event_scale: AHashMap<u8, f64> = AHashMap::new();
-        if events_opt.is_some() && !self.event_weights.is_empty() {
+        let mut ev_max: AHashMap<u8, f64> = AHashMap::new();
+        if evs.is_some() {
             for &(src, _dst, w) in &self.event_weights {
-                let entry = event_scale.entry(src).or_insert(0.0);
-                *entry = (*entry).max(w as f64);
+                ev_max
+                    .entry(src)
+                    .and_modify(|cur| *cur = cur.max(w as f64))
+                    .or_insert(w as f64);
             }
         }
 
-        let mut ids = Vec::with_capacity(history_items.len());
-        let mut weights = Vec::with_capacity(history_items.len());
-        for (idx, &item) in history_items.iter().enumerate() {
+        let mut h_ids = Vec::with_capacity(items.len());
+        let mut h_vals = Vec::with_capacity(items.len());
+        for (i, &item) in items.iter().enumerate() {
             if item >= n_items {
                 continue;
             }
-            let recency_w = match (times_opt, t_ref) {
-                (Some(ts), Some(tref)) if self.recency_half_life > 0.0 && tref.is_finite() && ts[idx].is_finite() => {
-                    2.0_f64.powf(-(tref - ts[idx]).max(0.0) / self.recency_half_life)
+            let recency = match (ts, max_t) {
+                (Some(t), Some(tref)) if self.recency_half_life > 0.0 && tref.is_finite() && t[i].is_finite() => {
+                    2.0_f64.powf(-(tref - t[i]).max(0.0) / self.recency_half_life)
                 }
                 _ => 1.0,
             };
-            let ev_w = events_opt
-                .filter(|_| !event_scale.is_empty())
-                .and_then(|es| event_scale.get(&es[idx]).copied())
-                .unwrap_or(1.0);
-            let h_w = recency_w * ev_w;
-            if h_w > 0.0 && h_w.is_finite() {
-                ids.push(item as i32);
-                weights.push(h_w as f32);
+            let ev_scale = match evs {
+                Some(e) if !ev_max.is_empty() => ev_max.get(&e[i]).copied().unwrap_or(1.0),
+                _ => 1.0,
+            };
+            let w = recency * ev_scale;
+            if w > 0.0 && w.is_finite() {
+                h_ids.push(item as i32);
+                h_vals.push(w as f32);
             }
         }
-        (ids, weights)
+        (h_ids, h_vals)
     }
 }
 
 #[pymethods]
 impl PyCoVisitationModel {
-    /// Blend this model's sparse co-visitation matrix in place with a directed `SparsePrior`.
-    ///
-    /// Uses the normalization baked into `prior`. When `row_norm` is supplied, it is validated
-    /// against `prior.row_norm` so callers are never silently ignored.
     #[pyo3(signature = (prior, weight = 0.2, top_k = None, preserve_empty_prior_rows = true, row_norm = None))]
     pub fn blend_prior(
         &mut self,
@@ -193,27 +151,26 @@ impl PyCoVisitationModel {
         row_norm: Option<&str>,
     ) -> PyResult<()> {
         if let Some(rn) = row_norm {
-            let parsed = parse_row_norm(rn)?;
-            if parsed != prior.inner.row_norm() {
+            let requested = parse_row_norm(rn)?;
+            if requested != prior.inner.row_norm() {
                 return Err(PyValueError::new_err(format!(
-                    "prior was built with row_norm='{}', cannot blend with row_norm='{}'; rebuild SparsePrior with the desired row_norm",
+                    "prior row_norm='{}' does not match requested row_norm='{}'; rebuild SparsePrior",
                     row_norm_str(prior.inner.row_norm()),
-                    row_norm_str(parsed)
+                    row_norm_str(requested)
                 )));
             }
         }
         let prior_ref = &prior.inner;
-        let blended = py
+        let updated = py
             .detach(|| {
                 self.inner
                     .blend_prior(prior_ref, weight, top_k, preserve_empty_prior_rows)
             })
             .into_py_result()?;
-        self.inner = blended;
+        self.inner = updated;
         Ok(())
     }
 
-    /// Recommend top-`k` item IDs and scores for a single history (with optional times/events/mask).
     #[pyo3(signature = (
         history_items,
         k,
@@ -232,7 +189,7 @@ impl PyCoVisitationModel {
         exclude_seen: bool,
         active_mask: Option<PyReadonlyArray1<'py, bool>>,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
-        let mask = validate_active_mask(active_mask.as_ref(), self.inner.n_items())?;
+        let mask = check_mask(active_mask.as_ref(), self.inner.n_items())?;
         let (ids, scores) = py.detach(|| {
             self.inner.recommend_items_masked(
                 &history_items,
@@ -246,7 +203,6 @@ impl PyCoVisitationModel {
         Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
     }
 
-    /// Recommend top-`k` item IDs and scores for a batch of item histories in Rust.
     #[pyo3(signature = (histories, k, exclude_seen = true, active_mask = None))]
     pub fn recommend_batch<'py>(
         &self,
@@ -256,8 +212,8 @@ impl PyCoVisitationModel {
         exclude_seen: bool,
         active_mask: Option<PyReadonlyArray1<'py, bool>>,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-        let mask = validate_active_mask(active_mask.as_ref(), self.inner.n_items())?;
-        let batch = py.detach(|| match mask {
+        let mask = check_mask(active_mask.as_ref(), self.inner.n_items())?;
+        let rows = py.detach(|| match mask {
             Some(m) => histories
                 .iter()
                 .map(|h| {
@@ -267,10 +223,9 @@ impl PyCoVisitationModel {
                 .collect(),
             None => self.inner.recommend_batch(&histories, k, exclude_seen),
         });
-        pack_pairs(py, batch, k)
+        pack_batch_top_k(py, rows, k)
     }
 
-    /// Return top-`k` co-visited neighbors for `item_id`, optionally filtered by `active_mask`.
     #[pyo3(signature = (item_id, k, active_mask = None))]
     pub fn similar_items<'py>(
         &self,
@@ -279,14 +234,13 @@ impl PyCoVisitationModel {
         k: usize,
         active_mask: Option<PyReadonlyArray1<'py, bool>>,
     ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
-        let mask = validate_active_mask(active_mask.as_ref(), self.inner.n_items())?;
+        let mask = check_mask(active_mask.as_ref(), self.inner.n_items())?;
         let (ids, scores) = py
             .detach(|| self.inner.similar_items_masked(item_id, k, mask))
             .into_py_result()?;
         Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
     }
 
-    /// Return top-`n` co-visited neighbors for a batch of items, optionally filtered by `active_mask`.
     #[pyo3(signature = (item_ids, n, active_mask = None))]
     pub fn similar_items_batch<'py>(
         &self,
@@ -295,14 +249,13 @@ impl PyCoVisitationModel {
         n: usize,
         active_mask: Option<PyReadonlyArray1<'py, bool>>,
     ) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-        let mask = validate_active_mask(active_mask.as_ref(), self.inner.n_items())?;
-        let batch = py
+        let mask = check_mask(active_mask.as_ref(), self.inner.n_items())?;
+        let rows = py
             .detach(|| self.inner.similar_items_batch(&item_ids, n, mask))
             .into_py_result()?;
-        pack_pairs(py, batch, n)
+        pack_batch_top_k(py, rows, n)
     }
 
-    /// Score an explicit list of candidate item IDs using the exact `recommend_items` weighting.
     #[pyo3(signature = (history, candidate_ids, history_times = None, history_events = None))]
     pub fn score_candidates<'py>(
         &self,
@@ -312,7 +265,7 @@ impl PyCoVisitationModel {
         history_times: Option<Vec<f64>>,
         history_events: Option<Vec<u8>>,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
-        validate_history_alignment(history.len(), history_times.as_deref(), history_events.as_deref())?;
+        check_history_meta(history.len(), history_times.as_deref(), history_events.as_deref())?;
         let scores = py
             .detach(|| {
                 self.inner.score_candidates(
@@ -326,7 +279,6 @@ impl PyCoVisitationModel {
         Ok(scores.into_pyarray(py))
     }
 
-    /// Explain the predicted score for `item_id` given `history` and optional prior provenance.
     #[pyo3(signature = (
         history,
         item_id,
@@ -353,17 +305,16 @@ impl PyCoVisitationModel {
                 "item_id ({item_id}) out of bounds for n_items={n_items}"
             )));
         }
-        validate_history_alignment(history.len(), history_times.as_deref(), history_events.as_deref())?;
+        check_history_meta(history.len(), history_times.as_deref(), history_events.as_deref())?;
         if let Some(p) = prior
             && p.inner.n_items() != n_items
         {
             return Err(PyValueError::new_err(format!(
-                "prior.n_items ({}) must match model n_items ({n_items})",
+                "prior.n_items ({}) != model n_items ({n_items})",
                 p.inner.n_items()
             )));
         }
-        let (h_ids, h_vals) =
-            self.compute_history_weights(&history, history_times.as_deref(), history_events.as_deref());
+        let (h_ids, h_vals) = self.weighted_history(&history, history_times.as_deref(), history_events.as_deref());
         let (indptr, indices, data) = self.inner.csr();
         let prior_ref = prior.map(|p| &p.inner);
         let exp = py
@@ -385,7 +336,6 @@ impl PyCoVisitationModel {
         format_score_explanation(exp, prior, 0.0)
     }
 
-    /// Export underlying sparse top-K CSR arrays `(indptr, indices, data, n_items)`.
     pub fn csr<'py>(
         &self,
         py: Python<'py>,
@@ -404,66 +354,51 @@ impl PyCoVisitationModel {
         )
     }
 
-    /// Number of items in the catalog.
     pub fn n_items(&self) -> usize {
         self.inner.n_items()
     }
 
-    /// Number of stored non-zero co-visitation edges.
     pub fn nnz(&self) -> usize {
         self.inner.nnz()
     }
 
-    /// Serialize model state to a UTF-8 JSON string.
     pub fn to_json_str(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize CoVisitationModel: {e}")))
+            .map_err(|e| PyValueError::new_err(format!("failed to encode CoVisitationModel: {e}")))
     }
 
-    /// Deserialize model state from a JSON string.
     #[staticmethod]
     pub fn from_json_str(s: &str) -> PyResult<Self> {
         let val: serde_json::Value = serde_json::from_str(s)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
-        decode_model_value(val)
+            .map_err(|e| PyValueError::new_err(format!("failed to decode CoVisitationModel: {e}")))?;
+        load_model_json(val)
     }
 
-    /// Pickle state getter.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = serde_json::to_vec(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize CoVisitationModel: {e}")))?;
-        Ok(PyBytes::new(py, &bytes))
+        let raw = serde_json::to_vec(&self.inner)
+            .map_err(|e| PyValueError::new_err(format!("failed to encode CoVisitationModel: {e}")))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
-    /// Pickle state setter.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
-        let val: serde_json::Value = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
-        let decoded = decode_model_value(val)?;
-        self.inner = decoded.inner;
-        self.recency_half_life = decoded.recency_half_life;
-        self.event_weights = decoded.event_weights;
+        let decoded = Self::_from_bytes(state)?;
+        *self = decoded;
         Ok(())
     }
 
-    /// Pickle reconstruction helper.
     #[staticmethod]
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
         let val: serde_json::Value = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize CoVisitationModel: {e}")))?;
-        decode_model_value(val)
+            .map_err(|e| PyValueError::new_err(format!("failed to decode CoVisitationModel: {e}")))?;
+        load_model_json(val)
     }
 
-    /// Pickle reduction hook.
     pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
-        let cls = py.get_type::<Self>();
-        let loader = cls.getattr("_from_bytes")?.unbind();
-        let state = self.__getstate__(py)?;
-        Ok((loader, (state,)))
+        let loader = py.get_type::<Self>().getattr("_from_bytes")?.unbind();
+        Ok((loader, (self.__getstate__(py)?,)))
     }
 }
 
-/// Fit a pure-Rust multi-event time-decayed Co-Visitation model.
 #[pyfunction]
 #[pyo3(signature = (
     session_items,
@@ -481,6 +416,7 @@ impl PyCoVisitationModel {
     symmetric = false,
     event_weights = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn covisit_fit_model(
     py: Python<'_>,
     session_items: Vec<Vec<usize>>,
@@ -507,7 +443,7 @@ pub fn covisit_fit_model(
             )));
         }
     };
-    let mut cfg = CoVisitation::new()
+    let mut builder = CoVisitation::new()
         .max_time_gap(max_time_gap)
         .time_decay(decay)
         .time_decay_tau(time_decay_tau)
@@ -518,11 +454,11 @@ pub fn covisit_fit_model(
         .max_session_len(max_session_len)
         .symmetric(symmetric);
     if let Some(ew) = event_weights {
-        cfg = cfg.event_weights(ew);
+        builder = builder.event_weights(ew);
     }
     let inner = py
         .detach(|| {
-            cfg.fit(
+            builder.fit(
                 &session_items,
                 session_times.as_deref(),
                 session_events.as_deref(),
@@ -533,6 +469,6 @@ pub fn covisit_fit_model(
     Ok(PyCoVisitationModel {
         inner,
         recency_half_life,
-        event_weights: cfg.event_weights,
+        event_weights: builder.event_weights,
     })
 }

@@ -1,38 +1,11 @@
-//! PyO3 bindings for the zero-dependency pure-Rust ONNX exporter (`rusket::onnx`).
-
-use std::path::Path;
-
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyIOError, PyValueError};
+use numpy::PyUntypedArrayMethods;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::onnx;
 
+use crate::common::{R1F32, R2F32, external_data_filename, opt_slice1, write_onnx_files};
 use crate::errors::{IntoPyResult, slice1, slice2};
 
-fn write_onnx_and_external(path: &str, model_bytes: &[u8], ext_bytes: &[u8]) -> PyResult<()> {
-    let model_path = Path::new(path);
-    if let Some(parent) = model_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| PyIOError::new_err(e.to_string()))?;
-    }
-    std::fs::write(model_path, model_bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
-    if !ext_bytes.is_empty() {
-        let data_path = format!("{path}.data");
-        std::fs::write(&data_path, ext_bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
-    }
-    Ok(())
-}
-
-fn external_name(path: &str) -> String {
-    let file_name = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model.onnx");
-    format!("{file_name}.data")
-}
-
-/// Export a matrix-factorization recommender (`ALS`, `BPR`, `SVD`, `NMF`, `LightGCN`, `LightFM`).
 #[pyfunction]
 #[pyo3(signature = (
     path,
@@ -43,27 +16,27 @@ fn external_name(path: &str) -> String {
     user_biases = None,
     item_biases = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn onnx_export_mf(
     py: Python<'_>,
     path: &str,
     model_type: &str,
-    user_factors: PyReadonlyArray2<'_, f32>,
-    item_factors: PyReadonlyArray2<'_, f32>,
+    user_factors: R2F32<'_>,
+    item_factors: R2F32<'_>,
     global_bias: Option<f32>,
-    user_biases: Option<PyReadonlyArray1<'_, f32>>,
-    item_biases: Option<PyReadonlyArray1<'_, f32>>,
+    user_biases: Option<R1F32<'_>>,
+    item_biases: Option<R1F32<'_>>,
 ) -> PyResult<()> {
-    let n_users = user_factors.shape()[0];
-    let factors = user_factors.shape()[1];
+    let (n_users, rank) = (user_factors.shape()[0], user_factors.shape()[1]);
     let n_items = item_factors.shape()[0];
-    if item_factors.shape()[1] != factors {
+    if item_factors.shape()[1] != rank {
         return Err(PyValueError::new_err("user_factors and item_factors rank mismatch"));
     }
     let uf = slice2(&user_factors, "user_factors")?;
     let itf = slice2(&item_factors, "item_factors")?;
-    let ub = user_biases.as_ref().map(|a| slice1(a, "user_biases")).transpose()?;
-    let ib = item_biases.as_ref().map(|a| slice1(a, "item_biases")).transpose()?;
-    let ext_loc = external_name(path);
+    let ub = opt_slice1(user_biases.as_ref(), "user_biases")?;
+    let ib = opt_slice1(item_biases.as_ref(), "item_biases")?;
+    let ext_name = external_data_filename(path);
     let (model, ext) = py
         .detach(|| {
             onnx::export_mf_onnx(
@@ -72,25 +45,19 @@ pub fn onnx_export_mf(
                 itf,
                 n_users,
                 n_items,
-                factors,
+                rank,
                 global_bias,
                 ub,
                 ib,
-                Some(&ext_loc),
+                Some(&ext_name),
             )
         })
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a dense linear item-item recommender (`EASE`, `RP3Beta`, `ItemKNN`, `CoVisitation`).
 #[pyfunction]
-pub fn onnx_export_linear(
-    py: Python<'_>,
-    path: &str,
-    model_type: &str,
-    weights: PyReadonlyArray2<'_, f32>,
-) -> PyResult<()> {
+pub fn onnx_export_linear(py: Python<'_>, path: &str, model_type: &str, weights: R2F32<'_>) -> PyResult<()> {
     let n_items = weights.shape()[0];
     if weights.shape()[1] != n_items {
         return Err(PyValueError::new_err(
@@ -98,33 +65,30 @@ pub fn onnx_export_linear(
         ));
     }
     let w = slice2(&weights, "weights")?;
-    let ext_loc = external_name(path);
+    let ext_name = external_data_filename(path);
     let (model, ext) = py
-        .detach(|| onnx::export_linear_onnx(model_type, w, n_items, Some(&ext_loc)))
+        .detach(|| onnx::export_linear_onnx(model_type, w, n_items, Some(&ext_name)))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a low-rank zero-diagonal **ELSA** model.
 #[pyfunction]
-pub fn onnx_export_elsa(py: Python<'_>, path: &str, factors: PyReadonlyArray2<'_, f32>) -> PyResult<()> {
-    let n_items = factors.shape()[0];
-    let rank = factors.shape()[1];
+pub fn onnx_export_elsa(py: Python<'_>, path: &str, factors: R2F32<'_>) -> PyResult<()> {
+    let (n_items, rank) = (factors.shape()[0], factors.shape()[1]);
     let f = slice2(&factors, "factors")?;
     let (model, ext) = py
         .detach(|| onnx::export_elsa_onnx(f, n_items, rank))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a dense-materialized **SANSA** model.
 #[pyfunction]
 pub fn onnx_export_sansa(
     py: Python<'_>,
     path: &str,
-    w1: PyReadonlyArray2<'_, f32>,
-    w2: PyReadonlyArray2<'_, f32>,
-    diag_inv: PyReadonlyArray1<'_, f32>,
+    w1: R2F32<'_>,
+    w2: R2F32<'_>,
+    diag_inv: R1F32<'_>,
 ) -> PyResult<()> {
     let n_items = diag_inv.shape()[0];
     if w1.shape() != [n_items, n_items] {
@@ -136,23 +100,22 @@ pub fn onnx_export_sansa(
     let w1_s = slice2(&w1, "w1")?;
     let w2_s = slice2(&w2, "w2")?;
     let d_s = slice1(&diag_inv, "diag_inv")?;
-    let ext_loc = external_name(path);
+    let ext_name = external_data_filename(path);
     let (model, ext) = py
-        .detach(|| onnx::export_sansa_onnx(w1_s, w2_s, d_s, n_items, Some(&ext_loc)))
+        .detach(|| onnx::export_sansa_onnx(w1_s, w2_s, d_s, n_items, Some(&ext_name)))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a **GFCF** model.
 #[pyfunction]
 #[pyo3(signature = (path, item_norm, alpha, a_norm_dense = None, v_k = None))]
 pub fn onnx_export_gfcf(
     py: Python<'_>,
     path: &str,
-    item_norm: PyReadonlyArray1<'_, f32>,
+    item_norm: R1F32<'_>,
     alpha: f32,
-    a_norm_dense: Option<PyReadonlyArray2<'_, f32>>,
-    v_k: Option<PyReadonlyArray2<'_, f32>>,
+    a_norm_dense: Option<R2F32<'_>>,
+    v_k: Option<R2F32<'_>>,
 ) -> PyResult<()> {
     let n_items = item_norm.shape()[0];
     let d_s = slice1(&item_norm, "item_norm")?;
@@ -174,22 +137,15 @@ pub fn onnx_export_gfcf(
         }
         None => (None, 0),
     };
-    let ext_loc = external_name(path);
+    let ext_name = external_data_filename(path);
     let (model, ext) = py
-        .detach(|| onnx::export_gfcf_onnx(d_s, a_s, n_users, vk_s, n_factors, alpha, n_items, Some(&ext_loc)))
+        .detach(|| onnx::export_gfcf_onnx(d_s, a_s, n_users, vk_s, n_factors, alpha, n_items, Some(&ext_name)))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a **Factorization Machine (`FM`)** model.
 #[pyfunction]
-pub fn onnx_export_fm(
-    py: Python<'_>,
-    path: &str,
-    w0: f32,
-    w: PyReadonlyArray1<'_, f32>,
-    v: PyReadonlyArray2<'_, f32>,
-) -> PyResult<()> {
+pub fn onnx_export_fm(py: Python<'_>, path: &str, w0: f32, w: R1F32<'_>, v: R2F32<'_>) -> PyResult<()> {
     let n_features = w.shape()[0];
     if v.shape()[0] != n_features {
         return Err(PyValueError::new_err("v must have shape (n_features, k)"));
@@ -200,30 +156,26 @@ pub fn onnx_export_fm(
     let (model, ext) = py
         .detach(|| onnx::export_fm_onnx(w0, w_s, v_s, n_features, k))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export an **FPMC** model.
 #[pyfunction]
 pub fn onnx_export_fpmc(
     py: Python<'_>,
     path: &str,
-    v_ui: PyReadonlyArray2<'_, f32>,
-    v_iu: PyReadonlyArray2<'_, f32>,
-    v_il: PyReadonlyArray2<'_, f32>,
-    v_li: PyReadonlyArray2<'_, f32>,
+    v_ui: R2F32<'_>,
+    v_iu: R2F32<'_>,
+    v_il: R2F32<'_>,
+    v_li: R2F32<'_>,
 ) -> PyResult<()> {
-    let n_users = v_ui.shape()[0];
-    let factors = v_ui.shape()[1];
+    let (n_users, factors) = (v_ui.shape()[0], v_ui.shape()[1]);
     let n_items = v_iu.shape()[0];
-    if v_iu.shape() != [n_items, factors] {
-        return Err(PyValueError::new_err("v_iu must have shape (n_items, factors)"));
-    }
-    if v_il.shape() != [n_items, factors] {
-        return Err(PyValueError::new_err("v_il must have shape (n_items, factors)"));
-    }
-    if v_li.shape() != [n_items, factors] {
-        return Err(PyValueError::new_err("v_li must have shape (n_items, factors)"));
+    for (arr, name) in [(&v_iu, "v_iu"), (&v_il, "v_il"), (&v_li, "v_li")] {
+        if arr.shape() != [n_items, factors] {
+            return Err(PyValueError::new_err(format!(
+                "{name} must have shape (n_items, factors)"
+            )));
+        }
     }
     let vui_s = slice2(&v_ui, "v_ui")?;
     let viu_s = slice2(&v_iu, "v_iu")?;
@@ -232,23 +184,16 @@ pub fn onnx_export_fpmc(
     let (model, ext) = py
         .detach(|| onnx::export_fpmc_onnx(vui_s, viu_s, vil_s, vli_s, n_users, n_items, factors))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }
 
-/// Export a **PCA / IncrementalPCA** transform.
 #[pyfunction]
-pub fn onnx_export_pca(
-    py: Python<'_>,
-    path: &str,
-    mean: PyReadonlyArray1<'_, f32>,
-    components: PyReadonlyArray2<'_, f32>,
-) -> PyResult<()> {
-    let n_components = components.shape()[0];
-    let n_features = components.shape()[1];
+pub fn onnx_export_pca(py: Python<'_>, path: &str, mean: R1F32<'_>, components: R2F32<'_>) -> PyResult<()> {
+    let (n_components, n_features) = (components.shape()[0], components.shape()[1]);
     let m_s = slice1(&mean, "mean")?;
     let c_s = slice2(&components, "components")?;
     let (model, ext) = py
         .detach(|| onnx::export_pca_onnx(m_s, c_s, n_components, n_features))
         .into_py_result()?;
-    write_onnx_and_external(path, &model, &ext)
+    write_onnx_files(path, &model, &ext)
 }

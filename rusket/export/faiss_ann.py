@@ -7,22 +7,25 @@ which uses a native Rust random-projection forest.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import numpy as np
 
 
-def _import_faiss() -> Any:
-    import importlib
-
+def _require_faiss() -> Any:
     try:
         return importlib.import_module("faiss")
-    except ImportError as e:
+    except ImportError as exc:
         raise ImportError(
-            "FAISS is required for this feature. Install it via:\n"
-            "  pip install faiss-cpu    # CPU-only\n"
-            "  pip install faiss-gpu    # GPU-accelerated"
-        ) from e
+            "FAISS is required for this feature. Install it via `pip install faiss-cpu` or `faiss-gpu`."
+        ) from exc
+
+
+def _unit_rows(arr: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    safe = np.where(norms == 0.0, 1.0, norms)
+    return np.ascontiguousarray(arr / safe, dtype=np.float32)
 
 
 class FAISSIndex:
@@ -75,13 +78,6 @@ class FAISSIndex:
         self._index: Any = None
         self._dim: int = 0
 
-    @staticmethod
-    def _l2_normalize(arr: np.ndarray) -> np.ndarray:
-        """Return a float32 C-contiguous copy with unit-norm rows."""
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        norms = np.where(norms == 0.0, 1.0, norms)
-        return np.ascontiguousarray(arr / norms, dtype=np.float32)
-
     def build(self, factors: np.ndarray) -> FAISSIndex:
         """Build the FAISS index from a factor matrix.
 
@@ -94,39 +90,35 @@ class FAISSIndex:
         -------
         self
         """
-        faiss = _import_faiss()
-        factors = np.ascontiguousarray(factors, dtype=np.float32)
+        faiss = _require_faiss()
+        mat = np.ascontiguousarray(factors, dtype=np.float32)
         if self.normalize:
-            factors = self._l2_normalize(factors)
-        n, d = factors.shape
-        self._dim = d
+            mat = _unit_rows(mat)
+        n_rows, dim = mat.shape
+        self._dim = dim
 
         if self.index_type == "flat":
-            self._index = faiss.IndexFlatIP(d)
+            idx = faiss.IndexFlatIP(dim)
         elif self.index_type == "hnsw":
-            self._index = faiss.IndexHNSWFlat(d, self.hnsw_m, faiss.METRIC_INNER_PRODUCT)
-            self._index.hnsw.efConstruction = self.hnsw_ef_construction
-            self._index.hnsw.efSearch = self.hnsw_ef_search
-        elif self.index_type == "ivfflat":
-            nlist = min(self.nlist, n // 2) if n > 1 else 1
-            quantizer = faiss.IndexFlatIP(d)
-            self._index = faiss.IndexIVFFlat(quantizer, d, nlist, faiss.METRIC_INNER_PRODUCT)
-            self._index.nprobe = self.nprobe
-            self._index.train(factors)
-        elif self.index_type == "ivfpq":
-            nlist = min(self.nlist, n // 2) if n > 1 else 1
-            pq_m = min(self.pq_m, d)
-            quantizer = faiss.IndexFlatIP(d)
-            self._index = faiss.IndexIVFPQ(quantizer, d, nlist, pq_m, 8, faiss.METRIC_INNER_PRODUCT)
-            self._index.nprobe = self.nprobe
-            self._index.train(factors)
+            idx = faiss.IndexHNSWFlat(dim, self.hnsw_m, faiss.METRIC_INNER_PRODUCT)
+            idx.hnsw.efConstruction = self.hnsw_ef_construction
+            idx.hnsw.efSearch = self.hnsw_ef_search
+        elif self.index_type in ("ivfflat", "ivfpq"):
+            cells = min(self.nlist, n_rows // 2) if n_rows > 1 else 1
+            quantizer = faiss.IndexFlatIP(dim)
+            if self.index_type == "ivfflat":
+                idx = faiss.IndexIVFFlat(quantizer, dim, cells, faiss.METRIC_INNER_PRODUCT)
+            else:
+                idx = faiss.IndexIVFPQ(quantizer, dim, cells, min(self.pq_m, dim), 8, faiss.METRIC_INNER_PRODUCT)
+            idx.nprobe = self.nprobe
+            idx.train(mat)
         else:
             raise ValueError(
                 f"Unknown index_type: '{self.index_type}'. Must be one of: 'flat', 'hnsw', 'ivfflat', 'ivfpq'."
             )
 
-        # Add (optionally L2-normalized) vectors for FAISS METRIC_INNER_PRODUCT
-        self._index.add(factors)
+        idx.add(mat)
+        self._index = idx
         return self
 
     def query(self, vectors: np.ndarray, k: int = 10) -> tuple[np.ndarray, np.ndarray]:
@@ -148,21 +140,21 @@ class FAISSIndex:
         """
         if self._index is None:
             raise RuntimeError("Index not built. Call build() first.")
-        vectors = np.ascontiguousarray(vectors, dtype=np.float32)
-        if vectors.ndim == 1:
-            vectors = vectors.reshape(1, -1)
-        if vectors.ndim != 2:
-            raise ValueError(f"Expected 1D or 2D query array, got shape {vectors.shape}.")
-        if vectors.shape[1] != self._dim:
-            raise ValueError(f"Query dimension mismatch: expected {self._dim}, got {vectors.shape[1]}.")
+        q = np.ascontiguousarray(vectors, dtype=np.float32)
+        if q.ndim == 1:
+            q = q.reshape(1, -1)
+        if q.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D query array, got shape {q.shape}.")
+        if q.shape[1] != self._dim:
+            raise ValueError(f"Query dimension mismatch: expected {self._dim}, got {q.shape[1]}.")
         if self.normalize:
-            vectors = self._l2_normalize(vectors)
-        scores, ids = self._index.search(vectors, k)
+            q = _unit_rows(q)
+        scores, ids = self._index.search(q, k)
         return ids.astype(np.int32), scores.astype(np.float32)
 
     def save(self, path: str) -> None:
         """Save the index to disk."""
-        faiss = _import_faiss()
+        faiss = _require_faiss()
         if self._index is None:
             raise RuntimeError("Index not built. Call build() first.")
         faiss.write_index(self._index, path)
@@ -170,11 +162,11 @@ class FAISSIndex:
     @classmethod
     def load(cls, path: str, *, normalize: bool = False) -> FAISSIndex:
         """Load a serialized FAISS index from disk."""
-        faiss = _import_faiss()
-        instance = cls(normalize=normalize)
-        instance._index = faiss.read_index(path)
-        instance._dim = instance._index.d
-        return instance
+        faiss = _require_faiss()
+        obj = cls(normalize=normalize)
+        obj._index = faiss.read_index(path)
+        obj._dim = obj._index.d
+        return obj
 
 
 def build_faiss_index(

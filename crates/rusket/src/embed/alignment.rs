@@ -1,14 +1,3 @@
-//! RLMRec/KAR-inspired closed-form weighted ridge embedding alignment.
-//!
-//! Solves the regularized multivariate linear projection
-//!
-//! $$\min_{W, b} \sum_{i} c_i \| E_i W + b - V_i \|_2^2 + \lambda \| W \|_F^2$$
-//!
-//! in `f64` precision using `faer` Cholesky (`LLT`) factorization, automatically
-//! selecting the primal normal equations (`d_in <= n_eff`) or the dual Gram
-//! formulation (`d_in > n_eff`). Also provides a NaN-safe cold/warm shrinkage
-//! blender ([`blend_embeddings`]).
-
 use faer::linalg::matmul::matmul;
 use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
 use faer::linalg::solvers::Solve;
@@ -17,14 +6,10 @@ use faer::{Accum, Mat, Side};
 use crate::embed::pca::default_par;
 use crate::error::{Error, Result};
 
-/// Builder for fitting a closed-form weighted ridge [`EmbeddingAlignerModel`].
 #[derive(Debug, Clone)]
 pub struct EmbeddingAligner {
-    /// Positive L2 ridge penalty `lambda` (default `1.0`).
     pub regularization: f64,
-    /// Whether to fit an unregularized intercept vector `bias` (default `true`).
     pub fit_intercept: bool,
-    /// Whether to rescale active sample weights to sum to `n_effective` (default `true`).
     pub normalize_weights: bool,
 }
 
@@ -39,36 +24,25 @@ impl Default for EmbeddingAligner {
 }
 
 impl EmbeddingAligner {
-    /// Create a new [`EmbeddingAligner`] with `regularization = 1.0`,
-    /// `fit_intercept = true`, and `normalize_weights = true`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the positive L2 regularization strength (`lambda`).
     pub fn regularization(mut self, regularization: f64) -> Self {
         self.regularization = regularization;
         self
     }
 
-    /// Enable or disable fitting an unregularized intercept (`bias`).
     pub fn fit_intercept(mut self, fit_intercept: bool) -> Self {
         self.fit_intercept = fit_intercept;
         self
     }
 
-    /// Enable or disable scaling active sample weights so their sum equals `n_effective`.
     pub fn normalize_weights(mut self, normalize_weights: bool) -> Self {
         self.normalize_weights = normalize_weights;
         self
     }
 
-    /// Fit a weighted ridge projection from row-major `source` `(n_samples, d_in)`
-    /// to row-major `target` `(n_samples, d_out)`.
-    ///
-    /// When `weights` is provided, zero-weight rows are excluded from the regression
-    /// (`n_effective` is the count of rows with strictly positive weight), though
-    /// all input buffers are still validated for finiteness.
     pub fn fit(
         &self,
         source: &[f32],
@@ -84,65 +58,63 @@ impl EmbeddingAligner {
         if !self.regularization.is_finite() || self.regularization <= 0.0 {
             return Err(Error::InvalidParameter("regularization must be finite and > 0".into()));
         }
-        check_len(source.len(), n_samples, d_in, "source")?;
-        check_len(target.len(), n_samples, d_out, "target")?;
+        validate_flat_matrix(source, n_samples, d_in, "source")?;
+        validate_flat_matrix(target, n_samples, d_out, "target")?;
         d_in.checked_mul(d_out)
-            .ok_or_else(|| Error::CapacityExceeded("projection weight shape d_in * d_out overflows usize".into()))?;
-        check_all_finite(source, "source")?;
-        check_all_finite(target, "target")?;
+            .ok_or_else(|| Error::CapacityExceeded("projection shape d_in * d_out overflows".into()))?;
+        require_finite(source, "source")?;
+        require_finite(target, "target")?;
 
-        let active = collect_active_weights(weights, n_samples, self.normalize_weights)?;
+        let active = extract_active_rows(weights, n_samples, self.normalize_weights)?;
         let n_effective = active.len();
 
-        let (e_mean, v_mean) = if self.fit_intercept {
-            compute_weighted_means(source, target, d_in, d_out, &active)?
+        let (src_mean, tgt_mean) = if self.fit_intercept {
+            weighted_column_means(source, target, d_in, d_out, &active)?
         } else {
             (vec![0.0f64; d_in], vec![0.0f64; d_out])
         };
 
-        let x_mat = Mat::<f64>::from_fn(n_effective, d_in, |i, j| {
-            let (src_idx, c_i) = active[i];
-            c_i.sqrt() * (source[src_idx * d_in + j] as f64 - e_mean[j])
+        let x = Mat::<f64>::from_fn(n_effective, d_in, |i, j| {
+            let (row, w) = active[i];
+            w.sqrt() * (source[row * d_in + j] as f64 - src_mean[j])
         });
-        let y_mat = Mat::<f64>::from_fn(n_effective, d_out, |i, k| {
-            let (src_idx, c_i) = active[i];
-            c_i.sqrt() * (target[src_idx * d_out + k] as f64 - v_mean[k])
+        let y = Mat::<f64>::from_fn(n_effective, d_out, |i, k| {
+            let (row, w) = active[i];
+            w.sqrt() * (target[row * d_out + k] as f64 - tgt_mean[k])
         });
 
-        let w_mat = solve_ridge_f64(x_mat, y_mat, self.regularization)?;
+        let w_mat = ridge_solve(x, y, self.regularization)?;
 
-        let mut model_weights = Vec::with_capacity(d_in * d_out);
+        let mut flat_w = Vec::with_capacity(d_in * d_out);
         for j in 0..d_in {
             for k in 0..d_out {
-                let w_f64 = w_mat[(j, k)];
-                let w_f32 = w_f64 as f32;
-                if !w_f64.is_finite() || !w_f32.is_finite() {
-                    return Err(Error::NumericalFailure(format!(
-                        "fitted weight at ({j}, {k}) is non-finite"
-                    )));
+                let v = w_mat[(j, k)];
+                let vf = v as f32;
+                if !v.is_finite() || !vf.is_finite() {
+                    return Err(Error::NumericalFailure(format!("non-finite weight at ({j}, {k})")));
                 }
-                model_weights.push(w_f32);
+                flat_w.push(vf);
             }
         }
 
         let mut bias = vec![0.0f32; d_out];
         if self.fit_intercept {
-            for (k, b_out) in bias.iter_mut().enumerate() {
-                let mut proj_mean = 0.0f64;
-                for (j, &em) in e_mean.iter().enumerate() {
-                    proj_mean += em * w_mat[(j, k)];
+            for (k, slot) in bias.iter_mut().enumerate() {
+                let shifted = tgt_mean[k]
+                    - src_mean
+                        .iter()
+                        .enumerate()
+                        .fold(0.0f64, |acc, (j, &m)| acc + m * w_mat[(j, k)]);
+                let bf = shifted as f32;
+                if !shifted.is_finite() || !bf.is_finite() {
+                    return Err(Error::NumericalFailure(format!("non-finite bias at index {k}")));
                 }
-                let b_f64 = v_mean[k] - proj_mean;
-                let b_f32 = b_f64 as f32;
-                if !b_f64.is_finite() || !b_f32.is_finite() {
-                    return Err(Error::NumericalFailure(format!("fitted bias at {k} is non-finite")));
-                }
-                *b_out = b_f32;
+                *slot = bf;
             }
         }
 
         Ok(EmbeddingAlignerModel {
-            weights: model_weights,
+            weights: flat_w,
             bias,
             d_in,
             d_out,
@@ -153,10 +125,9 @@ impl EmbeddingAligner {
     }
 }
 
-/// Fitted closed-form weighted ridge embedding alignment model.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "EmbeddingAlignerModelRaw"))]
+#[cfg_attr(feature = "serde", serde(try_from = "EmbeddingAlignerModelSerde"))]
 pub struct EmbeddingAlignerModel {
     weights: Vec<f32>,
     bias: Vec<f32>,
@@ -169,7 +140,7 @@ pub struct EmbeddingAlignerModel {
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-struct EmbeddingAlignerModelRaw {
+struct EmbeddingAlignerModelSerde {
     weights: Vec<f32>,
     bias: Vec<f32>,
     d_in: usize,
@@ -180,11 +151,11 @@ struct EmbeddingAlignerModelRaw {
 }
 
 #[cfg(feature = "serde")]
-impl TryFrom<EmbeddingAlignerModelRaw> for EmbeddingAlignerModel {
+impl TryFrom<EmbeddingAlignerModelSerde> for EmbeddingAlignerModel {
     type Error = String;
 
-    fn try_from(raw: EmbeddingAlignerModelRaw) -> std::result::Result<Self, Self::Error> {
-        let model = Self {
+    fn try_from(raw: EmbeddingAlignerModelSerde) -> std::result::Result<Self, Self::Error> {
+        let m = Self {
             weights: raw.weights,
             bias: raw.bias,
             d_in: raw.d_in,
@@ -193,65 +164,51 @@ impl TryFrom<EmbeddingAlignerModelRaw> for EmbeddingAlignerModel {
             regularization: raw.regularization,
             n_effective: raw.n_effective,
         };
-        model.validate()?;
-        Ok(model)
+        m.validate()?;
+        Ok(m)
     }
 }
 
 impl EmbeddingAlignerModel {
-    /// Validate model dimensions, buffer lengths, finiteness, and regularization.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.d_in == 0 || self.d_out == 0 {
-            return Err("EmbeddingAlignerModel d_in and d_out must be > 0".into());
+            return Err("EmbeddingAlignerModel dimensions must be > 0".into());
         }
-        let expected_w = self
+        let w_len = self
             .d_in
             .checked_mul(self.d_out)
             .ok_or("EmbeddingAlignerModel weights size overflow")?;
-        if self.weights.len() != expected_w {
-            return Err(format!(
-                "EmbeddingAlignerModel weights len {} != d_in*d_out ({expected_w})",
-                self.weights.len()
-            ));
+        if self.weights.len() != w_len {
+            return Err(format!("weights len {} != {w_len}", self.weights.len()));
         }
         if self.bias.len() != self.d_out {
-            return Err(format!(
-                "EmbeddingAlignerModel bias len {} != d_out ({})",
-                self.bias.len(),
-                self.d_out
-            ));
+            return Err(format!("bias len {} != {}", self.bias.len(), self.d_out));
         }
         if !self.regularization.is_finite() || self.regularization <= 0.0 {
-            return Err("EmbeddingAlignerModel regularization must be finite and > 0".into());
+            return Err("regularization must be finite and > 0".into());
         }
-        if !self.weights.iter().all(|v| v.is_finite()) {
-            return Err("EmbeddingAlignerModel weights must all be finite".into());
-        }
-        if !self.bias.iter().all(|v| v.is_finite()) {
-            return Err("EmbeddingAlignerModel bias must all be finite".into());
+        if self.weights.iter().any(|v| !v.is_finite()) || self.bias.iter().any(|v| !v.is_finite()) {
+            return Err("model parameters must be finite".into());
         }
         Ok(())
     }
 
-    /// Project row-major `embeddings` `(n_samples, d_in)` via `E @ W + b` in `f64`,
-    /// returning row-major `f32` outputs of shape `(n_samples, d_out)`.
     pub fn transform(&self, embeddings: &[f32], n_samples: usize) -> Result<Vec<f32>> {
         self.validate().map_err(Error::InvalidModel)?;
-        check_len(embeddings.len(), n_samples, self.d_in, "embeddings")?;
+        validate_flat_matrix(embeddings, n_samples, self.d_in, "embeddings")?;
         let out_len = n_samples
             .checked_mul(self.d_out)
-            .ok_or_else(|| Error::CapacityExceeded("output shape n_samples * d_out overflows usize".into()))?;
-        check_all_finite(embeddings, "embeddings")?;
-
+            .ok_or_else(|| Error::CapacityExceeded("output shape overflow".into()))?;
+        require_finite(embeddings, "embeddings")?;
         if n_samples == 0 {
             return Ok(Vec::new());
         }
 
         let e_mat = Mat::<f64>::from_fn(n_samples, self.d_in, |i, j| embeddings[i * self.d_in + j] as f64);
         let w_mat = Mat::<f64>::from_fn(self.d_in, self.d_out, |j, k| self.weights[j * self.d_out + k] as f64);
-        let mut out_mat = Mat::<f64>::zeros(n_samples, self.d_out);
+        let mut prod = Mat::<f64>::zeros(n_samples, self.d_out);
         matmul(
-            out_mat.as_mut(),
+            prod.as_mut(),
             Accum::Replace,
             e_mat.as_ref(),
             w_mat.as_ref(),
@@ -262,64 +219,49 @@ impl EmbeddingAlignerModel {
         let mut out = Vec::with_capacity(out_len);
         for i in 0..n_samples {
             for k in 0..self.d_out {
-                let val_f64 = out_mat[(i, k)] + self.bias[k] as f64;
-                let val_f32 = val_f64 as f32;
-                if !val_f64.is_finite() || !val_f32.is_finite() {
+                let v = prod[(i, k)] + self.bias[k] as f64;
+                let vf = v as f32;
+                if !v.is_finite() || !vf.is_finite() {
                     return Err(Error::NumericalFailure(format!(
-                        "transformed embedding at ({i}, {k}) is non-finite"
+                        "non-finite transformed value at ({i}, {k})"
                     )));
                 }
-                out.push(val_f32);
+                out.push(vf);
             }
         }
         Ok(out)
     }
 
-    /// Return the input embedding dimensionality.
     pub fn d_in(&self) -> usize {
         self.d_in
     }
 
-    /// Return the output embedding dimensionality.
     pub fn d_out(&self) -> usize {
         self.d_out
     }
 
-    /// Return the row-major projection matrix `W` of shape `(d_in, d_out)`.
     pub fn weights(&self) -> &[f32] {
         &self.weights
     }
 
-    /// Return the intercept vector `b` of length `d_out`.
     pub fn bias(&self) -> &[f32] {
         &self.bias
     }
 
-    /// Return whether an intercept term was fitted.
     pub fn fit_intercept(&self) -> bool {
         self.fit_intercept
     }
 
-    /// Return the L2 regularization strength used during fitting.
     pub fn regularization(&self) -> f64 {
         self.regularization
     }
 
-    /// Return the number of samples with strictly positive weight used during fitting.
     pub fn n_effective(&self) -> usize {
         self.n_effective
     }
 }
 
-/// Blend projected (content/LLM) embeddings with observed (collaborative) embeddings
-/// using empirical-Bayes shrinkage:
-///
-/// `alpha = count / (count + prior_strength)`
-/// `blended = alpha * observed + (1 - alpha) * projected`.
-///
-/// Rows with `interaction_counts[i] == 0.0` copy `projected[i]` directly without
-/// reading `observed[i]`, so missing observed rows containing `NaN` or `Inf` are
-/// safely ignored.
+// Cold rows (interaction_counts[i] == 0.0) bypass reading `observed` so NaN/Inf placeholders are safe.
 pub fn blend_embeddings(
     projected: &[f32],
     observed: &[f32],
@@ -331,15 +273,15 @@ pub fn blend_embeddings(
     if !prior_strength.is_finite() || prior_strength < 0.0 {
         return Err(Error::InvalidParameter("prior_strength must be finite and >= 0".into()));
     }
-    check_len(projected.len(), n_items, dim, "projected")?;
-    check_len(observed.len(), n_items, dim, "observed")?;
+    validate_flat_matrix(projected, n_items, dim, "projected")?;
+    validate_flat_matrix(observed, n_items, dim, "observed")?;
     if interaction_counts.len() != n_items {
         return Err(Error::InvalidShape(format!(
-            "expected interaction_counts length {n_items}, got {}",
+            "interaction_counts length {} != {n_items}",
             interaction_counts.len()
         )));
     }
-    check_all_finite(projected, "projected")?;
+    require_finite(projected, "projected")?;
     for (i, &c) in interaction_counts.iter().enumerate() {
         if !c.is_finite() || c < 0.0 {
             return Err(Error::InvalidParameter(format!(
@@ -348,76 +290,72 @@ pub fn blend_embeddings(
         }
     }
 
-    let total_len = n_items * dim;
-    if total_len == 0 {
+    let total = n_items * dim;
+    if total == 0 {
         return Ok(Vec::new());
     }
 
-    let prior_f64 = prior_strength as f64;
-    let mut out = vec![0.0f32; total_len];
-    for (i, &count) in interaction_counts.iter().enumerate() {
-        let start = i * dim;
-        let end = start + dim;
-        let proj_row = &projected[start..end];
-        let obs_row = &observed[start..end];
-        let out_row = &mut out[start..end];
+    let prior = prior_strength as f64;
+    let mut out = vec![0.0f32; total];
+    for (i, &cnt) in interaction_counts.iter().enumerate() {
+        let range = i * dim..(i + 1) * dim;
+        let p_row = &projected[range.clone()];
+        let o_row = &observed[range.clone()];
+        let dst = &mut out[range];
 
-        if count == 0.0 {
-            out_row.copy_from_slice(proj_row);
+        if cnt == 0.0 {
+            dst.copy_from_slice(p_row);
             continue;
         }
-
-        for (j, &ov) in obs_row.iter().enumerate() {
-            if !ov.is_finite() {
+        if let Some((j, _)) = o_row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(Error::NumericalFailure(format!(
+                "non-finite observed embedding at item {i}, dim {j}"
+            )));
+        }
+        if prior_strength == 0.0 {
+            dst.copy_from_slice(o_row);
+            continue;
+        }
+        let c = cnt as f64;
+        let denom = c + prior;
+        let w_obs = c / denom;
+        let w_proj = prior / denom;
+        for j in 0..dim {
+            let val = (w_obs * o_row[j] as f64 + w_proj * p_row[j] as f64) as f32;
+            if !val.is_finite() {
                 return Err(Error::NumericalFailure(format!(
-                    "observed embedding at item {i}, dim {j} is non-finite"
+                    "non-finite blended embedding at item {i}, dim {j}"
                 )));
             }
-        }
-
-        if prior_strength == 0.0 {
-            out_row.copy_from_slice(obs_row);
-        } else {
-            let n_f64 = count as f64;
-            let denom = n_f64 + prior_f64;
-            let alpha = n_f64 / denom;
-            let one_minus_alpha = prior_f64 / denom;
-            for j in 0..dim {
-                let blended = (alpha * obs_row[j] as f64 + one_minus_alpha * proj_row[j] as f64) as f32;
-                if !blended.is_finite() {
-                    return Err(Error::NumericalFailure(format!(
-                        "blended embedding at item {i}, dim {j} is non-finite"
-                    )));
-                }
-                out_row[j] = blended;
-            }
+            dst[j] = val;
         }
     }
     Ok(out)
 }
 
-fn check_len(actual: usize, rows: usize, cols: usize, name: &str) -> Result<()> {
+fn validate_flat_matrix(buf: &[f32], rows: usize, cols: usize, label: &str) -> Result<()> {
     let expected = rows
         .checked_mul(cols)
-        .ok_or_else(|| Error::CapacityExceeded(format!("{name} shape {rows} * {cols} overflows usize")))?;
-    if actual != expected {
+        .ok_or_else(|| Error::CapacityExceeded(format!("{label} shape ({rows}, {cols}) overflows")))?;
+    if buf.len() != expected {
         return Err(Error::InvalidShape(format!(
-            "expected {name} length {expected} ({rows} * {cols}), got {actual}"
+            "{label} length {} != {rows} * {cols}",
+            buf.len()
         )));
     }
     Ok(())
 }
 
-fn check_all_finite(values: &[f32], name: &str) -> Result<()> {
-    if let Some((idx, &val)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+fn require_finite(buf: &[f32], label: &str) -> Result<()> {
+    if let Some((idx, &v)) = buf.iter().enumerate().find(|(_, v)| !v.is_finite()) {
         return Err(Error::NumericalFailure(format!(
-            "{name} contains non-finite value {val} at index {idx}"
+            "{label} contains non-finite value {v} at index {idx}"
         )));
     }
     Ok(())
 }
 
-fn collect_active_weights(
+fn extract_active_rows(
     weights: Option<&[f32]>,
     n_samples: usize,
     normalize_weights: bool,
@@ -427,13 +365,12 @@ fn collect_active_weights(
     };
     if w.len() != n_samples {
         return Err(Error::InvalidShape(format!(
-            "expected weights length {n_samples}, got {}",
+            "weights length {} != {n_samples}",
             w.len()
         )));
     }
-
-    let mut active = Vec::new();
-    let mut sum_w = 0.0f64;
+    let mut active = Vec::with_capacity(n_samples);
+    let mut total = 0.0f64;
     for (i, &wi) in w.iter().enumerate() {
         if !wi.is_finite() || wi < 0.0 {
             return Err(Error::InvalidParameter(format!(
@@ -443,161 +380,133 @@ fn collect_active_weights(
         if wi > 0.0 {
             let wf = wi as f64;
             active.push((i, wf));
-            sum_w += wf;
+            total += wf;
         }
     }
-
-    let n_eff = active.len();
-    if n_eff == 0 {
+    if active.is_empty() {
         return Err(Error::InvalidParameter(
-            "at least one sample must have a strictly positive weight".into(),
+            "at least one sample must have strictly positive weight".into(),
         ));
     }
-    if !sum_w.is_finite() || sum_w == 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return Err(Error::NumericalFailure(
-            "sum of active sample weights must be finite and > 0".into(),
+            "sum of active weights must be finite and > 0".into(),
         ));
     }
-
     if normalize_weights {
-        let scale = n_eff as f64 / sum_w;
-        if !scale.is_finite() {
-            return Err(Error::NumericalFailure(
-                "weight normalization scale factor overflowed".into(),
-            ));
+        let factor = active.len() as f64 / total;
+        if !factor.is_finite() {
+            return Err(Error::NumericalFailure("weight normalization scale overflowed".into()));
         }
         for (_, wi) in &mut active {
-            *wi *= scale;
+            *wi *= factor;
             if !wi.is_finite() {
                 return Err(Error::NumericalFailure("normalized sample weight overflowed".into()));
             }
         }
     }
-
     Ok(active)
 }
 
-fn compute_weighted_means(
+fn weighted_column_means(
     source: &[f32],
     target: &[f32],
     d_in: usize,
     d_out: usize,
     active: &[(usize, f64)],
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    let mut e_mean = vec![0.0f64; d_in];
-    let mut v_mean = vec![0.0f64; d_out];
-    let mut total_w = 0.0f64;
+    let mut s_mean = vec![0.0f64; d_in];
+    let mut t_mean = vec![0.0f64; d_out];
+    let mut sum_w = 0.0f64;
 
-    for &(src_idx, c_i) in active {
-        total_w += c_i;
-        let e_row = &source[src_idx * d_in..(src_idx + 1) * d_in];
-        for (m, &val) in e_mean.iter_mut().zip(e_row) {
-            *m += c_i * val as f64;
+    for &(row, w) in active {
+        sum_w += w;
+        for (m, &v) in s_mean.iter_mut().zip(&source[row * d_in..(row + 1) * d_in]) {
+            *m += w * v as f64;
         }
-        let v_row = &target[src_idx * d_out..(src_idx + 1) * d_out];
-        for (m, &val) in v_mean.iter_mut().zip(v_row) {
-            *m += c_i * val as f64;
+        for (m, &v) in t_mean.iter_mut().zip(&target[row * d_out..(row + 1) * d_out]) {
+            *m += w * v as f64;
         }
     }
-
-    if !total_w.is_finite() || total_w <= 0.0 {
+    if !sum_w.is_finite() || sum_w <= 0.0 {
         return Err(Error::NumericalFailure(
             "total active weight must be finite and > 0".into(),
         ));
     }
-    let inv_w = 1.0 / total_w;
-    for m in &mut e_mean {
-        *m *= inv_w;
+    let inv = 1.0 / sum_w;
+    for m in &mut s_mean {
+        *m *= inv;
         if !m.is_finite() {
-            return Err(Error::NumericalFailure("source weighted mean is non-finite".into()));
+            return Err(Error::NumericalFailure("non-finite source weighted mean".into()));
         }
     }
-    for m in &mut v_mean {
-        *m *= inv_w;
+    for m in &mut t_mean {
+        *m *= inv;
         if !m.is_finite() {
-            return Err(Error::NumericalFailure("target weighted mean is non-finite".into()));
+            return Err(Error::NumericalFailure("non-finite target weighted mean".into()));
         }
     }
-    Ok((e_mean, v_mean))
+    Ok((s_mean, t_mean))
 }
 
-fn solve_ridge_f64(x_mat: Mat<f64>, y_mat: Mat<f64>, regularization: f64) -> Result<Mat<f64>> {
-    let n_eff = x_mat.nrows();
-    let d_in = x_mat.ncols();
-    let d_out = y_mat.ncols();
+fn ridge_solve(x: Mat<f64>, y: Mat<f64>, lambda: f64) -> Result<Mat<f64>> {
+    let (n_eff, d_in, d_out) = (x.nrows(), x.ncols(), y.ncols());
     let par = default_par();
 
     if d_in <= n_eff {
-        // Primal formulation: (X^T X + lambda * I) W = X^T Y
-        let mut gram = Mat::<f64>::zeros(d_in, d_in);
+        let mut normal = Mat::<f64>::zeros(d_in, d_in);
         tri_matmul(
-            gram.as_mut(),
+            normal.as_mut(),
             BlockStructure::TriangularLower,
             Accum::Replace,
-            x_mat.transpose(),
+            x.transpose(),
             BlockStructure::Rectangular,
-            x_mat.as_ref(),
+            x.as_ref(),
             BlockStructure::Rectangular,
             1.0f64,
             par,
         );
         for j in 0..d_in {
-            gram[(j, j)] += regularization;
+            normal[(j, j)] += lambda;
         }
-
         let mut rhs = Mat::<f64>::zeros(d_in, d_out);
-        matmul(
-            rhs.as_mut(),
-            Accum::Replace,
-            x_mat.transpose(),
-            y_mat.as_ref(),
-            1.0f64,
-            par,
-        );
-
-        let chol = gram.llt(Side::Lower).map_err(|_| {
-            Error::NumericalFailure(
-                "primal ridge Cholesky factorization failed: normal matrix is not positive definite".into(),
-            )
-        })?;
-        chol.solve_in_place(&mut rhs);
+        matmul(rhs.as_mut(), Accum::Replace, x.transpose(), y.as_ref(), 1.0f64, par);
+        let factor = normal
+            .llt(Side::Lower)
+            .map_err(|_| Error::NumericalFailure("primal ridge Cholesky factorization failed".into()))?;
+        factor.solve_in_place(&mut rhs);
         Ok(rhs)
     } else {
-        // Dual formulation: (X X^T + lambda * I) A = Y, then W = X^T A
-        let mut kernel = Mat::<f64>::zeros(n_eff, n_eff);
+        let mut gram = Mat::<f64>::zeros(n_eff, n_eff);
         tri_matmul(
-            kernel.as_mut(),
+            gram.as_mut(),
             BlockStructure::TriangularLower,
             Accum::Replace,
-            x_mat.as_ref(),
+            x.as_ref(),
             BlockStructure::Rectangular,
-            x_mat.transpose(),
+            x.transpose(),
             BlockStructure::Rectangular,
             1.0f64,
             par,
         );
         for i in 0..n_eff {
-            kernel[(i, i)] += regularization;
+            gram[(i, i)] += lambda;
         }
-
-        let mut alpha = y_mat;
-        let chol = kernel.llt(Side::Lower).map_err(|_| {
-            Error::NumericalFailure(
-                "dual ridge Cholesky factorization failed: Gram matrix is not positive definite".into(),
-            )
-        })?;
-        chol.solve_in_place(&mut alpha);
-
-        let mut w_mat = Mat::<f64>::zeros(d_in, d_out);
+        let mut dual = y;
+        let factor = gram
+            .llt(Side::Lower)
+            .map_err(|_| Error::NumericalFailure("dual ridge Cholesky factorization failed".into()))?;
+        factor.solve_in_place(&mut dual);
+        let mut weights = Mat::<f64>::zeros(d_in, d_out);
         matmul(
-            w_mat.as_mut(),
+            weights.as_mut(),
             Accum::Replace,
-            x_mat.transpose(),
-            alpha.as_ref(),
+            x.transpose(),
+            dual.as_ref(),
             1.0f64,
             par,
         );
-        Ok(w_mat)
+        Ok(weights)
     }
 }
 

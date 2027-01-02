@@ -1,30 +1,27 @@
-//! Pure-Rust Incremental PCA (Ross et al. 2008 + Chan parallel variance update).
+use faer::Mat;
 
 use crate::embed::pca::{compute_mean, svd_flip};
 use crate::error::{Error, Result};
 
-/// Streaming Principal Component Analysis updated batch-by-batch.
 #[derive(Debug, Clone)]
 pub struct IncrementalPca {
     n_components: usize,
     n_features: usize,
     n_samples_seen: usize,
     mean: Vec<f32>,
-    components: Vec<f32>, // row-major (n_components, n_features)
+    components: Vec<f32>,
     singular_values: Vec<f32>,
     explained_variance: Vec<f32>,
     explained_variance_ratio: Vec<f32>,
-    m2: Vec<f64>, // per-feature sum of squared deviations (Chan's algorithm)
+    m2: Vec<f64>,
 }
 
 impl IncrementalPca {
-    /// Create a new [`IncrementalPca`] instance for `n_components` and `n_features`.
     pub fn new(n_components: usize, n_features: usize) -> Result<Self> {
-        if n_components == 0 {
-            return Err(Error::InvalidParameter("n_components must be >= 1".into()));
-        }
-        if n_features == 0 {
-            return Err(Error::InvalidParameter("n_features must be >= 1".into()));
+        if n_components == 0 || n_features == 0 {
+            return Err(Error::InvalidParameter(
+                "n_components and n_features must both be >= 1".into(),
+            ));
         }
         let k = n_components.min(n_features);
         Ok(Self {
@@ -40,22 +37,19 @@ impl IncrementalPca {
         })
     }
 
-    /// Incrementally update the PCA model with a row-major batch `(n_samples, n_features)`.
-    ///
-    /// Empty batches (`n_samples == 0`) are treated as a safe no-op.
     pub fn partial_fit(&mut self, data: &[f32], n_samples: usize, n_features: usize) -> Result<()> {
         if n_features != self.n_features {
             return Err(Error::InvalidShape(format!(
-                "batch has {n_features} features, expected {}",
+                "expected {} features, got {n_features}",
                 self.n_features
             )));
         }
         let expected = n_samples
             .checked_mul(n_features)
-            .ok_or_else(|| Error::CapacityExceeded("batch size overflows usize".into()))?;
+            .ok_or_else(|| Error::CapacityExceeded("batch dimensions overflow usize".into()))?;
         if data.len() != expected {
             return Err(Error::InvalidShape(format!(
-                "data length {} != {n_samples} * {n_features} ({expected})",
+                "data length {} != {n_samples} * {n_features}",
                 data.len()
             )));
         }
@@ -63,185 +57,161 @@ impl IncrementalPca {
             return Ok(());
         }
 
-        let mu_batch = compute_mean(data, n_samples, n_features);
-
-        // Batch sum of squared deviations per feature (for Chan's variance update).
-        let mut batch_m2 = vec![0.0f64; n_features];
+        let batch_mean = compute_mean(data, n_samples, n_features);
+        let mut batch_sse = vec![0.0f64; n_features];
         for row in data.chunks_exact(n_features) {
-            for f in 0..n_features {
-                let d = row[f] as f64 - mu_batch[f] as f64;
-                batch_m2[f] += d * d;
+            for j in 0..n_features {
+                let d = row[j] as f64 - batch_mean[j] as f64;
+                batch_sse[j] += d * d;
             }
         }
 
-        let had_previous = self.n_samples_seen > 0;
-        let mut mean_correction = vec![0.0f32; n_features];
+        let has_history = self.n_samples_seen > 0;
+        let mut correction = vec![0.0f32; n_features];
 
-        if !had_previous {
-            self.mean.copy_from_slice(&mu_batch);
-            self.m2 = batch_m2;
+        if !has_history {
+            self.mean.copy_from_slice(&batch_mean);
+            self.m2 = batch_sse;
             self.n_samples_seen = n_samples;
         } else {
-            let n_old = self.n_samples_seen as f64;
-            let n_new = n_samples as f64;
-            let n_total = n_old + n_new;
-            let w_old = n_old / n_total;
-            let w_new = n_new / n_total;
-            let corr_factor = (n_old * n_new) / n_total;
-            let corr_scale = corr_factor.sqrt() as f32;
-
-            for f in 0..n_features {
-                let delta = mu_batch[f] as f64 - self.mean[f] as f64;
-                self.mean[f] = (self.mean[f] as f64 * w_old + mu_batch[f] as f64 * w_new) as f32;
-                self.m2[f] += batch_m2[f] + delta * delta * corr_factor;
-                mean_correction[f] = corr_scale * (-delta as f32);
+            let n_prev = self.n_samples_seen as f64;
+            let n_cur = n_samples as f64;
+            let n_tot = n_prev + n_cur;
+            let cross = (n_prev * n_cur) / n_tot;
+            let scale = cross.sqrt();
+            for j in 0..n_features {
+                let diff = batch_mean[j] as f64 - self.mean[j] as f64;
+                self.mean[j] = ((self.mean[j] as f64 * n_prev + batch_mean[j] as f64 * n_cur) / n_tot) as f32;
+                self.m2[j] += batch_sse[j] + diff * diff * cross;
+                correction[j] = (-diff * scale) as f32;
             }
             self.n_samples_seen += n_samples;
         }
 
-        // Build augmented matrix M = [diag(S) * V^T; X_batch - mu_batch; mean_correction]
-        let prev_rows = if had_previous { self.n_components } else { 0 };
-        let corr_rows = if had_previous { 1 } else { 0 };
-        let total_rows = prev_rows + n_samples + corr_rows;
-        let mut m_mat = faer::Mat::<f32>::zeros(total_rows, n_features);
+        let extra_rows = if has_history { self.n_components + 1 } else { 0 };
+        let total_rows = extra_rows + n_samples;
+        let mut stacked = Mat::<f32>::zeros(total_rows, n_features);
 
-        let mut row_idx = 0;
-        if had_previous {
+        let mut cursor = 0usize;
+        if has_history {
             for c in 0..self.n_components {
-                let sv = self.singular_values[c];
-                let comp = &self.components[c * n_features..(c + 1) * n_features];
-                for f in 0..n_features {
-                    m_mat[(row_idx, f)] = sv * comp[f];
+                let s = self.singular_values[c];
+                let axis = &self.components[c * n_features..(c + 1) * n_features];
+                for j in 0..n_features {
+                    stacked[(cursor, j)] = s * axis[j];
                 }
-                row_idx += 1;
+                cursor += 1;
             }
         }
-        for r in 0..n_samples {
-            let src = &data[r * n_features..(r + 1) * n_features];
-            for f in 0..n_features {
-                m_mat[(row_idx, f)] = src[f] - mu_batch[f];
+        for row in data.chunks_exact(n_features) {
+            for j in 0..n_features {
+                stacked[(cursor, j)] = row[j] - batch_mean[j];
             }
-            row_idx += 1;
+            cursor += 1;
         }
-        if had_previous {
-            for f in 0..n_features {
-                m_mat[(row_idx, f)] = mean_correction[f];
+        if has_history {
+            for (j, &val) in correction.iter().enumerate() {
+                stacked[(cursor, j)] = val;
             }
         }
 
-        let svd = m_mat
+        let svd = stacked
             .thin_svd()
-            .map_err(|_| Error::NumericalFailure("IncrementalPca SVD failed to converge".into()))?;
-        let s_vec = svd.S().column_vector();
+            .map_err(|_| Error::NumericalFailure("IncrementalPca SVD failed".into()))?;
+        let s_col = svd.S().column_vector();
         let v_mat = svd.V();
 
-        let k_actual = self.n_components.min(total_rows).min(n_features);
+        let kept = self.n_components.min(total_rows).min(n_features);
         self.components.fill(0.0);
         self.singular_values.fill(0.0);
-        for c in 0..k_actual {
-            self.singular_values[c] = s_vec[c];
-            let dst = &mut self.components[c * n_features..(c + 1) * n_features];
-            for f in 0..n_features {
-                dst[f] = v_mat[(f, c)];
+        for c in 0..kept {
+            self.singular_values[c] = s_col[c];
+            let axis = &mut self.components[c * n_features..(c + 1) * n_features];
+            for j in 0..n_features {
+                axis[j] = v_mat[(j, c)];
             }
         }
         svd_flip(&mut self.components, n_features);
 
-        // Update explained variance and ratio using exact total variance from Chan's M2.
-        let dof = if self.n_samples_seen > 1 {
-            (self.n_samples_seen - 1) as f64
-        } else {
-            1.0
-        };
-        let total_var: f64 = self.m2.iter().sum::<f64>() / dof;
-        let inv_total = if total_var > 0.0 { 1.0 / total_var } else { 0.0 };
+        let dof = (self.n_samples_seen.saturating_sub(1)).max(1) as f64;
+        let total_var = self.m2.iter().sum::<f64>() / dof;
+        let inv_tot = if total_var > 0.0 { 1.0 / total_var } else { 0.0 };
         for c in 0..self.n_components {
             let sv = self.singular_values[c] as f64;
-            let ev = (sv * sv) / dof;
-            self.explained_variance[c] = ev as f32;
-            self.explained_variance_ratio[c] = (ev * inv_total) as f32;
+            let var = (sv * sv) / dof;
+            self.explained_variance[c] = var as f32;
+            self.explained_variance_ratio[c] = (var * inv_tot) as f32;
         }
-
         Ok(())
     }
 
-    /// Project a row-major `(n_samples, n_features)` matrix using the current components and mean.
     pub fn transform(&self, data: &[f32], n_samples: usize, n_features: usize) -> Result<Vec<f32>> {
         if n_features != self.n_features {
             return Err(Error::InvalidShape(format!(
-                "data has {n_features} features, expected {}",
+                "expected {} features, got {n_features}",
                 self.n_features
             )));
         }
         let expected = n_samples
             .checked_mul(n_features)
-            .ok_or_else(|| Error::CapacityExceeded("matrix size overflows usize".into()))?;
+            .ok_or_else(|| Error::CapacityExceeded("matrix dimensions overflow usize".into()))?;
         if data.len() != expected {
             return Err(Error::InvalidShape(format!(
-                "data length {} != {n_samples} * {n_features} ({expected})",
+                "data length {} != {n_samples} * {n_features}",
                 data.len()
             )));
         }
         let k = self.n_components;
         let mut out = vec![0.0f32; n_samples * k];
-        for r in 0..n_samples {
-            let row = &data[r * n_features..(r + 1) * n_features];
-            let out_row = &mut out[r * k..(r + 1) * k];
-            for (c, out_val) in out_row.iter_mut().enumerate().take(k) {
-                let comp = &self.components[c * n_features..(c + 1) * n_features];
-                let mut acc = 0.0f64;
-                for f in 0..n_features {
-                    acc += (row[f] as f64 - self.mean[f] as f64) * comp[f] as f64;
+        for (r, row) in data.chunks_exact(n_features).enumerate() {
+            let dst = &mut out[r * k..(r + 1) * k];
+            for (c, slot) in dst.iter_mut().enumerate() {
+                let axis = &self.components[c * n_features..(c + 1) * n_features];
+                let mut sum = 0.0f64;
+                for j in 0..n_features {
+                    sum += (row[j] as f64 - self.mean[j] as f64) * axis[j] as f64;
                 }
-                *out_val = acc as f32;
+                *slot = sum as f32;
             }
         }
         Ok(out)
     }
 
-    /// Number of retained principal components.
     #[inline]
     pub fn n_components(&self) -> usize {
         self.n_components
     }
 
-    /// Number of input features.
     #[inline]
     pub fn n_features(&self) -> usize {
         self.n_features
     }
 
-    /// Total number of samples observed across `partial_fit` calls.
     #[inline]
     pub fn n_samples_seen(&self) -> usize {
         self.n_samples_seen
     }
 
-    /// Running per-feature sample mean (`n_features`).
     #[inline]
     pub fn mean(&self) -> &[f32] {
         &self.mean
     }
 
-    /// Current principal axes in row-major `(n_components, n_features)` order.
     #[inline]
     pub fn components(&self) -> &[f32] {
         &self.components
     }
 
-    /// Singular values corresponding to each retained component.
     #[inline]
     pub fn singular_values(&self) -> &[f32] {
         &self.singular_values
     }
 
-    /// Variance explained by each retained component.
     #[inline]
     pub fn explained_variance(&self) -> &[f32] {
         &self.explained_variance
     }
 
-    /// Fraction of total variance explained by each retained component.
     #[inline]
     pub fn explained_variance_ratio(&self) -> &[f32] {
         &self.explained_variance_ratio

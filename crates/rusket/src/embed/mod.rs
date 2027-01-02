@@ -1,5 +1,3 @@
-//! Dimensionality reduction (PCA, Incremental PCA, PaCMAP) and approximate nearest neighbors.
-
 pub mod alignment;
 pub mod ann;
 pub mod incremental_pca;
@@ -9,7 +7,7 @@ pub mod pca;
 pub mod rq_kmeans;
 
 pub use alignment::{EmbeddingAligner, EmbeddingAlignerModel, blend_embeddings};
-pub use ann::{AnnIndex, AnnIndexState, AnnNode, DistanceMetric};
+pub use ann::{AnnIndex, AnnIndexState, AnnMetric, AnnNode, DistanceMetric};
 pub use incremental_pca::IncrementalPca;
 pub use nn_descent::{NnDescentResult, nn_descent_build};
 pub use pacmap::{PacmapConfig, pacmap_fit};

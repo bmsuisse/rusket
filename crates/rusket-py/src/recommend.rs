@@ -1,8 +1,4 @@
-//! PyO3 bindings for `rusket::recommend`.
-
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
-};
+use numpy::{IntoPyArray, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rusket::data::CsrView;
@@ -15,39 +11,28 @@ use rusket::recommend::{
     Als, AlsConfig, AlsModel, AlsSolver, Bpr, Ease, Fm, FmModel, LightGcn, Nmf, tfidf_cosine_dense,
 };
 
-use crate::errors::{IntoPyResult, slice1, slice2};
-use crate::knn_recommend::exclude_row_slice;
+use crate::common::{
+    Arr1F32, Arr2F32, R1Bool, R1F32, R1I32, R1I64, R2F32, RecAllTuple, RecTuple, SCORE_BUDGET_BYTES, exclude_row,
+    make_csr_view, opt_slice1,
+};
+use crate::errors::{IntoPyResult, reshape2, slice1, slice2};
 
-pub(crate) const SCORE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
-pub(crate) type Arr1I32<'py> = Bound<'py, PyArray1<i32>>;
-pub(crate) type Arr1F32<'py> = Bound<'py, PyArray1<f32>>;
-pub(crate) type Arr2F32<'py> = Bound<'py, PyArray2<f32>>;
-pub(crate) type RecTuple<'py> = PyResult<(Arr1I32<'py>, Arr1F32<'py>)>;
-pub(crate) type RecAllTuple<'py> = PyResult<(Arr1I32<'py>, Arr1I32<'py>, Arr1F32<'py>)>;
-pub(crate) type R1I64<'py> = PyReadonlyArray1<'py, i64>;
-pub(crate) type R1I32<'py> = PyReadonlyArray1<'py, i32>;
-pub(crate) type R1F32<'py> = PyReadonlyArray1<'py, f32>;
-pub(crate) type R1Bool<'py> = PyReadonlyArray1<'py, bool>;
-pub(crate) type R2F32<'py> = PyReadonlyArray2<'py, f32>;
-
-pub(crate) fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Arr2F32<'py>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+fn select_als_solver(use_cholesky: bool, use_eals: bool) -> AlsSolver {
+    if use_cholesky {
+        AlsSolver::Cholesky
+    } else if use_eals {
+        AlsSolver::Eals
+    } else {
+        AlsSolver::Cg
+    }
 }
 
-pub(crate) fn validate_factor_biases(
-    n_users: usize,
-    n_items: usize,
-    ub: Option<&[f32]>,
-    ib: Option<&[f32]>,
-) -> PyResult<()> {
+fn check_bias_lens(n_users: usize, n_items: usize, ub: Option<&[f32]>, ib: Option<&[f32]>) -> PyResult<()> {
     if let Some(u) = ub
         && u.len() != n_users
     {
         return Err(PyValueError::new_err(format!(
-            "user_biases length {} != n_users ({n_users})",
+            "user_biases length ({}) != n_users ({n_users})",
             u.len()
         )));
     }
@@ -55,7 +40,7 @@ pub(crate) fn validate_factor_biases(
         && i.len() != n_items
     {
         return Err(PyValueError::new_err(format!(
-            "item_biases length {} != n_items ({n_items})",
+            "item_biases length ({}) != n_items ({n_items})",
             i.len()
         )));
     }
@@ -63,7 +48,7 @@ pub(crate) fn validate_factor_biases(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn top_k_for_vector_masked(
+pub(crate) fn score_vector_masked(
     query: &[f32],
     item_factors: &[f32],
     n_items: usize,
@@ -77,7 +62,7 @@ pub(crate) fn top_k_for_vector_masked(
 ) -> rusket::Result<(Vec<i32>, Vec<f32>)> {
     if query.len() != k {
         return Err(rusket::Error::InvalidShape(format!(
-            "query len {} != factor dim {k}",
+            "query length ({}) != factor dim ({k})",
             query.len()
         )));
     }
@@ -86,7 +71,7 @@ pub(crate) fn top_k_for_vector_masked(
         .ok_or_else(|| rusket::Error::CapacityExceeded("item_factors size overflow".into()))?;
     if item_factors.len() != expected {
         return Err(rusket::Error::InvalidShape(format!(
-            "item_factors len {} != {n_items} * {k}",
+            "item_factors length ({}) != {n_items} * {k}",
             item_factors.len()
         )));
     }
@@ -94,7 +79,7 @@ pub(crate) fn top_k_for_vector_masked(
         && ib.len() != n_items
     {
         return Err(rusket::Error::InvalidShape(format!(
-            "item_biases len {} != n_items ({n_items})",
+            "item_biases length ({}) != n_items ({n_items})",
             ib.len()
         )));
     }
@@ -102,14 +87,14 @@ pub(crate) fn top_k_for_vector_masked(
         && mask.len() != n_items
     {
         return Err(rusket::Error::InvalidShape(format!(
-            "active_mask len {} != n_items ({n_items})",
+            "active_mask length ({}) != n_items ({n_items})",
             mask.len()
         )));
     }
     if top_n == 0 || n_items == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    if active_mask.is_none() {
+    let Some(mask) = active_mask else {
         return top_k_for_vector(
             query,
             item_factors,
@@ -121,59 +106,17 @@ pub(crate) fn top_k_for_vector_masked(
             exclude_ids,
             top_n,
         );
-    }
-    let base_bias = global_bias + user_bias;
+    };
+    let base = global_bias + user_bias;
     let mut scores = vec![f32::NEG_INFINITY; n_items];
-    for (i, slot) in scores.iter_mut().enumerate() {
-        if active_mask.is_some_and(|m| !m[i]) {
+    for (i, (&active, slot)) in mask.iter().zip(scores.iter_mut()).enumerate() {
+        if !active {
             continue;
         }
-        let mut s = base_bias + simd::dot(query, &item_factors[i * k..(i + 1) * k]);
-        if let Some(ib) = item_biases {
-            s += ib[i];
-        }
+        let s = base + simd::dot(query, &item_factors[i * k..(i + 1) * k]) + item_biases.map_or(0.0, |ib| ib[i]);
         *slot = s;
     }
-    Ok(top_k_from_scores_masked(&scores, top_n, exclude_ids, active_mask))
-}
-
-pub(crate) fn build_effective_users(
-    uf: &[f32],
-    yf: &[f32],
-    ip: &[i64],
-    ix: &[i32],
-    n_users: usize,
-    n_items: usize,
-    k: usize,
-) -> rusket::Result<Vec<f32>> {
-    let mut eff = uf.to_vec();
-    for u in 0..n_users {
-        let s = usize::try_from(ip[u])
-            .map_err(|_| rusket::Error::InvalidIndex(format!("negative interact_indptr[{u}]")))?;
-        let e = usize::try_from(ip[u + 1])
-            .map_err(|_| rusket::Error::InvalidIndex(format!("negative interact_indptr[{}]", u + 1)))?;
-        if s > e || e > ix.len() {
-            return Err(rusket::Error::InvalidShape(format!(
-                "invalid interact_indptr slice [{s}..{e}] for indices len {}",
-                ix.len()
-            )));
-        }
-        if s < e {
-            let hist = &ix[s..e];
-            let norm = 1.0 / (hist.len() as f32).sqrt();
-            let row = &mut eff[u * k..(u + 1) * k];
-            for &j_raw in hist {
-                if j_raw < 0 || (j_raw as usize) >= n_items {
-                    return Err(rusket::Error::InvalidIndex(format!(
-                        "interaction item index {j_raw} out of bounds for n_items={n_items}"
-                    )));
-                }
-                let j = j_raw as usize;
-                simd::axpy(norm, &yf[j * k..(j + 1) * k], row);
-            }
-        }
-    }
-    Ok(eff)
+    Ok(top_k_from_scores_masked(&scores, top_n, exclude_ids, Some(mask)))
 }
 
 #[pyfunction]
@@ -182,6 +125,7 @@ pub(crate) fn build_effective_users(
     seed, verbose, cg_iters=10, use_cholesky=false, anderson_m=0, use_eals=false,
     eals_iters=1, item_pop_weights=None, use_biases=false
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn als_fit_implicit<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -204,28 +148,14 @@ pub fn als_fit_implicit<'py>(
     use_biases: bool,
 ) -> PyResult<(Arr2F32<'py>, Arr2F32<'py>, f32, Arr1F32<'py>, Arr1F32<'py>)> {
     let _ = verbose;
-    let view = CsrView::new(
-        slice1(&indptr, "indptr")?,
-        slice1(&indices, "indices")?,
-        slice1(&data, "data")?,
-        n_users,
-        n_items,
-    )
-    .into_py_result()?;
-    let solver = if use_cholesky {
-        AlsSolver::Cholesky
-    } else if use_eals {
-        AlsSolver::Eals
-    } else {
-        AlsSolver::Cg
-    };
+    let view = make_csr_view(&indptr, &indices, &data, n_users, n_items)?;
     let mut builder = Als::new()
         .factors(factors)
         .regularization(regularization)
         .alpha(alpha)
         .iterations(iterations)
         .seed(seed)
-        .solver(solver)
+        .solver(select_als_solver(use_cholesky, use_eals))
         .cg_iters(cg_iters)
         .anderson_m(anderson_m)
         .eals_iters(eals_iters)
@@ -235,8 +165,8 @@ pub fn als_fit_implicit<'py>(
     }
     let m = py.detach(|| builder.fit(&view)).into_py_result()?;
     Ok((
-        mat2(py, m.user_factors, n_users, factors)?,
-        mat2(py, m.item_factors, n_items, factors)?,
+        reshape2(py, m.user_factors, n_users, factors)?,
+        reshape2(py, m.item_factors, n_items, factors)?,
         m.global_bias,
         m.user_biases.into_pyarray(py),
         m.item_biases.into_pyarray(py),
@@ -245,6 +175,7 @@ pub fn als_fit_implicit<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (user_factors, item_factors, user_id, n, exclude_indptr, exclude_indices, global_bias=0.0, user_biases=None, item_biases=None, active_mask=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn als_recommend_items<'py>(
     py: Python<'py>,
     user_factors: R2F32<'py>,
@@ -267,36 +198,31 @@ pub fn als_recommend_items<'py>(
     }
     if user_id >= n_users {
         return Err(PyValueError::new_err(format!(
-            "user_id {user_id} out of bounds for n_users={n_users}"
+            "user_id ({user_id}) out of bounds for n_users={n_users}"
         )));
     }
-    let (uf, itf) = (
-        slice2(&user_factors, "user_factors")?,
-        slice2(&item_factors, "item_factors")?,
-    );
-    let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
-    let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    validate_factor_biases(n_users, n_items, ub, ib)?;
-    let mask = active_mask.as_ref().map(|m| slice1(m, "active_mask")).transpose()?;
-    let exc_ip = exclude_indptr
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indptr"))
-        .transpose()?;
-    let exc_ix = exclude_indices
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indices"))
-        .transpose()?;
-    let excl = exclude_row_slice(exc_ip, exc_ix, user_id)?;
+    let uf = slice2(&user_factors, "user_factors")?;
+    let itf = slice2(&item_factors, "item_factors")?;
+    let ub = opt_slice1(user_biases.as_ref(), "user_biases")?;
+    let ib = opt_slice1(item_biases.as_ref(), "item_biases")?;
+    check_bias_lens(n_users, n_items, ub, ib)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    let excl = exclude_row(
+        opt_slice1(exclude_indptr.as_ref(), "exclude_indptr")?,
+        opt_slice1(exclude_indices.as_ref(), "exclude_indices")?,
+        user_id,
+    )?;
     let query = &uf[user_id * k..(user_id + 1) * k];
     let u_bias = ub.map_or(0.0, |b| b[user_id]);
     let (ids, scores) = py
-        .detach(|| top_k_for_vector_masked(query, itf, n_items, k, global_bias, u_bias, ib, excl, mask, n))
+        .detach(|| score_vector_masked(query, itf, n_items, k, global_bias, u_bias, ib, excl, mask, n))
         .into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
 
 #[pyfunction]
 #[pyo3(signature = (user_factors, item_factors, item_id, n, global_bias=0.0, user_biases=None, item_biases=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn als_recommend_users<'py>(
     py: Python<'py>,
     user_factors: R2F32<'py>,
@@ -316,16 +242,14 @@ pub fn als_recommend_users<'py>(
     }
     if item_id >= n_items {
         return Err(PyValueError::new_err(format!(
-            "item_id {item_id} out of bounds for n_items={n_items}"
+            "item_id ({item_id}) out of bounds for n_items={n_items}"
         )));
     }
-    let (uf, itf) = (
-        slice2(&user_factors, "user_factors")?,
-        slice2(&item_factors, "item_factors")?,
-    );
-    let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
-    let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    validate_factor_biases(n_users, n_items, ub, ib)?;
+    let uf = slice2(&user_factors, "user_factors")?;
+    let itf = slice2(&item_factors, "item_factors")?;
+    let ub = opt_slice1(user_biases.as_ref(), "user_biases")?;
+    let ib = opt_slice1(item_biases.as_ref(), "item_biases")?;
+    check_bias_lens(n_users, n_items, ub, ib)?;
     let query = &itf[item_id * k..(item_id + 1) * k];
     let i_bias = ib.map_or(0.0, |b| b[item_id]);
     let (ids, scores) = py
@@ -346,12 +270,10 @@ pub fn factor_score_candidates<'py>(
     item_biases: Option<R1F32<'py>>,
 ) -> PyResult<Arr1F32<'py>> {
     let (n_items, k) = (item_factors.shape()[0], item_factors.shape()[1]);
-    let (u, itf, cands) = (
-        slice1(&user_vec, "user_vec")?,
-        slice2(&item_factors, "item_factors")?,
-        slice1(&candidate_ids, "candidate_ids")?,
-    );
-    let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
+    let u = slice1(&user_vec, "user_vec")?;
+    let itf = slice2(&item_factors, "item_factors")?;
+    let cands = slice1(&candidate_ids, "candidate_ids")?;
+    let ib = opt_slice1(item_biases.as_ref(), "item_biases")?;
     let scores = py
         .detach(|| score_candidates_for_vector(u, itf, n_items, k, global_bias, user_bias, ib, cands))
         .into_py_result()?;
@@ -360,6 +282,7 @@ pub fn factor_score_candidates<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (item_factors, indices, data, regularization, alpha, cg_iters=10, use_cholesky=false, use_eals=false, eals_iters=1, item_pop_weights=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn als_recalculate_user<'py>(
     py: Python<'py>,
     item_factors: R2F32<'py>,
@@ -374,22 +297,10 @@ pub fn als_recalculate_user<'py>(
     item_pop_weights: Option<R1F32<'py>>,
 ) -> PyResult<Arr1F32<'py>> {
     let (n_items, k) = (item_factors.shape()[0], item_factors.shape()[1]);
-    let (itf, ix, vals) = (
-        slice2(&item_factors, "item_factors")?,
-        slice1(&indices, "indices")?,
-        slice1(&data, "data")?,
-    );
-    let solver = if use_cholesky {
-        AlsSolver::Cholesky
-    } else if use_eals {
-        AlsSolver::Eals
-    } else {
-        AlsSolver::Cg
-    };
-    let ipw = item_pop_weights
-        .as_ref()
-        .map(|w| slice1(w, "item_pop_weights").map(|s| s.to_vec()))
-        .transpose()?;
+    let itf = slice2(&item_factors, "item_factors")?;
+    let ix = slice1(&indices, "indices")?;
+    let vals = slice1(&data, "data")?;
+    let ipw = opt_slice1(item_pop_weights.as_ref(), "item_pop_weights")?.map(<[f32]>::to_vec);
     let model = AlsModel {
         user_factors: Vec::new(),
         item_factors: itf.to_vec(),
@@ -405,20 +316,19 @@ pub fn als_recalculate_user<'py>(
         factors: k,
         regularization,
         alpha,
-        solver,
+        solver: select_als_solver(use_cholesky, use_eals),
         cg_iters,
         eals_iters,
         item_pop_weights: ipw,
         ..AlsConfig::default()
     };
-    Ok(py
-        .detach(|| model.recalculate_user(ix, vals, &cfg))
-        .into_py_result()?
-        .into_pyarray(py))
+    let vec = py.detach(|| model.recalculate_user(ix, vals, &cfg)).into_py_result()?;
+    Ok(vec.into_pyarray(py))
 }
 
 #[pyfunction]
 #[pyo3(signature = (user_factors, item_factors, n, exclude_indptr, exclude_indices, global_bias=0.0, user_biases=None, item_biases=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn als_recommend_all<'py>(
     py: Python<'py>,
     user_factors: R2F32<'py>,
@@ -437,21 +347,13 @@ pub fn als_recommend_all<'py>(
             "factor dim mismatch: user_factors={k}, item_factors={ik}"
         )));
     }
-    let (uf, itf) = (
-        slice2(&user_factors, "user_factors")?,
-        slice2(&item_factors, "item_factors")?,
-    );
-    let ub = user_biases.as_ref().map(|b| slice1(b, "user_biases")).transpose()?;
-    let ib = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    validate_factor_biases(n_users, n_items, ub, ib)?;
-    let exc_ip = exclude_indptr
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indptr"))
-        .transpose()?;
-    let exc_ix = exclude_indices
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indices"))
-        .transpose()?;
+    let uf = slice2(&user_factors, "user_factors")?;
+    let itf = slice2(&item_factors, "item_factors")?;
+    let ub = opt_slice1(user_biases.as_ref(), "user_biases")?;
+    let ib = opt_slice1(item_biases.as_ref(), "item_biases")?;
+    check_bias_lens(n_users, n_items, ub, ib)?;
+    let exc_ip = opt_slice1(exclude_indptr.as_ref(), "exclude_indptr")?;
+    let exc_ix = opt_slice1(exclude_indices.as_ref(), "exclude_indices")?;
     let biases = ScoreBiases {
         global: global_bias,
         user: ub,
@@ -479,6 +381,7 @@ pub fn als_recommend_all<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, n_users, n_items, factors, learning_rate, regularization, iterations, seed, verbose, data=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn bpr_fit_implicit<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -494,10 +397,11 @@ pub fn bpr_fit_implicit<'py>(
     data: Option<R1F32<'py>>,
 ) -> PyResult<(Arr2F32<'py>, Arr2F32<'py>)> {
     let _ = verbose;
-    let (ip, ix) = (slice1(&indptr, "indptr")?, slice1(&indices, "indices")?);
+    let ip = slice1(&indptr, "indptr")?;
+    let ix = slice1(&indices, "indices")?;
     let ones;
-    let vals = match data.as_ref() {
-        Some(d) => slice1(d, "data")?,
+    let vals = match opt_slice1(data.as_ref(), "data")? {
+        Some(d) => d,
         None => {
             ones = vec![1.0f32; ix.len()];
             &ones
@@ -516,13 +420,14 @@ pub fn bpr_fit_implicit<'py>(
         })
         .into_py_result()?;
     Ok((
-        mat2(py, m.user_factors, n_users, factors)?,
-        mat2(py, m.item_factors, n_items, factors)?,
+        reshape2(py, m.user_factors, n_users, factors)?,
+        reshape2(py, m.item_factors, n_items, factors)?,
     ))
 }
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, data, n_items, regularization, diag_max = None, content_prior = None, delta = 0.0))]
+#[allow(clippy::too_many_arguments)]
 pub fn ease_fit<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -543,11 +448,11 @@ pub fn ease_fit<'py>(
         n_items,
     )
     .into_py_result()?;
-    let prior_slice = match content_prior.as_ref() {
+    let prior = match content_prior.as_ref() {
         Some(p) => {
             if p.shape() != [n_items, n_items] {
                 return Err(PyValueError::new_err(format!(
-                    "content_prior shape {:?} != ({n_items}, {n_items})",
+                    "content_prior shape {:?} != [{n_items}, {n_items}]",
                     p.shape()
                 )));
             }
@@ -557,18 +462,19 @@ pub fn ease_fit<'py>(
     };
     let m = py
         .detach(|| {
-            let builder = Ease::new().regularization(regularization).diag_max(diag_max);
-            match prior_slice {
-                Some(prior) => builder.fit_with_prior(&view, prior, delta),
-                None => builder.fit(&view),
+            let b = Ease::new().regularization(regularization).diag_max(diag_max);
+            match prior {
+                Some(p) => b.fit_with_prior(&view, p, delta),
+                None => b.fit(&view),
             }
         })
         .into_py_result()?;
-    mat2(py, m.weights, n_items, n_items)
+    reshape2(py, m.weights, n_items, n_items)
 }
 
 #[pyfunction]
 #[pyo3(signature = (weights, user_indptr, user_indices, user_data, user_id, n, exclude_indptr, exclude_indices, active_mask=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn ease_recommend_items<'py>(
     py: Python<'py>,
     weights: R2F32<'py>,
@@ -589,48 +495,45 @@ pub fn ease_recommend_items<'py>(
         )));
     }
     let w = slice2(&weights, "weights")?;
-    let (ip, ix, dt) = (
+    let (u_ix, u_d) = checked_csr_row(
         slice1(&user_indptr, "user_indptr")?,
         slice1(&user_indices, "user_indices")?,
         slice1(&user_data, "user_data")?,
-    );
-    let (u_ix, u_d) = checked_csr_row(ip, ix, dt, user_id, n_items).into_py_result()?;
-    let exc_ip = exclude_indptr
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indptr"))
-        .transpose()?;
-    let exc_ix = exclude_indices
-        .as_ref()
-        .map(|a| slice1(a, "exclude_indices"))
-        .transpose()?;
-    let excl = exclude_row_slice(exc_ip, exc_ix, user_id)?;
-    let mask = active_mask.as_ref().map(|m| slice1(m, "active_mask")).transpose()?;
+        user_id,
+        n_items,
+    )
+    .into_py_result()?;
+    let excl = exclude_row(
+        opt_slice1(exclude_indptr.as_ref(), "exclude_indptr")?,
+        opt_slice1(exclude_indices.as_ref(), "exclude_indices")?,
+        user_id,
+    )?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
     if let Some(m) = mask
         && m.len() != n_items
     {
         return Err(PyValueError::new_err(format!(
-            "active_mask len {} != n_items ({n_items})",
+            "active_mask length ({}) != n_items ({n_items})",
             m.len()
         )));
     }
-    let (ids, scores) = py
-        .detach(|| -> rusket::Result<(Vec<i32>, Vec<f32>)> {
-            if n == 0 || n_items == 0 {
-                return Ok((Vec::new(), Vec::new()));
-            }
-            let mut scores = vec![0.0f32; n_items];
-            for (&j_raw, &u_j) in u_ix.iter().zip(u_d.iter()) {
-                let j = j_raw as usize;
-                simd::axpy(u_j, &w[j * n_items..(j + 1) * n_items], &mut scores);
-            }
-            Ok(top_k_from_scores_masked(&scores, n, excl, mask))
-        })
-        .into_py_result()?;
+    let (ids, scores) = py.detach(|| {
+        if n == 0 || n_items == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut acc = vec![0.0f32; n_items];
+        for (&j_raw, &val) in u_ix.iter().zip(u_d) {
+            let j = j_raw as usize;
+            simd::axpy(val, &w[j * n_items..(j + 1) * n_items], &mut acc);
+        }
+        top_k_from_scores_masked(&acc, n, excl, mask)
+    });
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, y, n_samples, n_features, factors, learning_rate, regularization, iterations, seed, verbose, data=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn fm_fit<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -647,17 +550,18 @@ pub fn fm_fit<'py>(
     data: Option<R1F32<'py>>,
 ) -> PyResult<(f32, Arr1F32<'py>, Arr2F32<'py>)> {
     let _ = verbose;
-    let (ip, ix) = (slice1(&indptr, "indptr")?, slice1(&indices, "indices")?);
+    let ip = slice1(&indptr, "indptr")?;
+    let ix = slice1(&indices, "indices")?;
     let ones;
-    let d = match data.as_ref() {
-        Some(a) => slice1(a, "data")?,
+    let vals = match opt_slice1(data.as_ref(), "data")? {
+        Some(d) => d,
         None => {
             ones = vec![1.0f32; ix.len()];
             &ones
         }
     };
-    let view = CsrView::new(ip, ix, d, n_samples, n_features).into_py_result()?;
-    let y_s = slice1(&y, "y")?;
+    let view = CsrView::new(ip, ix, vals, n_samples, n_features).into_py_result()?;
+    let target = slice1(&y, "y")?;
     let m = py
         .detach(|| {
             Fm::new()
@@ -667,14 +571,15 @@ pub fn fm_fit<'py>(
                 .reg_v(regularization)
                 .iterations(iterations)
                 .seed(seed)
-                .fit(&view, y_s)
+                .fit(&view, target)
         })
         .into_py_result()?;
-    Ok((m.w0, m.w.into_pyarray(py), mat2(py, m.v, n_features, factors)?))
+    Ok((m.w0, m.w.into_pyarray(py), reshape2(py, m.v, n_features, factors)?))
 }
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, w0, w, v, factors, n_samples, data=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn fm_predict<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -686,18 +591,20 @@ pub fn fm_predict<'py>(
     n_samples: usize,
     data: Option<R1F32<'py>>,
 ) -> PyResult<Arr1F32<'py>> {
-    let (ip, ix) = (slice1(&indptr, "indptr")?, slice1(&indices, "indices")?);
-    let (ws, vs) = (slice1(&w, "w")?, slice2(&v, "v")?);
+    let ip = slice1(&indptr, "indptr")?;
+    let ix = slice1(&indices, "indices")?;
+    let ws = slice1(&w, "w")?;
+    let vs = slice2(&v, "v")?;
     let n_features = ws.len();
     let ones;
-    let d = match data.as_ref() {
-        Some(a) => slice1(a, "data")?,
+    let vals = match opt_slice1(data.as_ref(), "data")? {
+        Some(d) => d,
         None => {
             ones = vec![1.0f32; ix.len()];
             &ones
         }
     };
-    let view = CsrView::new(ip, ix, d, n_samples, n_features).into_py_result()?;
+    let view = CsrView::new(ip, ix, vals, n_samples, n_features).into_py_result()?;
     let model = FmModel {
         w0,
         w: ws.to_vec(),
@@ -705,14 +612,13 @@ pub fn fm_predict<'py>(
         n_features,
         factors,
     };
-    Ok(py
-        .detach(|| model.predict_proba(&view))
-        .into_py_result()?
-        .into_pyarray(py))
+    let preds = py.detach(|| model.predict_proba(&view)).into_py_result()?;
+    Ok(preds.into_pyarray(py))
 }
 
 #[pyfunction]
 #[pyo3(signature = (u_indptr, u_indices, i_indptr, i_indices, n_users, n_items, factors, k_layers, learning_rate, lambda_, ssl_ratio, ssl_temp, ssl_weight, iterations, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn lightgcn_fit<'py>(
     py: Python<'py>,
     u_indptr: R1I64<'py>,
@@ -733,7 +639,8 @@ pub fn lightgcn_fit<'py>(
     verbose: bool,
 ) -> PyResult<(Arr2F32<'py>, Arr2F32<'py>)> {
     let _ = (i_indptr, i_indices, verbose);
-    let (ip, ix) = (slice1(&u_indptr, "u_indptr")?, slice1(&u_indices, "u_indices")?);
+    let ip = slice1(&u_indptr, "u_indptr")?;
+    let ix = slice1(&u_indices, "u_indices")?;
     let ones = vec![1.0f32; ix.len()];
     let view = CsrView::new(ip, ix, &ones, n_users, n_items).into_py_result()?;
     let m = py
@@ -752,13 +659,14 @@ pub fn lightgcn_fit<'py>(
         })
         .into_py_result()?;
     Ok((
-        mat2(py, m.user_embeddings, n_users, factors)?,
-        mat2(py, m.item_embeddings, n_items, factors)?,
+        reshape2(py, m.user_embeddings, n_users, factors)?,
+        reshape2(py, m.item_embeddings, n_items, factors)?,
     ))
 }
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, data, n_users, n_items, factors, iterations, regularization, seed, verbose))]
+#[allow(clippy::too_many_arguments)]
 pub fn nmf_fit<'py>(
     py: Python<'py>,
     indptr: R1I64<'py>,
@@ -793,8 +701,8 @@ pub fn nmf_fit<'py>(
         })
         .into_py_result()?;
     Ok((
-        mat2(py, m.user_factors, n_users, factors)?,
-        mat2(py, m.item_factors, n_items, factors)?,
+        reshape2(py, m.user_factors, n_users, factors)?,
+        reshape2(py, m.item_factors, n_items, factors)?,
     ))
 }
 
@@ -814,5 +722,5 @@ pub fn tfidf_cosine_similarity<'py>(
     for i in 0..n {
         dense[i * n + i] = 0.0;
     }
-    mat2(py, dense, n, n)
+    reshape2(py, dense, n, n)
 }

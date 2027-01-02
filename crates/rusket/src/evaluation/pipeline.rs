@@ -1,5 +1,3 @@
-//! Memory-bounded multi-stage batch recommendation pipeline.
-
 use ahash::AHashMap;
 
 #[cfg(feature = "parallel")]
@@ -9,146 +7,150 @@ use crate::error::{Error, Result};
 use crate::math::scoring::{ScoreBiases, cmp_score_desc, score_users_tiled};
 use crate::math::simd;
 
-/// Strategy for combining candidate lists produced by multiple retrievers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MergeStrategy {
-    /// Keep the maximum score across retrievers for each candidate item.
     Max,
-    /// Sum scores across retrievers for each candidate item.
     Sum,
-    /// Average scores across retrievers that retrieved each candidate item.
     Mean,
-    /// Reciprocal Rank Fusion: `sum(1.0 / (k + rank + 1))` across retrievers.
-    Rrf {
-        /// Smoothing constant (commonly `60.0`). Must be finite and `>= 0.0`.
-        k: f32,
-    },
+    Rrf { k: f32 },
 }
 
-/// Borrowed factor matrices and optional biases for one retriever stage.
 #[derive(Debug, Clone, Copy)]
 pub struct RetrieverFactors<'a> {
-    /// Row-major user factor matrix of shape `(n_users, k_factors)`.
     pub user_factors: &'a [f32],
-    /// Row-major item factor matrix of shape `(n_items, k_factors)`.
     pub item_factors: &'a [f32],
-    /// Number of items in this retriever.
     pub n_items: usize,
-    /// Latent factor dimension.
     pub k_factors: usize,
-    /// Optional scalar/user/item biases.
     pub biases: ScoreBiases<'a>,
 }
 
-/// Borrowed factor matrices and optional biases for an optional reranking stage.
 #[derive(Debug, Clone, Copy)]
 pub struct RerankerFactors<'a> {
-    /// Row-major user factor matrix of shape `(n_users, k_factors)`.
     pub user_factors: &'a [f32],
-    /// Row-major item factor matrix of shape `(n_items, k_factors)`.
     pub item_factors: &'a [f32],
-    /// Number of items in the reranker.
     pub n_items: usize,
-    /// Latent factor dimension.
     pub k_factors: usize,
-    /// Optional scalar/user/item biases.
     pub biases: ScoreBiases<'a>,
 }
 
-/// Flattened `(user_ids, item_ids, scores)` recommendations from [`pipeline_batch_recommend`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineResult {
-    /// User index for each recommendation.
     pub user_ids: Vec<i32>,
-    /// Recommended item index for each recommendation.
     pub item_ids: Vec<i32>,
-    /// Final merged or reranked score for each recommendation.
     pub scores: Vec<f32>,
 }
 
-fn merge_candidates(per_model: &[&[(i32, f32)]], strategy: MergeStrategy) -> Vec<(i32, f32)> {
-    let mut merged: AHashMap<i32, (f32, f32)> = AHashMap::new();
+fn validate_reranker(rr: &RerankerFactors<'_>, n_users: usize) -> Result<()> {
+    let uf_len = n_users
+        .checked_mul(rr.k_factors)
+        .ok_or_else(|| Error::CapacityExceeded("reranker user_factors size overflow".into()))?;
+    let if_len = rr
+        .n_items
+        .checked_mul(rr.k_factors)
+        .ok_or_else(|| Error::CapacityExceeded("reranker item_factors size overflow".into()))?;
+    if rr.user_factors.len() != uf_len {
+        return Err(Error::InvalidShape(format!(
+            "reranker user_factors len {} != {n_users} * {}",
+            rr.user_factors.len(),
+            rr.k_factors
+        )));
+    }
+    if rr.item_factors.len() != if_len {
+        return Err(Error::InvalidShape(format!(
+            "reranker item_factors len {} != {} * {}",
+            rr.item_factors.len(),
+            rr.n_items,
+            rr.k_factors
+        )));
+    }
+    if let Some(ub) = rr.biases.user
+        && ub.len() != n_users
+    {
+        return Err(Error::InvalidShape(format!(
+            "reranker user_biases len {} != n_users ({n_users})",
+            ub.len()
+        )));
+    }
+    if let Some(ib) = rr.biases.item
+        && ib.len() != rr.n_items
+    {
+        return Err(Error::InvalidShape(format!(
+            "reranker item_biases len {} != n_items ({})",
+            ib.len(),
+            rr.n_items
+        )));
+    }
+    Ok(())
+}
 
-    match strategy {
-        MergeStrategy::Max => {
-            for cands in per_model {
-                for &(item_id, score) in *cands {
-                    let entry = merged.entry(item_id).or_insert((f32::NEG_INFINITY, 0.0));
-                    if score > entry.0 {
-                        entry.0 = score;
+fn fuse_candidate_lists(lists: &[&[(i32, f32)]], strategy: MergeStrategy) -> Vec<(i32, f32)> {
+    let mut acc: AHashMap<i32, (f32, u32)> = AHashMap::new();
+    for &list in lists {
+        for (rank, &(item, score)) in list.iter().enumerate() {
+            match strategy {
+                MergeStrategy::Max => {
+                    let slot = acc.entry(item).or_insert((f32::NEG_INFINITY, 0));
+                    if score > slot.0 {
+                        slot.0 = score;
                     }
-                    entry.1 += 1.0;
+                    slot.1 += 1;
                 }
-            }
-        }
-        MergeStrategy::Sum | MergeStrategy::Mean => {
-            for cands in per_model {
-                for &(item_id, score) in *cands {
-                    let entry = merged.entry(item_id).or_insert((0.0, 0.0));
-                    entry.0 += score;
-                    entry.1 += 1.0;
+                MergeStrategy::Sum | MergeStrategy::Mean => {
+                    let slot = acc.entry(item).or_insert((0.0, 0));
+                    slot.0 += score;
+                    slot.1 += 1;
                 }
-            }
-        }
-        MergeStrategy::Rrf { k } => {
-            for cands in per_model {
-                for (rank, &(item_id, _score)) in cands.iter().enumerate() {
-                    let rrf = 1.0 / (k + (rank as f32) + 1.0);
-                    let entry = merged.entry(item_id).or_insert((0.0, 0.0));
-                    entry.0 += rrf;
-                    entry.1 += 1.0;
+                MergeStrategy::Rrf { k } => {
+                    let slot = acc.entry(item).or_insert((0.0, 0));
+                    slot.0 += 1.0 / (k + rank as f32 + 1.0);
+                    slot.1 += 1;
                 }
             }
         }
     }
 
-    let mut out: Vec<(i32, f32)> = merged
+    let mut merged: Vec<(i32, f32)> = acc
         .into_iter()
-        .map(|(id, (agg, count))| {
-            let final_score = match strategy {
-                MergeStrategy::Mean => agg / count,
-                _ => agg,
+        .map(|(item, (total, cnt))| {
+            let val = match strategy {
+                MergeStrategy::Mean => total / cnt as f32,
+                _ => total,
             };
-            (id, final_score)
+            (item, val)
         })
         .collect();
-    out.sort_unstable_by(cmp_score_desc);
-    out
+    merged.sort_unstable_by(cmp_score_desc);
+    merged
 }
 
-fn rerank_user(candidates: &[(i32, f32)], user_id: usize, reranker: &RerankerFactors<'_>) -> Vec<(i32, f32)> {
-    let k = reranker.k_factors;
-    let u_start = user_id * k;
-    let u_end = u_start + k;
-    if k == 0 || u_end > reranker.user_factors.len() {
+fn score_reranker(candidates: &[(i32, f32)], uid: usize, rr: &RerankerFactors<'_>) -> Vec<(i32, f32)> {
+    let k = rr.k_factors;
+    let u_lo = uid * k;
+    let u_hi = u_lo + k;
+    if k == 0 || u_hi > rr.user_factors.len() {
         return candidates.to_vec();
     }
-    let user_vec = &reranker.user_factors[u_start..u_end];
-    let base_bias = reranker.biases.global + reranker.biases.user.map_or(0.0, |ub| ub[user_id]);
+    let u_vec = &rr.user_factors[u_lo..u_hi];
+    let u_bias = rr.biases.global + rr.biases.user.map_or(0.0, |ub| ub[uid]);
 
-    let mut out: Vec<(i32, f32)> = Vec::with_capacity(candidates.len());
-    for &(item_id, _) in candidates {
-        if item_id < 0 || (item_id as usize) >= reranker.n_items {
-            out.push((item_id, f32::NEG_INFINITY));
+    let mut rescored = Vec::with_capacity(candidates.len());
+    for &(item, _) in candidates {
+        if item < 0 || (item as usize) >= rr.n_items {
+            rescored.push((item, f32::NEG_INFINITY));
             continue;
         }
-        let idx = item_id as usize;
-        let item_vec = &reranker.item_factors[idx * k..(idx + 1) * k];
-        let mut s = base_bias + simd::dot(user_vec, item_vec);
-        if let Some(ib) = reranker.biases.item {
-            s += ib[idx];
+        let i = item as usize;
+        let i_vec = &rr.item_factors[i * k..(i + 1) * k];
+        let mut score = u_bias + simd::dot(u_vec, i_vec);
+        if let Some(ib) = rr.biases.item {
+            score += ib[i];
         }
-        out.push((item_id, s));
+        rescored.push((item, score));
     }
-    out.sort_unstable_by(cmp_score_desc);
-    out
+    rescored.sort_unstable_by(cmp_score_desc);
+    rescored
 }
 
-/// Run a memory-bounded retrieve -> merge -> rerank batch recommendation pipeline.
-///
-/// Unlike dense `U * I^T` scoring, this calls [`score_users_tiled`] for each retriever,
-/// scoring only the requested `user_ids` (or all users `0..n_users` when `None`) without
-/// allocating a full `n_users * n_items` matrix.
 #[allow(clippy::too_many_arguments)]
 pub fn pipeline_batch_recommend(
     retrievers: &[RetrieverFactors<'_>],
@@ -169,105 +171,57 @@ pub fn pipeline_batch_recommend(
         && (!k.is_finite() || k < 0.0)
     {
         return Err(Error::InvalidParameter(format!(
-            "RRF smoothing constant k must be finite and >= 0.0, got {k}"
+            "RRF k must be finite and >= 0.0, got {k}"
         )));
     }
     if let Some(ref rr) = reranker {
-        let uf_expected = n_users
-            .checked_mul(rr.k_factors)
-            .ok_or_else(|| Error::CapacityExceeded("reranker user_factors overflow".into()))?;
-        let if_expected = rr
-            .n_items
-            .checked_mul(rr.k_factors)
-            .ok_or_else(|| Error::CapacityExceeded("reranker item_factors overflow".into()))?;
-        if rr.user_factors.len() != uf_expected {
-            return Err(Error::InvalidShape(format!(
-                "reranker user_factors len {} != {n_users} * {}",
-                rr.user_factors.len(),
-                rr.k_factors
-            )));
-        }
-        if rr.item_factors.len() != if_expected {
-            return Err(Error::InvalidShape(format!(
-                "reranker item_factors len {} != {} * {}",
-                rr.item_factors.len(),
-                rr.n_items,
-                rr.k_factors
-            )));
-        }
-        if let Some(ub) = rr.biases.user
-            && ub.len() != n_users
-        {
-            return Err(Error::InvalidShape(format!(
-                "reranker user_biases len {} != n_users ({n_users})",
-                ub.len()
-            )));
-        }
-        if let Some(ib) = rr.biases.item
-            && ib.len() != rr.n_items
-        {
-            return Err(Error::InvalidShape(format!(
-                "reranker item_biases len {} != n_items ({})",
-                ib.len(),
-                rr.n_items
-            )));
-        }
+        validate_reranker(rr, n_users)?;
     }
 
+    let empty = || PipelineResult {
+        user_ids: Vec::new(),
+        item_ids: Vec::new(),
+        scores: Vec::new(),
+    };
     if top_k == 0 || retrieve_k == 0 || n_users == 0 {
-        return Ok(PipelineResult {
-            user_ids: Vec::new(),
-            item_ids: Vec::new(),
-            scores: Vec::new(),
-        });
+        return Ok(empty());
     }
 
-    let owned_users: Vec<usize>;
-    let target_users: &[usize] = match user_ids {
+    let all_users: Vec<usize>;
+    let targets: &[usize] = match user_ids {
         Some(ids) => {
-            for &u in ids {
-                if u >= n_users {
-                    return Err(Error::InvalidIndex(format!(
-                        "user index {u} out of bounds for n_users={n_users}"
-                    )));
-                }
+            if let Some(&bad) = ids.iter().find(|&&u| u >= n_users) {
+                return Err(Error::InvalidIndex(format!(
+                    "user index {bad} out of bounds for n_users={n_users}"
+                )));
             }
             ids
         }
         None => {
-            owned_users = (0..n_users).collect();
-            &owned_users
+            all_users = (0..n_users).collect();
+            &all_users
         }
     };
-    if target_users.is_empty() {
-        return Ok(PipelineResult {
-            user_ids: Vec::new(),
-            item_ids: Vec::new(),
-            scores: Vec::new(),
-        });
+    if targets.is_empty() {
+        return Ok(empty());
     }
 
-    // Deduplicate target users while preserving requested positions so score_users_tiled
-    // runs once per unique user and duplicate requests still receive their results.
-    let mut user_pos: AHashMap<usize, usize> = AHashMap::with_capacity(target_users.len());
-    let mut unique_users: Vec<usize> = Vec::with_capacity(target_users.len());
-    let mut target_to_unique: Vec<usize> = Vec::with_capacity(target_users.len());
-    for &u in target_users {
-        let upos = *user_pos.entry(u).or_insert_with(|| {
+    // Score each unique user once per retriever while keeping caller order and duplicates.
+    let mut uid_to_slot: AHashMap<usize, usize> = AHashMap::with_capacity(targets.len());
+    let mut unique_users: Vec<usize> = Vec::with_capacity(targets.len());
+    let mut target_slots: Vec<usize> = Vec::with_capacity(targets.len());
+    for &u in targets {
+        let slot = *uid_to_slot.entry(u).or_insert_with(|| {
             let idx = unique_users.len();
             unique_users.push(u);
             idx
         });
-        target_to_unique.push(upos);
+        target_slots.push(slot);
     }
 
-    // Stage 1: Tiled top-k retrieval per retriever, grouped by unique target user position.
-    let n_unique = unique_users.len();
-    let n_targets = target_users.len();
-    let n_retrievers = retrievers.len();
-    let mut per_retriever: Vec<Vec<Vec<(i32, f32)>>> = Vec::with_capacity(n_retrievers);
+    let mut stage1: Vec<Vec<Vec<(i32, f32)>>> = Vec::with_capacity(retrievers.len());
     for ret in retrievers {
-        let (u_out, i_out, s_out) = score_users_tiled(
+        let (u_ids, i_ids, scores) = score_users_tiled(
             ret.user_factors,
             n_users,
             ret.item_factors,
@@ -280,60 +234,58 @@ pub fn pipeline_batch_recommend(
             retrieve_k,
             budget_bytes,
         )?;
-        let mut grouped: Vec<Vec<(i32, f32)>> = vec![Vec::new(); n_unique];
-        for ((u, i), s) in u_out.into_iter().zip(i_out).zip(s_out) {
-            if let Some(&pos) = user_pos.get(&(u as usize)) {
-                grouped[pos].push((i, s));
+        let mut buckets: Vec<Vec<(i32, f32)>> = vec![Vec::new(); unique_users.len()];
+        for ((u, item), score) in u_ids.into_iter().zip(i_ids).zip(scores) {
+            if let Some(&slot) = uid_to_slot.get(&(u as usize)) {
+                buckets[slot].push((item, score));
             }
         }
-        per_retriever.push(grouped);
+        stage1.push(buckets);
     }
 
-    // Stage 2 + 3: Merge (borrowing slices — zero redundant clones) + optional rerank.
-    let finish_user = |pos: usize| -> Vec<(i32, i32, f32)> {
-        let uid = target_users[pos];
-        let upos = target_to_unique[pos];
-        let merged_buf: Vec<(i32, f32)>;
-        let merged_slice: &[(i32, f32)] = if n_retrievers == 1 {
-            &per_retriever[0][upos]
+    let single = retrievers.len() == 1;
+    let finalize = |pos: usize| -> Vec<(i32, i32, f32)> {
+        let uid = targets[pos];
+        let slot = target_slots[pos];
+        let fused_owned: Vec<(i32, f32)>;
+        let pool: &[(i32, f32)] = if single {
+            &stage1[0][slot]
         } else {
-            let refs: Vec<&[(i32, f32)]> = per_retriever.iter().map(|r| r[upos].as_slice()).collect();
-            merged_buf = merge_candidates(&refs, merge_strategy);
-            &merged_buf
+            let slices: Vec<&[(i32, f32)]> = stage1.iter().map(|r| r[slot].as_slice()).collect();
+            fused_owned = fuse_candidate_lists(&slices, merge_strategy);
+            &fused_owned
         };
-
-        let mut final_cands: Vec<(i32, f32)> = if let Some(ref rr) = reranker {
-            rerank_user(merged_slice, uid, rr)
-        } else {
-            merged_slice.to_vec()
+        let mut ranked = match reranker {
+            Some(ref rr) => score_reranker(pool, uid, rr),
+            None => pool.to_vec(),
         };
-        final_cands.truncate(top_k);
-        final_cands
+        ranked.truncate(top_k);
+        ranked
             .into_iter()
-            .map(|(item_id, score)| (uid as i32, item_id, score))
+            .map(|(item, score)| (uid as i32, item, score))
             .collect()
     };
 
     #[cfg(feature = "parallel")]
-    let per_user: Vec<Vec<(i32, i32, f32)>> = (0..n_targets).into_par_iter().map(finish_user).collect();
+    let rows: Vec<Vec<(i32, i32, f32)>> = (0..targets.len()).into_par_iter().map(finalize).collect();
     #[cfg(not(feature = "parallel"))]
-    let per_user: Vec<Vec<(i32, i32, f32)>> = (0..n_targets).map(finish_user).collect();
+    let rows: Vec<Vec<(i32, i32, f32)>> = (0..targets.len()).map(finalize).collect();
 
-    let total: usize = per_user.iter().map(Vec::len).sum();
-    let mut out_users = Vec::with_capacity(total);
-    let mut out_items = Vec::with_capacity(total);
-    let mut out_scores = Vec::with_capacity(total);
-    for row in per_user {
+    let total: usize = rows.iter().map(Vec::len).sum();
+    let mut out_u = Vec::with_capacity(total);
+    let mut out_i = Vec::with_capacity(total);
+    let mut out_s = Vec::with_capacity(total);
+    for row in rows {
         for (u, i, s) in row {
-            out_users.push(u);
-            out_items.push(i);
-            out_scores.push(s);
+            out_u.push(u);
+            out_i.push(i);
+            out_s.push(s);
         }
     }
 
     Ok(PipelineResult {
-        user_ids: out_users,
-        item_ids: out_items,
-        scores: out_scores,
+        user_ids: out_u,
+        item_ids: out_i,
+        scores: out_s,
     })
 }

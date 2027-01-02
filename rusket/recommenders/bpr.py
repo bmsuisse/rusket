@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import typing
 from typing import Any
 
 from .. import _rusket as _rust
@@ -44,7 +43,7 @@ class BPR(ImplicitRecommender):
         use_cuda: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        resolved_cuda = kwargs.pop("use_gpu", use_cuda)
         super().__init__(**kwargs)
         self.factors = factors
         self.learning_rate = float(learning_rate)
@@ -54,7 +53,7 @@ class BPR(ImplicitRecommender):
         self.verbose = verbose
         from .._internal._config import _resolve_cuda
 
-        self.use_cuda = _resolve_cuda(_use_cuda)
+        self.use_cuda = _resolve_cuda(resolved_cuda)
         self._user_factors: Any = None
         self._item_factors: Any = None
         self._n_users: int = 0
@@ -92,13 +91,13 @@ class BPR(ImplicitRecommender):
             interactions = getattr(self, "_prepared_interactions", None)
             if interactions is None:
                 raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
+        if self.fitted:
+            raise RuntimeError("Model is already fitted.")
+
         import numpy as np
         from scipy import sparse as sp
 
         from .._internal._validation import canonicalize_csr
-
-        if self.fitted:
-            raise RuntimeError("Model is already fitted.")
 
         if sp.issparse(interactions):
             csr = canonicalize_csr(interactions, dtype=np.float32)
@@ -108,12 +107,12 @@ class BPR(ImplicitRecommender):
         else:
             raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
 
-        n_users, n_items = typing.cast(tuple[int, int], csr.shape)
+        n_users, n_items = int(csr.shape[0]), int(csr.shape[1])
         indptr = np.asarray(csr.indptr, dtype=np.int64)
         indices = np.asarray(csr.indices, dtype=np.int32)
         data = np.asarray(csr.data, dtype=np.float32)
 
-        self._user_factors, self._item_factors = _rust.bpr_fit_implicit(
+        uf, itf = _rust.bpr_fit_implicit(
             indptr,
             indices,
             n_users,
@@ -126,6 +125,8 @@ class BPR(ImplicitRecommender):
             bool(self.verbose),
             data=data,
         )
+        self._user_factors = uf
+        self._item_factors = itf
         self._n_users = n_users
         self._n_items = n_items
         self._fit_indptr = indptr
@@ -144,14 +145,14 @@ class BPR(ImplicitRecommender):
         """Top-N items for a user."""
         import numpy as np
 
-        self._check_fitted()
+        self._require_fitted()
         if user_id < 0 or user_id >= self._n_users:
             raise ValueError(f"user_id {user_id} is out of bounds for model with {self._n_users} users.")
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
-        active_mask = self._resolve_active_mask(active_items)
-        if n == 0 or (active_mask is not None and not np.any(active_mask)):
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
+        mask = self._resolve_active_mask(active_items)
+        if n == 0 or (mask is not None and not np.any(mask)):
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
         if self.use_cuda:
             from ..integrations.cuda import get_cuda_backend_safe, gpu_score_user
@@ -159,54 +160,37 @@ class BPR(ImplicitRecommender):
             gpu = get_cuda_backend_safe()
             if gpu is not None:
                 backend, lib = gpu
-                scores = gpu_score_user(
-                    self._user_factors[user_id],
-                    self._item_factors,
-                    backend,
-                    lib,
-                )
+                scores = gpu_score_user(self._user_factors[user_id], self._item_factors, backend, lib)
                 if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-                    start = self._fit_indptr[user_id]
-                    end = self._fit_indptr[user_id + 1]
-                    seen = self._fit_indices[start:end]
-                    scores[seen] = -np.inf
-                if active_mask is not None:
-                    scores[~active_mask] = -np.inf
+                    lo, hi = int(self._fit_indptr[user_id]), int(self._fit_indptr[user_id + 1])
+                    scores[self._fit_indices[lo:hi]] = -np.inf
+                if mask is not None:
+                    scores[~mask] = -np.inf
                 from .._internal._validation import top_n_finite
 
                 return top_n_finite(scores, n, index_dtype=np.int32)
 
-        if exclude_seen and self._fit_indptr is not None and self._fit_indices is not None:
-            exc_indptr = self._fit_indptr
-            exc_indices = self._fit_indices
-        else:
-            exc_indptr = None
-            exc_indices = None
-
-        ids, scores = _rust.als_recommend_items(  # type: ignore[call-arg]
+        use_exc = exclude_seen and self._fit_indptr is not None and self._fit_indices is not None
+        ids, scores = _rust.als_recommend_items(
             self._user_factors,
             self._item_factors,
             user_id,
             n,
-            exc_indptr,
-            exc_indices,
+            self._fit_indptr if use_exc else None,
+            self._fit_indices if use_exc else None,
             0.0,
             None,
             None,
-            active_mask,
+            mask,
         )
         return np.asarray(ids, dtype=np.int32), np.asarray(scores, dtype=np.float32)
 
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
-
     @property
     def user_factors(self) -> Any:
-        self._check_fitted()
+        self._require_fitted()
         return self._user_factors
 
     @property
     def item_factors(self) -> Any:
-        self._check_fitted()
+        self._require_fitted()
         return self._item_factors

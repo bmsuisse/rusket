@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -11,6 +12,26 @@ if TYPE_CHECKING:
 from .._internal._embedding_mixin import EmbeddingMixin
 from .._internal._type_utils import to_python_scalar, try_import_polars
 from ._base import BaseModel, _reject_unknown_kwargs
+
+
+def _check_int(value: Any, name: str, np: Any) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}.")
+    return int(value)
+
+
+def _infer_arrow_columns(obj: Any, user_col: str | None, item_col: str | None) -> tuple[str, str]:
+    if user_col is not None and item_col is not None:
+        return user_col, item_col
+    if hasattr(obj, "column_names"):
+        cols = list(obj.column_names)
+    elif hasattr(obj, "columns"):
+        cols = list(obj.columns)
+    elif hasattr(obj, "schema") and hasattr(obj.schema, "names"):
+        cols = list(obj.schema.names)
+    else:
+        raise ValueError("Cannot infer column names from Arrow stream; pass user_col and item_col.")
+    return user_col or str(cols[0]), item_col or str(cols[1])
 
 
 class ImplicitRecommender(BaseModel, EmbeddingMixin):
@@ -66,10 +87,10 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         item_col: str | None = None,
         rating_col: str | None = None,
     ) -> ImplicitRecommender:
-        import warnings
-
         warnings.warn(
-            "fit_transactions is deprecated. Use from_transactions() instead.", DeprecationWarning, stacklevel=2
+            "fit_transactions is deprecated. Use from_transactions() instead.",
+            DeprecationWarning,
+            stacklevel=2,
         )
         return self._fit_transactions(data, user_col, item_col, rating_col)
 
@@ -84,43 +105,23 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         import numpy as np
         from scipy import sparse as sp
 
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from .. import _rusket as _rust
         from .._internal._compat import to_dataframe
 
-        data_mod = getattr(type(data), "__module__", "")
-        is_pandas_mod = data_mod.startswith("pandas")
-        is_polars_mod = data_mod.startswith("polars")
-
-        # Direct zero-copy Arrow PyCapsule fast path (DuckDB relations, PyArrow Tables, rusket.Table, etc.)
-        if hasattr(data, "__arrow_c_stream__") and not is_pandas_mod and not is_polars_mod:
-            d_any: Any = data
-            if user_col is not None and item_col is not None:
-                u_col = user_col
-                i_col = item_col
-            else:
-                if hasattr(d_any, "column_names"):
-                    cols = list(d_any.column_names)
-                elif hasattr(d_any, "columns"):
-                    cols = list(d_any.columns)
-                elif hasattr(d_any, "schema") and hasattr(d_any.schema, "names"):
-                    cols = list(d_any.schema.names)
-                else:
-                    raise ValueError("Cannot infer column names from Arrow stream; pass user_col and item_col.")
-                u_col = user_col or str(cols[0])
-                i_col = item_col or str(cols[1])
+        mod = getattr(type(data), "__module__", "") or ""
+        if hasattr(data, "__arrow_c_stream__") and not mod.startswith(("pandas", "polars")):
+            u_col, i_col = _infer_arrow_columns(data, user_col, item_col)
             indptr, indices, vals, row_labels, col_labels = _rust.arrow_to_csr(data, u_col, i_col, rating_col)
-            n_users = max(0, len(indptr) - 1)
-            n_items = len(col_labels)
             csr = sp.csr_matrix(
                 (
                     np.asarray(vals, dtype=np.float32),
                     np.asarray(indices, dtype=np.int32),
                     np.asarray(indptr, dtype=np.int64),
                 ),
-                shape=(n_users, n_items),
+                shape=(max(0, len(indptr) - 1), len(col_labels)),
             )
-            self._user_labels = [to_python_scalar(lbl) for lbl in row_labels]
-            self._item_labels = [to_python_scalar(lbl) for lbl in col_labels]
+            self._user_labels = [to_python_scalar(v) for v in row_labels]
+            self._item_labels = [to_python_scalar(v) for v in col_labels]
             self.item_names = self._item_labels
             self._user_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._user_labels)}
             self._item_map: dict[Any, int] = {lbl: idx for idx, lbl in enumerate(self._item_labels)}
@@ -129,47 +130,38 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         from .._internal._dependencies import import_optional_dependency
 
-        _pd = import_optional_dependency("pandas")
-        pl, is_polars_available = try_import_polars()
+        pd = import_optional_dependency("pandas")
+        pl, has_polars = try_import_polars()
+        frame = to_dataframe(data)
+        is_pl = has_polars and pl is not None and isinstance(frame, pl.DataFrame)
+        if not (isinstance(frame, pd.DataFrame) or is_pl):
+            raise TypeError(f"Expected Pandas/Polars/Spark/Arrow/DuckDB DataFrame, got {type(frame)}")
 
-        data = to_dataframe(data)
-
-        cols = list(data.columns)
+        cols = list(frame.columns)
         u_col = user_col or str(cols[0])
         i_col = item_col or str(cols[1])
 
-        is_polars = is_polars_available and isinstance(data, pl.DataFrame)
+        u_raw = frame[u_col].to_numpy() if is_pl else frame[u_col]
+        i_raw = frame[i_col].to_numpy() if is_pl else frame[i_col]
+        u_codes, u_uniques = pd.factorize(u_raw, sort=False)
+        i_codes, i_uniques = pd.factorize(i_raw, sort=True)
 
-        if not (isinstance(data, _pd.DataFrame) or is_polars):
-            raise TypeError(f"Expected Pandas/Polars/Spark/Arrow/DuckDB DataFrame, got {type(data)}")
-
-        u_data = data[u_col].to_numpy() if is_polars else data[u_col]
-        i_data = data[i_col].to_numpy() if is_polars else data[i_col]
-
-        user_codes, user_uniques = _pd.factorize(u_data, sort=False)
-        item_codes, item_uniques = _pd.factorize(i_data, sort=True)
-        n_users = len(user_uniques)
-        n_items = len(item_uniques)
-
-        values = (
-            np.asarray(data[rating_col], dtype=np.float32)
+        vals = (
+            np.asarray(frame[rating_col], dtype=np.float32)
             if rating_col is not None
-            else np.ones(len(user_codes), dtype=np.float32)
+            else np.ones(len(u_codes), dtype=np.float32)
         )
-        valid_mask = (user_codes >= 0) & (item_codes >= 0)
-        if not np.all(valid_mask):
-            user_codes = user_codes[valid_mask]
-            item_codes = item_codes[valid_mask]
-            values = values[valid_mask]
+        valid = (u_codes >= 0) & (i_codes >= 0)
+        if not np.all(valid):
+            u_codes, i_codes, vals = u_codes[valid], i_codes[valid], vals[valid]
 
-        csr = sp.csr_matrix(
-            (values, (user_codes.astype(np.int64), item_codes.astype(np.int64))),
-            shape=(n_users, n_items),
-        )
-        self._user_labels = [to_python_scalar(lbl) for lbl in user_uniques]
-        self._item_labels = [to_python_scalar(lbl) for lbl in item_uniques]
+        self._user_labels = [to_python_scalar(v) for v in u_uniques]
+        self._item_labels = [to_python_scalar(v) for v in i_uniques]
         self.item_names = self._item_labels
-        self._prepared_interactions = csr
+        self._prepared_interactions = sp.csr_matrix(
+            (vals, (u_codes.astype(np.int64), i_codes.astype(np.int64))),
+            shape=(len(u_uniques), len(i_uniques)),
+        )
         return self
 
     def _fit_transactions(
@@ -189,7 +181,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         Must be implemented by subclasses.
         """
-        pass
+        raise NotImplementedError
 
     @abstractmethod
     def recommend_items(
@@ -202,7 +194,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         Must be implemented by subclasses.
         """
-        pass
+        raise NotImplementedError
 
     def predict(self, user_id: int, item_id: int) -> float:
         """Predict the score for a user-item pair.
@@ -221,11 +213,9 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        ids, scores = self.recommend_items(user_id, n=self._n_items, exclude_seen=False)  # type: ignore[attr-defined]
-        idx = np.where(ids == item_id)[0]
-        if len(idx) == 0:
-            return 0.0
-        return float(scores[idx[0]])
+        ids, scores = self.recommend_items(user_id, n=self._n_items, exclude_seen=False)
+        hits = np.where(ids == item_id)[0]
+        return 0.0 if len(hits) == 0 else float(scores[hits[0]])
 
     def recommend_users(self, item_id: int, n: int = 10) -> tuple[Any, Any]:
         """Top-N users for an item.
@@ -274,18 +264,16 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
                 return mask
             if active_items.dtype != object:
                 if active_items.dtype == np.bool_ or not np.issubdtype(active_items.dtype, np.integer):
-                    raise ValueError(f"active_items must contain integer item indices, got dtype {active_items.dtype}.")
+                    raise ValueError(f"active_items must contain integer indices, got dtype {active_items.dtype}.")
                 if int(active_items.min()) < 0 or int(active_items.max()) >= n_items:
                     raise ValueError(f"active_items indices must lie in [0, {n_items}).")
                 mask[active_items] = True
                 return np.ascontiguousarray(mask, dtype=np.bool_)
 
-        for raw in active_items:
-            if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
-                raise ValueError(f"active_items elements must be integers (not bool), got {type(raw).__name__}.")
-            idx = int(raw)
+        for elem in active_items:
+            idx = _check_int(elem, "active_items element", np)
             if idx < 0 or idx >= n_items:
-                raise ValueError(f"active_items index {idx} is out of bounds for model with {n_items} items.")
+                raise ValueError(f"active_items index {idx} out of bounds for {n_items} items.")
             mask[idx] = True
         return np.ascontiguousarray(mask, dtype=np.bool_)
 
@@ -309,12 +297,10 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             return np.ascontiguousarray(arr, dtype=np.int32)
 
         out = np.empty(arr.size, dtype=np.int32)
-        for pos, raw in enumerate(arr):
-            if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
-                raise ValueError(f"candidate_ids elements must be integers (not bool), got {type(raw).__name__}.")
-            idx = int(raw)
+        for pos, elem in enumerate(arr):
+            idx = _check_int(elem, "candidate_ids element", np)
             if idx < 0 or idx >= n_items:
-                raise ValueError(f"candidate_ids index {idx} is out of bounds for model with {n_items} items.")
+                raise ValueError(f"candidate_ids index {idx} out of bounds for {n_items} items.")
             out[pos] = idx
         return out
 
@@ -326,26 +312,26 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        item_ids = self._validate_candidate_ids(items)
+        ids = self._validate_candidate_ids(items)
         if weights is None:
-            if item_ids.size == 0:
+            if ids.size == 0:
                 return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-            uniq = np.unique(item_ids).astype(np.int32, copy=False)
-            return np.ascontiguousarray(uniq, dtype=np.int32), np.ones(uniq.size, dtype=np.float32)
+            uniq = np.ascontiguousarray(np.unique(ids), dtype=np.int32)
+            return uniq, np.ones(uniq.size, dtype=np.float32)
 
         if isinstance(weights, (str, bytes, set, frozenset, dict)):
             raise ValueError("weights must be a 1-D numeric sequence matching items length.")
         w_arr = np.asarray(weights)
-        if w_arr.ndim != 1 or w_arr.size != item_ids.size:
-            raise ValueError(f"weights must be 1-D with length {item_ids.size}, got shape {w_arr.shape}.")
+        if w_arr.ndim != 1 or w_arr.size != ids.size:
+            raise ValueError(f"weights must be 1-D with length {ids.size}, got shape {w_arr.shape}.")
         if w_arr.size == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
         if w_arr.dtype == np.bool_:
             raise ValueError("weights must contain finite numeric values, not bool.")
         if w_arr.dtype == object:
-            for raw in w_arr:
-                if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.number)):
-                    raise ValueError(f"weights elements must be numeric (not bool), got {type(raw).__name__}.")
+            for elem in w_arr:
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, float, np.number)):
+                    raise ValueError(f"weights elements must be numeric (not bool), got {type(elem).__name__}.")
         elif not (np.issubdtype(w_arr.dtype, np.integer) or np.issubdtype(w_arr.dtype, np.floating)):
             raise ValueError(f"weights must contain finite numeric values, got dtype {w_arr.dtype}.")
 
@@ -353,25 +339,30 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         if not np.all(np.isfinite(w_f64)):
             raise ValueError("weights must contain only finite values.")
 
-        uniq, inv = np.unique(item_ids, return_inverse=True)
-        summed = np.zeros(uniq.size, dtype=np.float64)
-        np.add.at(summed, inv, w_f64)
-        if not np.all(np.isfinite(summed)):
+        uniq, inv = np.unique(ids, return_inverse=True)
+        acc = np.zeros(uniq.size, dtype=np.float64)
+        np.add.at(acc, inv, w_f64)
+        if not np.all(np.isfinite(acc)):
             raise ValueError("Aggregated item weights must be finite.")
-        summed_f32 = summed.astype(np.float32)
-        if not np.all(np.isfinite(summed_f32)):
+        acc_f32 = acc.astype(np.float32)
+        if not np.all(np.isfinite(acc_f32)):
             raise ValueError("Aggregated item weights overflow float32.")
-        return np.ascontiguousarray(uniq, dtype=np.int32), np.ascontiguousarray(summed_f32, dtype=np.float32)
+        return np.ascontiguousarray(uniq, dtype=np.int32), np.ascontiguousarray(acc_f32, dtype=np.float32)
 
     def _get_factor_biases(self) -> tuple[float, Any | None, Any | None]:
         """Return ``(global_bias, user_biases, item_biases)`` for factor-based models."""
-        gb_raw = getattr(self, "_global_bias", None)
-        if gb_raw is None:
-            gb_raw = getattr(self, "_global_mean", 0.0)
-        global_bias = float(gb_raw) if gb_raw is not None else 0.0
-        user_biases = getattr(self, "_user_biases", None)
-        item_biases = getattr(self, "_item_biases", None)
-        return global_bias, user_biases, item_biases
+        gb = getattr(self, "_global_bias", None)
+        if gb is None:
+            gb = getattr(self, "_global_mean", 0.0)
+        return (
+            0.0 if gb is None else float(gb),
+            getattr(self, "_user_biases", None),
+            getattr(self, "_item_biases", None),
+        )
+
+    def _require_fitted(self) -> None:
+        if not self.fitted:
+            raise RuntimeError("Model has not been fitted. Call .fit() first.")
 
     def score_candidates(self, user_id: int, candidate_ids: Any) -> Any:
         """Score an explicit 1-D sequence of candidate item IDs, preserving order and duplicates.
@@ -390,34 +381,33 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from .. import _rusket as _rust
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         try:
-            uf = self.user_factors
-            itf = self.item_factors
+            uf, itf = self.user_factors, self.item_factors
         except (AttributeError, NotImplementedError) as exc:
             raise NotImplementedError(f"{self.__class__.__name__} does not support score_candidates.") from exc
 
-        if isinstance(user_id, (bool, np.bool_)) or not isinstance(user_id, (int, np.integer)):
-            raise ValueError(f"user_id must be an integer, got {type(user_id).__name__}.")
-        uid = int(user_id)
+        uid = _check_int(user_id, "user_id", np)
         if uid < 0 or uid >= uf.shape[0]:
-            raise ValueError(f"user_id {uid} is out of bounds for model with {uf.shape[0]} users.")
+            raise ValueError(f"user_id {uid} out of bounds for {uf.shape[0]} users.")
 
         cids = self._validate_candidate_ids(candidate_ids)
         if cids.size == 0:
             return np.empty(0, dtype=np.float32)
 
-        global_bias, user_biases, item_biases = self._get_factor_biases()
-        u_bias = float(user_biases[uid]) if user_biases is not None else 0.0
-        ib_arr = None if item_biases is None else np.ascontiguousarray(item_biases, dtype=np.float32)
-        u_vec = np.ascontiguousarray(uf[uid], dtype=np.float32)
-        itf_arr = np.ascontiguousarray(itf, dtype=np.float32)
+        g_bias, u_biases, i_biases = self._get_factor_biases()
+        u_bias = float(u_biases[uid]) if u_biases is not None else 0.0
+        ib = None if i_biases is None else np.ascontiguousarray(i_biases, dtype=np.float32)
         return np.asarray(
             _rust.factor_score_candidates(
-                u_vec, itf_arr, cids, global_bias=global_bias, user_bias=u_bias, item_biases=ib_arr
+                np.ascontiguousarray(uf[uid], dtype=np.float32),
+                np.ascontiguousarray(itf, dtype=np.float32),
+                cids,
+                global_bias=g_bias,
+                user_bias=u_bias,
+                item_biases=ib,
             ),
             dtype=np.float32,
         )
@@ -451,29 +441,27 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         cids = self._validate_candidate_ids(candidate_ids)
+        limit: int | None = None
         if n is not None:
-            if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)):
-                raise ValueError(f"n must be an integer or None, got {type(n).__name__}.")
-            if int(n) < 0:
+            limit = _check_int(n, "n", np)
+            if limit < 0:
                 raise ValueError(f"n must be non-negative, got {n}.")
-            if int(n) == 0:
+            if limit == 0:
                 return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
         if cids.size == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
         scores = np.asarray(self.score_candidates(user_id, cids), dtype=np.float32)
-        valid = np.flatnonzero(np.isfinite(scores))
-        if valid.size == 0:
+        finite = np.flatnonzero(np.isfinite(scores))
+        if finite.size == 0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        v_ids = cids[valid]
-        v_scores = scores[valid]
-        order = np.lexsort((v_ids, -v_scores))
-        if n is not None:
-            order = order[: int(n)]
-        return v_ids[order].astype(np.int32), v_scores[order].astype(np.float32)
+        f_ids, f_scores = cids[finite], scores[finite]
+        order = np.lexsort((f_ids, -f_scores))
+        if limit is not None:
+            order = order[:limit]
+        return f_ids[order].astype(np.int32), f_scores[order].astype(np.float32)
 
     def recommend_from_items(
         self,
@@ -513,8 +501,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         from .._internal._validation import top_n_finite
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
         try:
@@ -522,27 +509,27 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         except (AttributeError, NotImplementedError) as exc:
             raise NotImplementedError(f"{self.__class__.__name__} does not support recommend_from_items.") from exc
 
-        active_mask = self._resolve_active_mask(active_items)
-        item_ids, item_weights = self._canonicalize_item_weights(items, weights)
-        if n == 0 or item_ids.size == 0 or (active_mask is not None and not np.any(active_mask)):
+        mask = self._resolve_active_mask(active_items)
+        ids, ws = self._canonicalize_item_weights(items, weights)
+        if n == 0 or ids.size == 0 or (mask is not None and not np.any(mask)):
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
-        denom = float(np.sum(np.abs(item_weights)))
+        denom = float(np.sum(np.abs(ws)))
         if denom == 0.0:
             return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
         itf_f32 = np.asarray(itf, dtype=np.float32)
-        q_vec = ((item_weights / denom) @ itf_f32[item_ids]).astype(np.float32, copy=False)
-        scores = np.asarray(itf_f32 @ q_vec, dtype=np.float32).copy()
-        global_bias, _, item_biases = self._get_factor_biases()
-        if global_bias != 0.0:
-            scores += np.float32(global_bias)
-        if item_biases is not None:
-            scores += np.asarray(item_biases, dtype=np.float32)
+        query = ((ws / denom) @ itf_f32[ids]).astype(np.float32, copy=False)
+        scores = np.asarray(itf_f32 @ query, dtype=np.float32).copy()
+        g_bias, _, i_biases = self._get_factor_biases()
+        if g_bias != 0.0:
+            scores += np.float32(g_bias)
+        if i_biases is not None:
+            scores += np.asarray(i_biases, dtype=np.float32)
         if exclude_seen:
-            scores[item_ids] = -np.inf
-        if active_mask is not None:
-            scores[~active_mask] = -np.inf
+            scores[ids] = -np.inf
+        if mask is not None:
+            scores[~mask] = -np.inf
         return top_n_finite(scores, n, index_dtype=np.int32)
 
     def similar_items(
@@ -573,11 +560,10 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             ``(item_ids, cosine_similarities)`` sorted in descending order with
             ascending item-ID tie breaking.
         """
-        from .._internal.similarity import similar_items
+        from .._internal.similarity import similar_items as _similar_items
 
-        _ = self.item_factors  # ensures fitted error precedes active_items validation
-        active_mask = self._resolve_active_mask(active_items)
-        return similar_items(self, item_id, n, active_mask=active_mask)
+        _ = self.item_factors
+        return _similar_items(self, item_id, n, active_mask=self._resolve_active_mask(active_items))
 
     def similar_items_batch(
         self,
@@ -605,22 +591,21 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
         q_ids = self._validate_candidate_ids(item_ids)
-        active_mask = self._resolve_active_mask(active_items)
+        mask = self._resolve_active_mask(active_items)
         out_ids = np.full((q_ids.size, n), -1, dtype=np.int32)
         out_scores = np.full((q_ids.size, n), -np.inf, dtype=np.float32)
-        if q_ids.size == 0 or n == 0 or (active_mask is not None and not np.any(active_mask)):
+        if q_ids.size == 0 or n == 0 or (mask is not None and not np.any(mask)):
             return out_ids, out_scores
-        for row_idx, q in enumerate(q_ids):
-            nbr_ids, nbr_scores = self.similar_items(int(q), n=n, active_items=active_items)
-            k = min(int(n), len(nbr_ids))
-            if k > 0:
-                out_ids[row_idx, :k] = nbr_ids[:k]
-                out_scores[row_idx, :k] = nbr_scores[:k]
+        for r, q in enumerate(q_ids):
+            nbrs, sc = self.similar_items(int(q), n=n, active_items=active_items)
+            cnt = min(int(n), len(nbrs))
+            if cnt > 0:
+                out_ids[r, :cnt] = nbrs[:cnt]
+                out_scores[r, :cnt] = sc[:cnt]
         return out_ids, out_scores
 
     def export_neighbors(
@@ -650,26 +635,25 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
 
         from .._internal._dependencies import import_optional_dependency
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         if n < 0:
             raise ValueError(f"n must be non-negative, got {n}.")
         pd = import_optional_dependency("pandas")
         n_items = int(self._n_items)
-        all_items = np.arange(n_items, dtype=np.int32)
-        nbr_ids, nbr_scores = self.similar_items_batch(all_items, n=n, active_items=active_items)
-        valid_mask = nbr_ids >= 0
-        src_col = np.repeat(all_items, n)[valid_mask.ravel()]
-        dst_col = nbr_ids[valid_mask]
-        score_col = nbr_scores[valid_mask].astype(np.float32, copy=False)
+        all_ids = np.arange(n_items, dtype=np.int32)
+        nbr_ids, nbr_scores = self.similar_items_batch(all_ids, n=n, active_items=active_items)
+        keep = nbr_ids >= 0
+        src = np.repeat(all_ids, n)[keep.ravel()]
+        dst = nbr_ids[keep]
+        scores = nbr_scores[keep].astype(np.float32, copy=False)
         if include_labels and self._item_labels is not None and len(self._item_labels) == n_items:
-            labels_arr = np.asarray(self._item_labels, dtype=object)
-            item_out: Any = labels_arr[src_col]
-            nbr_out: Any = labels_arr[dst_col]
+            lbls = np.asarray(self._item_labels, dtype=object)
+            item_col: Any = lbls[src]
+            nbr_col: Any = lbls[dst]
         else:
-            item_out = src_col.astype(np.int32, copy=False)
-            nbr_out = dst_col.astype(np.int32, copy=False)
-        return pd.DataFrame({"item_id": item_out, "neighbor_id": nbr_out, "score": score_col})
+            item_col = src.astype(np.int32, copy=False)
+            nbr_col = dst.astype(np.int32, copy=False)
+        return pd.DataFrame({"item_id": item_col, "neighbor_id": nbr_col, "score": scores})
 
     def explain(
         self,
@@ -703,39 +687,35 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from .. import _rusket as _rust
         from ..recommenders.graph_prior import _factor_explanation_from_rust
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
+        self._require_fitted()
         try:
-            uf = self.user_factors
-            itf = self.item_factors
+            uf, itf = self.user_factors, self.item_factors
         except (AttributeError, NotImplementedError) as exc:
             raise NotImplementedError(f"{self.__class__.__name__} does not support explain.") from exc
 
-        if isinstance(user_or_items, (bool, np.bool_)) or not isinstance(user_or_items, (int, np.integer)):
-            raise ValueError(f"user_or_items must be an integer user_id, got {type(user_or_items).__name__}.")
-        if isinstance(item_id, (bool, np.bool_)) or not isinstance(item_id, (int, np.integer)):
-            raise ValueError(f"item_id must be an integer, got {type(item_id).__name__}.")
-        if isinstance(top_k, (bool, np.bool_)) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
-            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}.")
-        uid, iid = int(user_or_items), int(item_id)
+        uid = _check_int(user_or_items, "user_or_items", np)
+        iid = _check_int(item_id, "item_id", np)
+        k = _check_int(top_k, "top_k", np)
+        if k < 0:
+            raise ValueError(f"top_k must be non-negative, got {top_k!r}.")
         if uid < 0 or uid >= uf.shape[0]:
-            raise ValueError(f"user_id {uid} is out of bounds for model with {uf.shape[0]} users.")
+            raise ValueError(f"user_id {uid} out of bounds for {uf.shape[0]} users.")
         if iid < 0 or iid >= itf.shape[0]:
-            raise ValueError(f"item_id {iid} is out of bounds for model with {itf.shape[0]} items.")
+            raise ValueError(f"item_id {iid} out of bounds for {itf.shape[0]} items.")
 
-        global_bias, user_biases, item_biases = self._get_factor_biases()
+        g_bias, u_biases, i_biases = self._get_factor_biases()
         bias = (
-            global_bias
-            + (float(user_biases[uid]) if user_biases is not None else 0.0)
-            + (float(item_biases[iid]) if item_biases is not None else 0.0)
+            g_bias
+            + (float(u_biases[uid]) if u_biases is not None else 0.0)
+            + (float(i_biases[iid]) if i_biases is not None else 0.0)
         )
         raw = _rust.explain_factor_score(
             np.ascontiguousarray(uf[uid], dtype=np.float32),
             np.ascontiguousarray(itf[iid], dtype=np.float32),
-            top_k=int(top_k),
+            top_k=k,
             bias=bias,
             item_id=iid,
             sort_by_abs=True,
@@ -767,12 +747,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         from ..export.factors import export_item_factors
 
-        return export_item_factors(
-            self,
-            include_labels=include_labels,
-            normalize=normalize,
-            format=format,
-        )
+        return export_item_factors(self, include_labels=include_labels, normalize=normalize, format=format)
 
     def export_user_factors(
         self,
@@ -797,14 +772,9 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
             A DataFrame with columns ``user_id``, optionally ``user_label``,
             and ``vector``.
         """
-        from ..export.factors import export_user_factors
+        from ..export.factors import export_user_factors as _export_user_factors
 
-        return export_user_factors(
-            self,
-            include_labels=include_labels,
-            normalize=normalize,
-            format=format,
-        )
+        return _export_user_factors(self, include_labels=include_labels, normalize=normalize, format=format)
 
     def recommend_table(
         self,
@@ -839,88 +809,65 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         """
         import numpy as np
 
-        from .. import _rusket as _rust  # type: ignore[attr-defined]
+        from .. import _rusket as _rust
 
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call .fit() first.")
-
+        self._require_fitted()
         n_users = int(getattr(self, "_n_users", 0))
-        user_labels = self._user_labels
-        item_labels = self._item_labels if self._item_labels is not None else self.item_names
-        user_map = getattr(self, "_user_map", None)
-        if user_map is None and user_labels is not None:
-            user_map = {lbl: idx for idx, lbl in enumerate(user_labels)}
+        u_labels = self._user_labels
+        i_labels = self._item_labels if self._item_labels is not None else self.item_names
+        u_map = getattr(self, "_user_map", None)
+        if u_map is None and u_labels is not None:
+            u_map = {lbl: idx for idx, lbl in enumerate(u_labels)}
+        ext_mode = bool(getattr(self, "_external_id_recommend", False))
 
-        external_id_rec = bool(getattr(self, "_external_id_recommend", False))
+        def _label_at(labels: list[Any] | None, idx: int) -> str:
+            return str(labels[idx]) if labels is not None and idx < len(labels) else str(idx)
 
-        target_keys: list[tuple[Any, str]] = []
+        def _resolve_user(raw_u: Any) -> tuple[Any, str]:
+            u_py = to_python_scalar(raw_u)
+            is_valid_idx = (
+                isinstance(u_py, (int, np.integer)) and not isinstance(u_py, bool) and 0 <= int(u_py) < n_users
+            )
+            if ext_mode and u_map is not None:
+                if u_py in u_map:
+                    return u_py, str(u_py)
+                if str(u_py) in u_map:
+                    return str(u_py), str(u_py)
+                if is_valid_idx:
+                    idx = int(u_py)
+                    ext = u_labels[idx] if u_labels is not None and idx < len(u_labels) else idx
+                    return ext, str(ext)
+                raise ValueError(f"Unknown user {raw_u!r} for model with {n_users} users.")
+            if u_map is not None and u_py in u_map:
+                idx = int(u_map[u_py])
+                return idx, _label_at(u_labels, idx)
+            if u_map is not None and str(u_py) in u_map:
+                idx = int(u_map[str(u_py)])
+                return idx, _label_at(u_labels, idx)
+            if is_valid_idx:
+                idx = int(u_py)
+                return idx, _label_at(u_labels, idx)
+            raise ValueError(f"Unknown user {raw_u!r} for model with {n_users} users.")
+
         if users is None:
-            if external_id_rec and user_map is not None:
-                target_keys = [(ext_u, str(ext_u)) for ext_u in user_map]
+            if ext_mode and u_map is not None:
+                targets = [(ext_u, str(ext_u)) for ext_u in u_map]
             else:
-                target_keys = [
-                    (
-                        u_idx,
-                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx),
-                    )
-                    for u_idx in range(n_users)
-                ]
+                targets = [(idx, _label_at(u_labels, idx)) for idx in range(n_users)]
         else:
-            for u in users:
-                u_py = to_python_scalar(u)
-                if external_id_rec and user_map is not None:
-                    if u_py in user_map:
-                        target_keys.append((u_py, str(u_py)))
-                    elif str(u_py) in user_map:
-                        target_keys.append((str(u_py), str(u_py)))
-                    elif (
-                        isinstance(u_py, (int, np.integer)) and not isinstance(u_py, bool) and 0 <= int(u_py) < n_users
-                    ):
-                        u_idx = int(u_py)
-                        ext_u = user_labels[u_idx] if user_labels is not None and u_idx < len(user_labels) else u_idx
-                        target_keys.append((ext_u, str(ext_u)))
-                    else:
-                        raise ValueError(f"Unknown user {u!r} for model with {n_users} users.")
-                elif user_map is not None and u_py in user_map:
-                    u_idx = int(user_map[u_py])
-                    u_str = (
-                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
-                    )
-                    target_keys.append((u_idx, u_str))
-                elif user_map is not None and str(u_py) in user_map:
-                    u_idx = int(user_map[str(u_py)])
-                    u_str = (
-                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
-                    )
-                    target_keys.append((u_idx, u_str))
-                elif isinstance(u_py, (int, np.integer)) and not isinstance(u_py, bool) and 0 <= int(u_py) < n_users:
-                    u_idx = int(u_py)
-                    u_str = (
-                        str(user_labels[u_idx]) if user_labels is not None and u_idx < len(user_labels) else str(u_idx)
-                    )
-                    target_keys.append((u_idx, u_str))
-                else:
-                    raise ValueError(f"Unknown user {u!r} for model with {n_users} users.")
+            targets = [_resolve_user(u) for u in users]
 
-        out_users: list[str] = []
-        out_items: list[str] = []
-        out_scores: list[float] = []
-
-        for u_arg, u_str in target_keys:
+        out_u: list[str] = []
+        out_i: list[str] = []
+        out_s: list[float] = []
+        for u_arg, u_str in targets:
             ids, scores = self.recommend_items(u_arg, n=n, exclude_seen=exclude_seen)
-            for i_raw, s_raw in zip(ids, scores, strict=False):
-                if external_id_rec:
-                    i_str = str(to_python_scalar(i_raw))
-                else:
-                    i_idx = int(i_raw)
-                    i_str = (
-                        str(item_labels[i_idx]) if item_labels is not None and i_idx < len(item_labels) else str(i_idx)
-                    )
-                out_users.append(u_str)
-                out_items.append(i_str)
-                out_scores.append(float(s_raw))
-
-        return _rust.make_recommendations_table(out_users, out_items, out_scores)
+            for raw_i, raw_s in zip(ids, scores, strict=False):
+                i_str = str(to_python_scalar(raw_i)) if ext_mode else _label_at(i_labels, int(raw_i))
+                out_u.append(u_str)
+                out_i.append(i_str)
+                out_s.append(float(raw_s))
+        return _rust.make_recommendations_table(out_u, out_i, out_s)
 
     def visualize_factors(self, labels: bool = True, n_items: int | None = None) -> Any:
         """Visualizes the item latent space in 3D using PCA.

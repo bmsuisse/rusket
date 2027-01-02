@@ -1,42 +1,29 @@
-//! Asymmetric MIPS-to-Cosine transforms and row L2 normalization for vector databases.
-//!
-//! Converts dot-product collaborative filtering factors (optionally with item biases)
-//! into cosine-equivalent vectors for databases such as Meilisearch that index cosine
-//! similarity:
-//!
-//! ```text
-//! z_i   = [v_i, b_i]   (if item_biases present)  or  v_i
-//! z'_i  = [z_i / M, sqrt(1 - ||z_i||^2 / M^2)]
-//! q_u   = [u, 1]       (if has_bias)             or  u
-//! q'_u  = [q_u / ||q_u||, 0]
-//! cos(q'_u, z'_i) = (u . v_i + b_i) / (M * ||q_u||)
-//! ```
-//!
-//! Never run item-to-item `/similar` on MIPS-augmented vectors — low-norm tail items
-//! share a residual coordinate near `1.0` and collapse together. Use [`l2_normalize_rows`]
-//! on a separate embedder (e.g., `cf_cos`) for item-to-item similarity.
-
 use crate::error::{Error, Result};
 
-fn check_matrix_len(len: usize, rows: usize, dim: usize, name: &str) -> Result<()> {
+fn validate_dense(buf: &[f32], rows: usize, dim: usize, name: &str) -> Result<()> {
     let expected = rows
         .checked_mul(dim)
-        .ok_or_else(|| Error::CapacityExceeded(format!("{name} shape ({rows}, {dim}) overflows usize")))?;
-    if len != expected {
+        .ok_or_else(|| Error::CapacityExceeded(format!("{name} shape ({rows}, {dim}) overflow")))?;
+    if buf.len() != expected {
         return Err(Error::InvalidShape(format!(
-            "expected {name} length {expected} ({rows} x {dim}), got {len}"
+            "{name} len {} != ({rows} * {dim})",
+            buf.len()
         )));
+    }
+    if buf.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(format!("{name} contains non-finite values")));
     }
     Ok(())
 }
 
-/// Transform row-major item factor vectors `(n_items, dim)` into MIPS-to-Cosine space.
-///
-/// Returns `(augmented_items, m_norm, out_dim)` where `out_dim = dim + (if item_biases.is_some() { 2 } else { 1 })`.
-///
-/// If `max_norm` is `Some(m)`, `m` is validated against every item norm (rejecting overflow
-/// beyond `1e-6` tolerance) so incremental exports preserve a single catalog-wide scale `M`.
-/// If `max_norm` is `None`, `M = max_i ||z_i|| * headroom` (or `1.0` for an all-zero catalog).
+fn row_norm_sq_f64(row: &[f32]) -> f64 {
+    row.iter().fold(0.0f64, |acc, &v| {
+        let f = v as f64;
+        acc + f * f
+    })
+}
+
+// Asymmetric MIPS-to-cosine transform: appends optional bias and residual sqrt(1 - ||z||^2 / M^2).
 pub fn mips_to_cosine_items(
     item_factors: &[f32],
     n_items: usize,
@@ -45,31 +32,23 @@ pub fn mips_to_cosine_items(
     max_norm: Option<f32>,
     headroom: f32,
 ) -> Result<(Vec<f32>, f32, usize)> {
-    check_matrix_len(item_factors.len(), n_items, dim, "item_factors")?;
+    validate_dense(item_factors, n_items, dim, "item_factors")?;
     if !headroom.is_finite() || headroom < 1.0 {
         return Err(Error::InvalidParameter("headroom must be finite and >= 1.0".into()));
     }
     if let Some(ib) = item_biases {
         if ib.len() != n_items {
             return Err(Error::InvalidShape(format!(
-                "item_biases length ({}) must equal n_items ({n_items})",
+                "item_biases len {} != {n_items}",
                 ib.len()
             )));
         }
         if ib.iter().any(|v| !v.is_finite()) {
-            return Err(Error::InvalidParameter(
-                "item_biases must contain only finite values".into(),
-            ));
+            return Err(Error::InvalidParameter("item_biases contains non-finite values".into()));
         }
     }
-    if item_factors.iter().any(|v| !v.is_finite()) {
-        return Err(Error::InvalidParameter(
-            "item_factors must contain only finite values".into(),
-        ));
-    }
 
-    let has_bias = item_biases.is_some();
-    let out_dim = dim + if has_bias { 2 } else { 1 };
+    let out_dim = dim + if item_biases.is_some() { 2 } else { 1 };
     if n_items == 0 {
         let m = max_norm.unwrap_or(1.0);
         if !m.is_finite() || m <= 0.0 {
@@ -79,141 +58,99 @@ pub fn mips_to_cosine_items(
     }
 
     let mut norms_sq = Vec::with_capacity(n_items);
-    let mut observed_max = 0.0f64;
+    let mut peak_norm = 0.0f64;
     for i in 0..n_items {
-        let row = &item_factors[i * dim..(i + 1) * dim];
-        let mut nsq = 0.0f64;
-        for &v in row {
-            let vf = v as f64;
-            nsq += vf * vf;
-        }
+        let mut nsq = row_norm_sq_f64(&item_factors[i * dim..(i + 1) * dim]);
         if let Some(ib) = item_biases {
-            let bf = ib[i] as f64;
-            nsq += bf * bf;
+            let b = ib[i] as f64;
+            nsq += b * b;
         }
         if !nsq.is_finite() {
-            return Err(Error::InvalidParameter(format!("item {i} norm overflows f64")));
+            return Err(Error::InvalidParameter(format!("item {i} norm overflow")));
         }
-        let nrm = nsq.sqrt();
-        if nrm > observed_max {
-            observed_max = nrm;
-        }
+        peak_norm = peak_norm.max(nsq.sqrt());
         norms_sq.push(nsq);
     }
 
-    let m_f64 = match max_norm {
+    let scale_m = match max_norm {
         Some(m) => {
             if !m.is_finite() || m <= 0.0 {
                 return Err(Error::InvalidParameter("max_norm must be finite and > 0".into()));
             }
             let mf = m as f64;
-            let tol = 1e-6 * mf.max(1.0);
-            if observed_max > mf + tol {
+            if peak_norm > mf + 1e-6 * mf.max(1.0) {
                 return Err(Error::InvalidParameter(format!(
-                    "item norm {observed_max:.6} exceeds persisted max_norm {mf:.6}; re-export full catalog with a larger max_norm"
+                    "item norm {peak_norm:.6} exceeds max_norm {mf:.6}"
                 )));
             }
             mf
         }
-        None => {
-            if observed_max == 0.0 {
-                1.0
-            } else {
-                observed_max * (headroom as f64)
-            }
-        }
+        None if peak_norm == 0.0 => 1.0,
+        None => peak_norm * headroom as f64,
     };
-    let inv_m = 1.0 / m_f64;
-    let m_sq = m_f64 * m_f64;
 
+    let inv_m = 1.0 / scale_m;
+    let m_sq = scale_m * scale_m;
     let mut out = vec![0.0f32; n_items * out_dim];
+
     for i in 0..n_items {
         let src = &item_factors[i * dim..(i + 1) * dim];
         let dst = &mut out[i * out_dim..(i + 1) * out_dim];
-        for (d, &v) in src.iter().enumerate() {
-            dst[d] = (v as f64 * inv_m) as f32;
+        for (o, &v) in dst[..dim].iter_mut().zip(src) {
+            *o = (v as f64 * inv_m) as f32;
         }
         if let Some(ib) = item_biases {
             dst[dim] = (ib[i] as f64 * inv_m) as f32;
         }
-        let rem = 1.0 - norms_sq[i] / m_sq;
-        let rem_clamped = if rem >= 0.0 {
-            rem
-        } else if rem >= -1e-6 {
-            0.0
-        } else {
+        let residual = 1.0 - norms_sq[i] / m_sq;
+        if residual < -1e-6 {
             return Err(Error::InvalidParameter(format!(
-                "negative residual norm^2 ({rem}) for item {i}"
+                "negative residual norm^2 ({residual}) at item {i}"
             )));
-        };
-        dst[out_dim - 1] = rem_clamped.sqrt() as f32;
+        }
+        dst[out_dim - 1] = residual.max(0.0).sqrt() as f32;
     }
 
-    Ok((out, m_f64 as f32, out_dim))
+    Ok((out, scale_m as f32, out_dim))
 }
 
-/// Transform row-major user factor vectors `(n_users, dim)` into MIPS-to-Cosine query space.
-///
-/// Returns `(augmented_queries, out_dim)` where `out_dim = dim + (if has_bias { 2 } else { 1 })`.
-/// Zero-norm unbiased queries emit all-zero vectors safely.
 pub fn mips_to_cosine_queries(
     user_factors: &[f32],
     n_users: usize,
     dim: usize,
     has_bias: bool,
 ) -> Result<(Vec<f32>, usize)> {
-    check_matrix_len(user_factors.len(), n_users, dim, "user_factors")?;
-    if user_factors.iter().any(|v| !v.is_finite()) {
-        return Err(Error::InvalidParameter(
-            "user_factors must contain only finite values".into(),
-        ));
-    }
+    validate_dense(user_factors, n_users, dim, "user_factors")?;
     let out_dim = dim + if has_bias { 2 } else { 1 };
     let mut out = vec![0.0f32; n_users * out_dim];
+
     for u in 0..n_users {
         let src = &user_factors[u * dim..(u + 1) * dim];
         let dst = &mut out[u * out_dim..(u + 1) * out_dim];
-        let mut nsq = 0.0f64;
-        for &v in src {
-            let vf = v as f64;
-            nsq += vf * vf;
-        }
-        if has_bias {
-            nsq += 1.0;
-        }
-        let nrm = nsq.sqrt();
-        if nrm > 0.0 && nrm.is_finite() {
-            let inv = 1.0 / nrm;
-            for (d, &v) in src.iter().enumerate() {
-                dst[d] = (v as f64 * inv) as f32;
+        let nsq = row_norm_sq_f64(src) + if has_bias { 1.0 } else { 0.0 };
+        let norm = nsq.sqrt();
+        if norm > 0.0 && norm.is_finite() {
+            let inv = 1.0 / norm;
+            for (o, &v) in dst[..dim].iter_mut().zip(src) {
+                *o = (v as f64 * inv) as f32;
             }
             if has_bias {
                 dst[dim] = inv as f32;
             }
         }
-        // Trailing coordinate dst[out_dim - 1] stays 0.0.
     }
     Ok((out, out_dim))
 }
 
-/// L2-normalize each row of a row-major `(n_rows, dim)` matrix (zero rows remain zero).
 pub fn l2_normalize_rows(matrix: &[f32], n_rows: usize, dim: usize) -> Result<Vec<f32>> {
-    check_matrix_len(matrix.len(), n_rows, dim, "matrix")?;
-    if matrix.iter().any(|v| !v.is_finite()) {
-        return Err(Error::InvalidParameter("matrix must contain only finite values".into()));
-    }
+    validate_dense(matrix, n_rows, dim, "matrix")?;
     let mut out = vec![0.0f32; n_rows * dim];
     for r in 0..n_rows {
         let src = &matrix[r * dim..(r + 1) * dim];
         let dst = &mut out[r * dim..(r + 1) * dim];
-        let mut nsq = 0.0f64;
-        for &v in src {
-            let vf = v as f64;
-            nsq += vf * vf;
-        }
-        let nrm = nsq.sqrt();
-        if nrm > 0.0 && nrm.is_finite() {
-            let inv = 1.0 / nrm;
+        let norm = row_norm_sq_f64(src).sqrt();
+        if norm > 0.0 && norm.is_finite() {
+            let inv = 1.0 / norm;
             for (o, &v) in dst.iter_mut().zip(src) {
                 *o = (v as f64 * inv) as f32;
             }

@@ -213,3 +213,33 @@ fn user_purchase_serde_roundtrip_legacy_and_validation() {
         assert!(bad.validate().is_err(), "expected error for {bad_entry:?}");
     }
 }
+
+#[test]
+fn first_links_validation_checks_pos_against_anchor_positions_and_item_bounds() {
+    let seqs = vec![vec![0, 1, 2], vec![0, 1, 2]];
+    let base = NextItemTransition::new()
+        .with_first_item_weight(1.0)
+        .with_anchor_positions(5) // > n_items (3)
+        .fit(&seqs, 3, None, None, None, None, None, None, None)
+        .unwrap();
+
+    // Valid pos <= anchor_positions even when pos > n_items (4 > 3, 4 <= 5).
+    let mut valid = base.clone();
+    valid.first_links.insert((4, 0), vec![(1, 1.0)]);
+    assert!(valid.validate().is_ok());
+
+    // Invalid pos == 0.
+    let mut bad_zero = base.clone();
+    bad_zero.first_links.insert((0, 0), vec![(1, 1.0)]);
+    assert!(bad_zero.validate().is_err());
+
+    // Invalid pos > anchor_positions.
+    let mut bad_pos = base.clone();
+    bad_pos.first_links.insert((6, 0), vec![(1, 1.0)]);
+    assert!(bad_pos.validate().is_err());
+
+    // Invalid first >= n_items.
+    let mut bad_item = base;
+    bad_item.first_links.insert((1, 3), vec![(1, 1.0)]);
+    assert!(bad_item.validate().is_err());
+}

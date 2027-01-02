@@ -1,5 +1,3 @@
-//! Directed sparse typed item-item prior graphs and blending (Amazon COSMO hook).
-
 use ahash::AHashMap;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -8,29 +6,20 @@ use crate::data::CsrView;
 use crate::error::{Error, Result};
 use crate::math::scoring::cmp_score_desc;
 
-/// Per-row normalization applied to a [`SparsePrior`] graph after edge aggregation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "serde", feature = "safetensors"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum RowNorm {
-    /// Leave aggregated edge weights unnormalized.
     None,
-    /// Scale each non-empty row so its edge weights sum to `1.0`.
     L1,
-    /// Scale each non-empty row to unit Euclidean (`L2`) norm.
     L2,
 }
 
-/// Directed sparse typed item-item prior graph stored as canonical ascending-column CSR.
-///
-/// Each stored edge `(src, dst)` retains its aggregated per-relation provenance
-/// `Vec<(relation_id, scaled_weight)>` sorted by ascending `relation_id`, normalized
-/// by the exact same row factor as `data` so provenance sums match `data`.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "SparsePriorRaw"))]
+#[cfg_attr(feature = "serde", serde(try_from = "SparsePriorWire"))]
 pub struct SparsePrior {
     n_items: usize,
     indptr: Vec<i64>,
@@ -42,7 +31,7 @@ pub struct SparsePrior {
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-struct SparsePriorRaw {
+struct SparsePriorWire {
     n_items: usize,
     indptr: Vec<i64>,
     indices: Vec<i32>,
@@ -52,30 +41,41 @@ struct SparsePriorRaw {
 }
 
 #[cfg(feature = "serde")]
-impl TryFrom<SparsePriorRaw> for SparsePrior {
+impl TryFrom<SparsePriorWire> for SparsePrior {
     type Error = String;
 
-    fn try_from(raw: SparsePriorRaw) -> std::result::Result<Self, Self::Error> {
+    fn try_from(wire: SparsePriorWire) -> std::result::Result<Self, Self::Error> {
         let prior = Self {
-            n_items: raw.n_items,
-            indptr: raw.indptr,
-            indices: raw.indices,
-            data: raw.data,
-            row_norm: raw.row_norm,
-            edge_relations: raw.edge_relations,
+            n_items: wire.n_items,
+            indptr: wire.indptr,
+            indices: wire.indices,
+            data: wire.data,
+            row_norm: wire.row_norm,
+            edge_relations: wire.edge_relations,
         };
         prior.validate()?;
         Ok(prior)
     }
 }
 
+type MergedEdge = (i32, f64, Vec<(u32, f64)>);
+
+fn compute_row_scale(weights: &[MergedEdge], norm: RowNorm, row_idx: usize) -> Result<f64> {
+    let denom = match norm {
+        RowNorm::None => return Ok(1.0),
+        RowNorm::L1 => weights.iter().map(|&(_, w, _)| w).sum::<f64>(),
+        RowNorm::L2 => weights.iter().map(|&(_, w, _)| w * w).sum::<f64>().sqrt(),
+    };
+    let scale = if denom > 0.0 { 1.0 / denom } else { 1.0 };
+    if !scale.is_finite() {
+        return Err(Error::NumericalFailure(format!(
+            "non-finite row normalization factor at row {row_idx}"
+        )));
+    }
+    Ok(scale)
+}
+
 impl SparsePrior {
-    /// Construct a canonical directed [`SparsePrior`] from typed COO edges `src -> dst`.
-    ///
-    /// Duplicate `(src, dst)` edges are aggregated deterministically by summing scaled
-    /// weights (`weight * relation_weights[rel_id]`) and merging per-relation provenance
-    /// sorted by ascending `relation_id`. Self-edges are dropped when `drop_self_edges` is `true`,
-    /// and zero-weight edges are omitted after aggregation.
     #[allow(clippy::too_many_arguments)]
     pub fn from_edges(
         n_items: usize,
@@ -93,7 +93,7 @@ impl SparsePrior {
         let n_edges = src.len();
         if dst.len() != n_edges || weights.len() != n_edges {
             return Err(Error::InvalidShape(format!(
-                "edge array lengths must match: src={n_edges}, dst={}, weights={}",
+                "edge slice length mismatch: src={n_edges}, dst={}, weights={}",
                 dst.len(),
                 weights.len()
             )));
@@ -102,74 +102,66 @@ impl SparsePrior {
             && rids.len() != n_edges
         {
             return Err(Error::InvalidShape(format!(
-                "relation_ids length ({}) must match src length ({n_edges})",
+                "relation_ids len ({}) != src len ({n_edges})",
                 rids.len()
             )));
         }
         if let Some(rw) = relation_weights {
-            for (rel_idx, &w) in rw.iter().enumerate() {
+            for (idx, &w) in rw.iter().enumerate() {
                 if !w.is_finite() || w < 0.0 {
                     return Err(Error::InvalidParameter(format!(
-                        "relation_weights[{rel_idx}] must be finite and >= 0, got {w}"
+                        "relation_weights[{idx}] must be finite and >= 0, got {w}"
                     )));
                 }
             }
         }
 
-        // Pass 1: validate all edges and count retained entries per source row.
-        let mut counts = vec![0usize; n_items + 1];
-        for idx in 0..n_edges {
-            let s = src[idx];
-            let d = dst[idx];
-            let w = weights[idx];
+        // Validate edges and count kept entries per source row before scattering.
+        let mut offsets = vec![0usize; n_items + 1];
+        for i in 0..n_edges {
+            let (s, d, w) = (src[i], dst[i], weights[i]);
             if s < 0 || (s as usize) >= n_items {
                 return Err(Error::InvalidIndex(format!(
-                    "src[{idx}]={s} out of bounds for n_items={n_items}"
+                    "src[{i}]={s} out of bounds for n_items={n_items}"
                 )));
             }
             if d < 0 || (d as usize) >= n_items {
                 return Err(Error::InvalidIndex(format!(
-                    "dst[{idx}]={d} out of bounds for n_items={n_items}"
+                    "dst[{i}]={d} out of bounds for n_items={n_items}"
                 )));
             }
             if !w.is_finite() || w < 0.0 {
                 return Err(Error::InvalidParameter(format!(
-                    "weights[{idx}] must be finite and >= 0, got {w}"
+                    "weights[{i}] must be finite and >= 0, got {w}"
                 )));
             }
-            let rel_id = relation_ids.map_or(0, |rids| rids[idx]);
-            let rel_scale = match relation_weights {
-                Some(rw) => {
-                    let r_idx = rel_id as usize;
-                    if r_idx >= rw.len() {
-                        return Err(Error::InvalidIndex(format!(
-                            "relation_ids[{idx}]={rel_id} out of bounds for relation_weights len {}",
-                            rw.len()
-                        )));
-                    }
-                    rw[r_idx]
-                }
+            let rid = relation_ids.map_or(0u32, |r| r[i]);
+            let r_scale = match relation_weights {
+                Some(rw) => *rw.get(rid as usize).ok_or_else(|| {
+                    Error::InvalidIndex(format!(
+                        "relation_ids[{i}]={rid} out of bounds for relation_weights len {}",
+                        rw.len()
+                    ))
+                })?,
                 None => 1.0,
             };
-            let scaled = (w as f64) * (rel_scale as f64);
+            let scaled = (w as f64) * (r_scale as f64);
             if !scaled.is_finite() {
-                return Err(Error::NumericalFailure(format!(
-                    "scaled edge weight overflowed at edge {idx}"
-                )));
+                return Err(Error::NumericalFailure(format!("edge weight overflow at index {i}")));
             }
-            if !(drop_self_edges && s == d) && scaled > 0.0 {
-                counts[s as usize + 1] += 1;
+            if scaled > 0.0 && !(drop_self_edges && s == d) {
+                offsets[s as usize + 1] += 1;
             }
         }
 
         for r in 0..n_items {
-            counts[r + 1] += counts[r];
+            offsets[r + 1] += offsets[r];
         }
-        let total_kept = counts[n_items];
-        if total_kept == 0 {
+        let kept = offsets[n_items];
+        if kept == 0 {
             return Ok(Self {
                 n_items,
-                indptr: vec![0_i64; n_items + 1],
+                indptr: vec![0i64; n_items + 1],
                 indices: Vec::new(),
                 data: Vec::new(),
                 row_norm,
@@ -177,106 +169,85 @@ impl SparsePrior {
             });
         }
 
-        // Pass 2: scatter retained edges into a single flat buffer grouped by source row.
-        let mut flat = vec![(0_i32, 0_u32, 0.0_f64); total_kept];
-        let mut cursor = counts[..n_items].to_vec();
-        for idx in 0..n_edges {
-            let s = src[idx];
-            let d = dst[idx];
+        let mut bucketed = vec![(0i32, 0u32, 0.0f64); kept];
+        let mut write_pos = offsets[..n_items].to_vec();
+        for i in 0..n_edges {
+            let (s, d) = (src[i], dst[i]);
             if drop_self_edges && s == d {
                 continue;
             }
-            let rel_id = relation_ids.map_or(0, |rids| rids[idx]);
-            let rel_scale = relation_weights.map_or(1.0, |rw| rw[rel_id as usize]);
-            let scaled = (weights[idx] as f64) * (rel_scale as f64);
+            let rid = relation_ids.map_or(0u32, |r| r[i]);
+            let r_scale = relation_weights.map_or(1.0, |rw| rw[rid as usize]);
+            let scaled = (weights[i] as f64) * (r_scale as f64);
             if scaled > 0.0 {
                 let row = s as usize;
-                let pos = cursor[row];
-                flat[pos] = (d, rel_id, scaled);
-                cursor[row] += 1;
+                let dst_slot = write_pos[row];
+                bucketed[dst_slot] = (d, rid, scaled);
+                write_pos[row] += 1;
             }
         }
 
-        // Pass 3: per row, sort by (dst, rel_id), aggregate duplicates, and apply row norm.
         let mut indptr = Vec::with_capacity(n_items + 1);
-        let mut indices = Vec::with_capacity(total_kept);
-        let mut data = Vec::with_capacity(total_kept);
-        let mut edge_relations = Vec::with_capacity(total_kept);
-        indptr.push(0_i64);
+        let mut indices = Vec::with_capacity(kept);
+        let mut data = Vec::with_capacity(kept);
+        let mut edge_relations = Vec::with_capacity(kept);
+        indptr.push(0i64);
 
-        type RowEdge = (i32, f64, Vec<(u32, f64)>);
-        let mut row_edges: Vec<RowEdge> = Vec::new();
+        let mut merged_row: Vec<MergedEdge> = Vec::new();
         for r in 0..n_items {
-            let start = counts[r];
-            let end = counts[r + 1];
-            if start < end {
-                let slice = &mut flat[start..end];
-                slice.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let lo = offsets[r];
+            let hi = offsets[r + 1];
+            if lo < hi {
+                let entries = &mut bucketed[lo..hi];
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                merged_row.clear();
 
-                row_edges.clear();
-                let mut pos = 0usize;
-                while pos < slice.len() {
-                    let cur_dst = slice[pos].0;
-                    let mut rels: Vec<(u32, f64)> = Vec::new();
-                    let mut edge_sum = 0.0_f64;
-                    while pos < slice.len() && slice[pos].0 == cur_dst {
-                        let cur_rel = slice[pos].1;
-                        let mut rel_sum = 0.0_f64;
-                        while pos < slice.len() && slice[pos].0 == cur_dst && slice[pos].1 == cur_rel {
-                            rel_sum += slice[pos].2;
-                            pos += 1;
+                let mut p = 0;
+                while p < entries.len() {
+                    let col = entries[p].0;
+                    let mut total_w = 0.0f64;
+                    let mut rel_acc: Vec<(u32, f64)> = Vec::new();
+                    while p < entries.len() && entries[p].0 == col {
+                        let rid = entries[p].1;
+                        let mut rel_w = 0.0f64;
+                        while p < entries.len() && entries[p].0 == col && entries[p].1 == rid {
+                            rel_w += entries[p].2;
+                            p += 1;
                         }
-                        if rel_sum > 0.0 {
-                            edge_sum += rel_sum;
-                            rels.push((cur_rel, rel_sum));
+                        if rel_w > 0.0 {
+                            total_w += rel_w;
+                            rel_acc.push((rid, rel_w));
                         }
                     }
-                    if edge_sum > 0.0 {
-                        if !edge_sum.is_finite() {
+                    if total_w > 0.0 {
+                        if !total_w.is_finite() {
                             return Err(Error::NumericalFailure(format!(
-                                "aggregated edge weight overflowed at ({r}, {cur_dst})"
+                                "aggregated edge weight overflow at ({r}, {col})"
                             )));
                         }
-                        row_edges.push((cur_dst, edge_sum, rels));
+                        merged_row.push((col, total_w, rel_acc));
                     }
                 }
 
-                let scale = match row_norm {
-                    RowNorm::None => 1.0_f64,
-                    RowNorm::L1 => {
-                        let sum: f64 = row_edges.iter().map(|&(_, w, _)| w).sum();
-                        if sum > 0.0 { 1.0 / sum } else { 1.0 }
-                    }
-                    RowNorm::L2 => {
-                        let sum_sq: f64 = row_edges.iter().map(|&(_, w, _)| w * w).sum();
-                        let norm = sum_sq.sqrt();
-                        if norm > 0.0 { 1.0 / norm } else { 1.0 }
-                    }
-                };
-                if !scale.is_finite() {
-                    return Err(Error::NumericalFailure(format!(
-                        "row normalization factor is non-finite for row {r}"
-                    )));
-                }
-
-                for (dst_id, edge_sum, rels) in row_edges.drain(..) {
-                    let val = (edge_sum * scale) as f32;
-                    if !val.is_finite() {
+                let scale = compute_row_scale(&merged_row, row_norm, r)?;
+                for (col, total_w, rel_acc) in merged_row.drain(..) {
+                    let val_f32 = (total_w * scale) as f32;
+                    if !val_f32.is_finite() {
                         return Err(Error::NumericalFailure(format!(
-                            "normalized edge weight overflowed f32 at ({r}, {dst_id})"
+                            "normalized edge weight overflowed f32 at ({r}, {col})"
                         )));
                     }
-                    if val > 0.0 {
-                        let scaled_rels: Vec<(u32, f32)> = rels
+                    if val_f32 > 0.0 {
+                        let rels = rel_acc
                             .into_iter()
-                            .filter_map(|(rel_id, rw)| {
-                                let v = (rw * scale) as f32;
-                                (v > 0.0 && v.is_finite()).then_some((rel_id, v))
+                            .filter_map(|(rid, rw)| {
+                                let scaled_rw = (rw * scale) as f32;
+                                (scaled_rw > 0.0 && scaled_rw.is_finite()).then_some((rid, scaled_rw))
                             })
                             .collect();
-                        indices.push(dst_id);
-                        data.push(val);
-                        edge_relations.push(scaled_rels);
+                        indices.push(col);
+                        data.push(val_f32);
+                        edge_relations.push(rels);
                     }
                 }
             }
@@ -293,105 +264,36 @@ impl SparsePrior {
         })
     }
 
-    /// Number of items (both rows and columns) in this prior graph.
     #[inline]
     pub fn n_items(&self) -> usize {
         self.n_items
     }
 
-    /// CSR row pointer array of length `n_items + 1`.
     #[inline]
     pub fn indptr(&self) -> &[i64] {
         &self.indptr
     }
 
-    /// Canonical ascending column index array aligned with [`Self::data`].
     #[inline]
     pub fn indices(&self) -> &[i32] {
         &self.indices
     }
 
-    /// Aggregated (and optionally normalized) edge weight array aligned with [`Self::indices`].
     #[inline]
     pub fn data(&self) -> &[f32] {
         &self.data
     }
 
-    /// Validate deserialized CSR and provenance invariants.
-    pub fn validate(&self) -> std::result::Result<(), String> {
-        if i32::try_from(self.n_items).is_err() {
-            return Err(format!("SparsePrior n_items ({}) exceeds i32::MAX", self.n_items));
-        }
-        let expected_indptr = self
-            .n_items
-            .checked_add(1)
-            .ok_or_else(|| "SparsePrior n_items + 1 overflow".to_string())?;
-        if self.indptr.len() != expected_indptr {
-            return Err(format!(
-                "SparsePrior indptr len ({}) != n_items + 1 ({expected_indptr})",
-                self.indptr.len()
-            ));
-        }
-        if self.indices.len() != self.data.len() || self.indices.len() != self.edge_relations.len() {
-            return Err(format!(
-                "SparsePrior buffer length mismatch: indices={}, data={}, edge_relations={}",
-                self.indices.len(),
-                self.data.len(),
-                self.edge_relations.len()
-            ));
-        }
-        if self.indptr[0] != 0 {
-            return Err(format!("SparsePrior indptr[0] must be 0, got {}", self.indptr[0]));
-        }
-        for w in self.indptr.windows(2) {
-            if w[0] < 0 || w[1] < w[0] {
-                return Err(format!("SparsePrior non-monotonic indptr [{}, {}]", w[0], w[1]));
-            }
-        }
-        let last = usize::try_from(*self.indptr.last().unwrap_or(&0))
-            .map_err(|_| "SparsePrior final indptr overflows usize".to_string())?;
-        if last != self.indices.len() {
-            return Err(format!(
-                "SparsePrior final indptr ({last}) != nnz ({})",
-                self.indices.len()
-            ));
-        }
-        for &col in &self.indices {
-            if col < 0 || (col as usize) >= self.n_items {
-                return Err(format!(
-                    "SparsePrior column index {col} out of bounds for n_items={}",
-                    self.n_items
-                ));
-            }
-        }
-        for &val in &self.data {
-            if !val.is_finite() {
-                return Err(format!("SparsePrior contains non-finite edge weight {val}"));
-            }
-        }
-        for rels in &self.edge_relations {
-            for &(_, w) in rels {
-                if !w.is_finite() {
-                    return Err(format!("SparsePrior contains non-finite relation weight {w}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Normalization mode applied to each row of this prior graph.
     #[inline]
     pub fn row_norm(&self) -> RowNorm {
         self.row_norm
     }
 
-    /// Borrow per-edge relation provenance aligned with [`Self::indices`] and [`Self::data`].
     #[inline]
     pub fn edge_relations(&self) -> &[Vec<(u32, f32)>] {
         &self.edge_relations
     }
 
-    /// Reconstruct a [`SparsePrior`] from validated CSR arrays and per-edge relation provenance.
     #[cfg_attr(not(feature = "safetensors"), allow(dead_code))]
     pub(crate) fn from_parts(
         n_items: usize,
@@ -413,37 +315,72 @@ impl SparsePrior {
         Ok(prior)
     }
 
-    /// Return per-relation provenance `(relation_id, scaled_weight)` for directed edge `src -> dst`.
-    ///
-    /// Returns an empty slice when `src` or `dst` is out of bounds or the edge is absent.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if i32::try_from(self.n_items).is_err() {
+            return Err(format!("SparsePrior n_items ({}) exceeds i32::MAX", self.n_items));
+        }
+        let expected_ptr = self
+            .n_items
+            .checked_add(1)
+            .ok_or_else(|| "SparsePrior n_items + 1 overflow".to_string())?;
+        if self.indptr.len() != expected_ptr {
+            return Err(format!(
+                "SparsePrior indptr len ({}) != n_items + 1 ({expected_ptr})",
+                self.indptr.len()
+            ));
+        }
+        let nnz = self.indices.len();
+        if self.data.len() != nnz || self.edge_relations.len() != nnz {
+            return Err(format!(
+                "SparsePrior buffer length mismatch: indices={nnz}, data={}, edge_relations={}",
+                self.data.len(),
+                self.edge_relations.len()
+            ));
+        }
+        if self.indptr[0] != 0 {
+            return Err(format!("SparsePrior indptr[0] must be 0, got {}", self.indptr[0]));
+        }
+        if let Some(pair) = self.indptr.windows(2).find(|w| w[0] < 0 || w[1] < w[0]) {
+            return Err(format!("SparsePrior non-monotonic indptr [{}, {}]", pair[0], pair[1]));
+        }
+        let last = usize::try_from(self.indptr[self.n_items])
+            .map_err(|_| "SparsePrior final indptr overflows usize".to_string())?;
+        if last != nnz {
+            return Err(format!("SparsePrior final indptr ({last}) != nnz ({nnz})"));
+        }
+        if let Some(&col) = self.indices.iter().find(|&&c| c < 0 || (c as usize) >= self.n_items) {
+            return Err(format!(
+                "SparsePrior col {col} out of bounds for n_items={}",
+                self.n_items
+            ));
+        }
+        if let Some(&v) = self.data.iter().find(|v| !v.is_finite()) {
+            return Err(format!("SparsePrior contains non-finite edge weight {v}"));
+        }
+        for rels in &self.edge_relations {
+            if let Some(&(_, w)) = rels.iter().find(|&&(_, w)| !w.is_finite()) {
+                return Err(format!("SparsePrior contains non-finite relation weight {w}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn relations_for_edge(&self, src: usize, dst: usize) -> &[(u32, f32)] {
         if src >= self.n_items || dst >= self.n_items {
             return &[];
         }
-        let Ok(dst_i32) = i32::try_from(dst) else {
+        let Ok(target) = i32::try_from(dst) else {
             return &[];
         };
-        let start = self.indptr[src] as usize;
-        let end = self.indptr[src + 1] as usize;
-        match self.indices[start..end].binary_search(&dst_i32) {
-            Ok(offset) => &self.edge_relations[start + offset],
+        let lo = self.indptr[src] as usize;
+        let hi = self.indptr[src + 1] as usize;
+        match self.indices[lo..hi].binary_search(&target) {
+            Ok(pos) => &self.edge_relations[lo + pos],
             Err(_) => &[],
         }
     }
 }
 
-/// Blend a collaborative-filtering CSR item-item graph with a directed [`SparsePrior`].
-///
-/// For each item row `i`:
-/// - When `preserve_empty_prior_rows` is `true` and row `i` of `prior` is empty, the CF row
-///   is kept unscaled (`cf_i`).
-/// - Otherwise entries are combined as `(1.0 - alpha) * cf_i + alpha * prior_i`.
-///
-/// Handles arbitrary CF row orderings (ascending column ID or descending score) and sums
-/// duplicate column entries safely via a per-row accumulator. Zero and non-finite entries are
-/// dropped, at most `top_k` entries are kept (`None` retains all, `Some(0)` keeps no edges),
-/// and each output row is sorted by ascending column ID when `!sort_by_score_desc` or by
-/// [`cmp_score_desc`] when `sort_by_score_desc` is `true`.
 #[allow(clippy::too_many_arguments)]
 pub fn blend_csr_graphs(
     cf_indptr: &[i64],
@@ -461,93 +398,81 @@ pub fn blend_csr_graphs(
         )));
     }
     let n_items = prior.n_items();
-    let expected_indptr = n_items
+    let expected_ptr = n_items
         .checked_add(1)
-        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflows usize".into()))?;
-    if cf_indptr.len() != expected_indptr {
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflow".into()))?;
+    if cf_indptr.len() != expected_ptr {
         return Err(Error::InvalidShape(format!(
-            "cf_indptr length ({}) must equal prior.n_items() + 1 ({expected_indptr})",
+            "cf_indptr len ({}) != prior.n_items() + 1 ({expected_ptr})",
             cf_indptr.len()
         )));
     }
-    // Validates structural CSR invariants, column bounds, and finiteness of all CF values.
     let _ = CsrView::new(cf_indptr, cf_indices, cf_data, n_items, n_items)?;
 
     if n_items == 0 || top_k == Some(0) {
-        return Ok((vec![0_i64; expected_indptr], Vec::new(), Vec::new()));
+        return Ok((vec![0i64; expected_ptr], Vec::new(), Vec::new()));
     }
 
-    let alpha_f64 = alpha as f64;
-    let one_minus_alpha = 1.0_f64 - alpha_f64;
+    let w_prior = alpha as f64;
+    let w_cf = 1.0 - w_prior;
 
-    let blend_row = |i: usize| -> Vec<(i32, f32)> {
-        let cf_s = cf_indptr[i] as usize;
-        let cf_e = cf_indptr[i + 1] as usize;
-        let pr_s = prior.indptr[i] as usize;
-        let pr_e = prior.indptr[i + 1] as usize;
-        let prior_empty = pr_s == pr_e;
+    let combine_row = |row: usize| -> Vec<(i32, f32)> {
+        let (cf_lo, cf_hi) = (cf_indptr[row] as usize, cf_indptr[row + 1] as usize);
+        let (pr_lo, pr_hi) = (prior.indptr[row] as usize, prior.indptr[row + 1] as usize);
+        let keep_unscaled = preserve_empty_prior_rows && pr_lo == pr_hi;
 
-        let mut acc: AHashMap<i32, f64> = AHashMap::with_capacity((cf_e - cf_s) + (pr_e - pr_s));
-        if preserve_empty_prior_rows && prior_empty {
-            for pos in cf_s..cf_e {
-                *acc.entry(cf_indices[pos]).or_insert(0.0) += cf_data[pos] as f64;
+        let mut sums: AHashMap<i32, f64> = AHashMap::with_capacity((cf_hi - cf_lo) + (pr_hi - pr_lo));
+        let cf_scale = if keep_unscaled { 1.0 } else { w_cf };
+        if cf_scale != 0.0 {
+            for (&c, &v) in cf_indices[cf_lo..cf_hi].iter().zip(&cf_data[cf_lo..cf_hi]) {
+                *sums.entry(c).or_insert(0.0) += cf_scale * (v as f64);
             }
-        } else {
-            if one_minus_alpha != 0.0 {
-                for pos in cf_s..cf_e {
-                    *acc.entry(cf_indices[pos]).or_insert(0.0) += one_minus_alpha * (cf_data[pos] as f64);
-                }
-            }
-            if alpha_f64 != 0.0 {
-                for pos in pr_s..pr_e {
-                    *acc.entry(prior.indices[pos]).or_insert(0.0) += alpha_f64 * (prior.data[pos] as f64);
-                }
+        }
+        if !keep_unscaled && w_prior != 0.0 {
+            for (&c, &v) in prior.indices[pr_lo..pr_hi].iter().zip(&prior.data[pr_lo..pr_hi]) {
+                *sums.entry(c).or_insert(0.0) += w_prior * (v as f64);
             }
         }
 
-        if acc.is_empty() {
-            return Vec::new();
-        }
-        let mut entries: Vec<(i32, f32)> = acc
+        let mut out: Vec<(i32, f32)> = sums
             .into_iter()
-            .filter_map(|(col, val)| {
-                let vf = val as f32;
-                (vf.is_finite() && vf != 0.0).then_some((col, vf))
+            .filter_map(|(c, v)| {
+                let f = v as f32;
+                (f.is_finite() && f != 0.0).then_some((c, f))
             })
             .collect();
 
         if let Some(k) = top_k
-            && entries.len() > k
+            && out.len() > k
         {
-            entries.select_nth_unstable_by(k - 1, cmp_score_desc);
-            entries.truncate(k);
+            out.select_nth_unstable_by(k - 1, cmp_score_desc);
+            out.truncate(k);
         }
         if sort_by_score_desc {
-            entries.sort_unstable_by(cmp_score_desc);
+            out.sort_unstable_by(cmp_score_desc);
         } else {
-            entries.sort_unstable_by_key(|&(col, _)| col);
+            out.sort_unstable_by_key(|&(c, _)| c);
         }
-        entries
+        out
     };
 
     #[cfg(feature = "parallel")]
-    let rows: Vec<Vec<(i32, f32)>> = (0..n_items).into_par_iter().map(blend_row).collect();
+    let rows: Vec<Vec<(i32, f32)>> = (0..n_items).into_par_iter().map(combine_row).collect();
     #[cfg(not(feature = "parallel"))]
-    let rows: Vec<Vec<(i32, f32)>> = (0..n_items).map(blend_row).collect();
+    let rows: Vec<Vec<(i32, f32)>> = (0..n_items).map(combine_row).collect();
 
     let total_nnz: usize = rows.iter().map(Vec::len).sum();
-    let mut indptr = Vec::with_capacity(expected_indptr);
+    let mut indptr = Vec::with_capacity(expected_ptr);
     let mut indices = Vec::with_capacity(total_nnz);
     let mut data = Vec::with_capacity(total_nnz);
-    indptr.push(0_i64);
+    indptr.push(0i64);
     for row in rows {
-        for (col, val) in row {
-            indices.push(col);
-            data.push(val);
+        for (c, v) in row {
+            indices.push(c);
+            data.push(v);
         }
         indptr.push(indices.len() as i64);
     }
-
     Ok((indptr, indices, data))
 }
 

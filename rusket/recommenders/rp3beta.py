@@ -3,79 +3,23 @@
 from __future__ import annotations
 
 import math
-import typing
 from collections.abc import Sequence
 from typing import Any
 
 from .. import _rusket as _rust
 from ..model import ImplicitRecommender
-
-
-def _validate_scalar_index(value: Any, upper: int, name: str) -> int:
-    import numpy as np
-
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}.")
-    idx = int(value)
-    if idx < 0 or idx >= upper:
-        raise ValueError(f"{name} {idx} is out of bounds for size {upper}.")
-    return idx
-
-
-def _canonicalize_basket(items: Any, weights: Any | None, n_items: int) -> tuple[Any, Any]:
-    import numpy as np
-
-    items_arr = np.asarray(items)
-    if items_arr.ndim != 1:
-        raise ValueError("items must be a 1-D sequence.")
-    if items_arr.size == 0:
-        if weights is not None:
-            w_arr = np.asarray(weights)
-            if w_arr.ndim != 1 or w_arr.size != 0:
-                raise ValueError("weights must be a 1-D sequence with the same length as items.")
-        return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
-
-    if items_arr.dtype == np.bool_ or not np.issubdtype(items_arr.dtype, np.integer):
-        raise TypeError("items must contain integer item indices.")
-    if np.any((items_arr < 0) | (items_arr >= n_items)):
-        raise ValueError(f"items contain out-of-bounds indices for model with {n_items} items.")
-
-    if weights is None:
-        unique_idx = np.ascontiguousarray(np.unique(items_arr), dtype=np.int32)
-        agg_w = np.ones(unique_idx.size, dtype=np.float32)
-        return unique_idx, agg_w
-
-    w_raw = np.asarray(weights)
-    if w_raw.ndim != 1 or w_raw.size != items_arr.size:
-        raise ValueError("weights must be a 1-D sequence with the same length as items.")
-    if w_raw.dtype == np.bool_ or not np.issubdtype(w_raw.dtype, np.number):
-        raise TypeError("weights must contain finite numeric values.")
-    w_arr = np.asarray(w_raw, dtype=np.float64)
-    if not np.all(np.isfinite(w_arr)):
-        raise ValueError("weights must be finite.")
-
-    unique_idx_64, inv = np.unique(items_arr, return_inverse=True)
-    agg_f64 = np.zeros(unique_idx_64.size, dtype=np.float64)
-    np.add.at(agg_f64, inv, w_arr)
-    agg_w = np.ascontiguousarray(agg_f64, dtype=np.float32)
-    if not np.all(np.isfinite(agg_w)):
-        raise ValueError("aggregated weights must be finite.")
-    return np.ascontiguousarray(unique_idx_64, dtype=np.int32), agg_w
-
-
-def _validate_id_array(ids: Any, upper: int, name: str, out_dtype: Any) -> Any:
-    import numpy as np
-
-    arr = np.asarray(ids)
-    if arr.ndim != 1:
-        raise ValueError(f"{name} must be a 1-D sequence.")
-    if arr.size == 0:
-        return np.array([], dtype=out_dtype)
-    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
-        raise TypeError(f"{name} must contain integer indices.")
-    if np.any((arr < 0) | (arr >= upper)):
-        raise ValueError(f"{name} contain out-of-bounds indices for size {upper}.")
-    return np.ascontiguousarray(arr, dtype=out_dtype)
+from ._linear_graph_ops import (
+    aggregate_basket,
+    ensure_nonneg_int,
+    ensure_scalar_id,
+    graph_recommend,
+    graph_recommend_batch,
+    graph_recommend_from_items,
+    graph_score_candidates,
+    graph_similar,
+    graph_similar_batch,
+    resolve_csr_matrix,
+)
 
 
 class RP3Beta(ImplicitRecommender):
@@ -136,6 +80,9 @@ class RP3Beta(ImplicitRecommender):
             f"top_k={self.top_k}, normalize_similarity={self.normalize_similarity})"
         )
 
+    def _state(self) -> tuple[Any, Any, Any]:
+        return (self.w_indptr, self.w_indices, self.w_data)
+
     def fit(self, interactions: Any = None) -> RP3Beta:
         """Fit the RP3beta similarity graph on the user-item interaction matrix.
 
@@ -150,36 +97,10 @@ class RP3Beta(ImplicitRecommender):
         RP3Beta
             The fitted recommender instance.
         """
-        if interactions is None:
-            interactions = getattr(self, "_prepared_interactions", None)
-            if interactions is None:
-                raise ValueError("No interactions provided. Pass a matrix or use from_transactions() first.")
-
-        import numpy as np
-        from scipy import sparse as sp
-
-        if self.fitted:
-            raise RuntimeError("Model is already fitted. Create a new instance to refit.")
-
-        from .._internal._validation import canonicalize_csr
-
-        if sp.issparse(interactions):
-            csr = canonicalize_csr(interactions, dtype=np.float32)
-        elif isinstance(interactions, np.ndarray):
-            csr = sp.csr_matrix(interactions.astype(np.float32))
-            csr.eliminate_zeros()
-        else:
-            raise TypeError(f"Expected scipy sparse matrix or numpy array, got {type(interactions)}")
-
-        n_users, n_items = typing.cast(tuple[int, int], csr.shape)
-        indptr = np.asarray(csr.indptr, dtype=np.int64)
-        indices = np.asarray(csr.indices, dtype=np.int32)
-        data = np.asarray(csr.data, dtype=np.float32)
-
+        _, n_users, n_items, indptr, indices, data = resolve_csr_matrix(self, interactions)
         if self.verbose:
             print(f"RP3Beta fitting ({n_users} x {n_items}) via Rust...")
-
-        w_indptr, w_indices, w_data = _rust.rp3beta_fit(  # type: ignore[attr-defined]
+        self.w_indptr, self.w_indices, self.w_data = _rust.rp3beta_fit(
             indptr,
             indices,
             data,
@@ -190,10 +111,6 @@ class RP3Beta(ImplicitRecommender):
             self.top_k,
             self.normalize_similarity,
         )
-
-        self.w_indptr = w_indptr
-        self.w_indices = w_indices
-        self.w_data = w_data
         self._n_users = n_users
         self._n_items = n_items
         self._fit_indptr = indptr
@@ -201,10 +118,8 @@ class RP3Beta(ImplicitRecommender):
         self._fit_data = data
         self._prior = None
         self.fitted = True
-
         if self.verbose:
             print("RP3Beta fit complete.")
-
         return self
 
     def apply_prior(
@@ -239,29 +154,28 @@ class RP3Beta(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
+        self._require_fitted()
         w = float(weight)
-        if not math.isfinite(w) or w < 0.0 or w > 1.0:
+        if not math.isfinite(w) or not (0.0 <= w <= 1.0):
             raise ValueError(f"weight must be finite and in [0.0, 1.0], got {weight!r}.")
         if row_norm is not None and row_norm not in ("l1", "l2", "none"):
-            raise ValueError(f"row_norm must be one of 'l1', 'l2', 'none', or None, got {row_norm!r}.")
+            raise ValueError(f"row_norm must be 'l1', 'l2', 'none', or None, got {row_norm!r}.")
 
-        prior_inner = getattr(prior, "_inner", prior)
-        w_indptr, w_indices, w_data = _rust.blend_csr_graphs(  # type: ignore[attr-defined]
+        ip, ix, dt = _rust.blend_csr_graphs(
             self.w_indptr,
             self.w_indices,
             self.w_data,
             self._n_items,
-            prior_inner,
+            getattr(prior, "_inner", prior),
             weight=w,
             row_norm=row_norm,
             top_k=None,
             preserve_empty_prior_rows=True,
             sort_by_score_desc=False,
         )
-        self.w_indptr = np.asarray(w_indptr, dtype=np.int64)
-        self.w_indices = np.asarray(w_indices, dtype=np.int32)
-        self.w_data = np.asarray(w_data, dtype=np.float32)
+        self.w_indptr = np.asarray(ip, dtype=np.int64)
+        self.w_indices = np.asarray(ix, dtype=np.int32)
+        self.w_data = np.asarray(dt, dtype=np.float32)
         self._prior = prior
         return self
 
@@ -293,38 +207,35 @@ class RP3Beta(ImplicitRecommender):
         """
         import numpy as np
 
-        self._check_fitted()
-        target = _validate_scalar_index(item_id, self._n_items, "item_id")
-        if top_k < 0:
-            raise ValueError("top_k must be >= 0.")
+        from .graph_prior import _score_explanation_from_rust
 
-        if isinstance(user_or_items, (int, np.integer)) and not isinstance(user_or_items, bool):
+        self._require_fitted()
+        target = ensure_scalar_id(item_id, self._n_items, "item_id")
+        k = ensure_nonneg_int(top_k, "top_k", negative_msg="top_k must be >= 0.")
+
+        if isinstance(user_or_items, (int, np.integer)) and not isinstance(user_or_items, (bool, np.bool_)):
             if weights is not None:
                 raise ValueError("weights cannot be provided when explaining by user_id.")
-            uid = _validate_scalar_index(user_or_items, self._n_users, "user_id")
-            start = int(self._fit_indptr[uid])
-            end = int(self._fit_indptr[uid + 1])
-            hist_idx = np.ascontiguousarray(self._fit_indices[start:end], dtype=np.int32)
-            hist_w = np.ascontiguousarray(self._fit_data[start:end], dtype=np.float32)
+            uid = ensure_scalar_id(user_or_items, self._n_users, "user_id")
+            lo, hi = int(self._fit_indptr[uid]), int(self._fit_indptr[uid + 1])
+            hist_idx = np.ascontiguousarray(self._fit_indices[lo:hi], dtype=np.int32)
+            hist_w = np.ascontiguousarray(self._fit_data[lo:hi], dtype=np.float32)
         else:
-            hist_idx, hist_w = _canonicalize_basket(user_or_items, weights, self._n_items)
+            hist_idx, hist_w = aggregate_basket(user_or_items, weights, self._n_items)
 
         prior_inner = getattr(self._prior, "_inner", self._prior) if self._prior is not None else None
-        raw = _rust.explain_csr_score(  # type: ignore[attr-defined]
+        raw = _rust.explain_csr_score(
             self.w_indptr,
             self.w_indices,
             self.w_data,
             hist_idx,
             hist_w,
             target,
-            top_k=int(top_k),
+            top_k=k,
             prior=prior_inner,
             bias=0.0,
             sort_by_abs=True,
         )
-
-        from .graph_prior import _score_explanation_from_rust
-
         return _score_explanation_from_rust(raw, target, item_labels=self._item_labels)
 
     def recommend_items(
@@ -352,36 +263,16 @@ class RP3Beta(ImplicitRecommender):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, scores)`` sorted by descending finite score.
         """
-        import numpy as np
-
-        self._check_fitted()
-        uid = _validate_scalar_index(user_id, self._n_users, "user_id")
-        if n < 0:
-            raise ValueError("n must be >= 0.")
-        active_mask = self._resolve_active_mask(active_items)  # type: ignore[attr-defined]
-
-        if exclude_seen:
-            exc_indptr: Any = self._fit_indptr
-            exc_indices: Any = self._fit_indices
-        else:
-            exc_indptr = None
-            exc_indices = None
-
-        ids, scores = _rust.rp3beta_recommend_items(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            self._fit_indptr,
-            self._fit_indices,
-            self._fit_data,
-            uid,
-            int(n),
-            exc_indptr,
-            exc_indices,
-            self._n_items,
-            active_mask,
+        return graph_recommend(
+            self,
+            _rust.rp3beta_recommend_items,
+            self._state(),
+            user_id,
+            n,
+            exclude_seen,
+            active_items,
+            pass_n_items=True,
         )
-        return np.asarray(ids), np.asarray(scores)
 
     def recommend_from_items(
         self,
@@ -413,34 +304,17 @@ class RP3Beta(ImplicitRecommender):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, scores)`` sorted by descending finite score (zeros and negatives kept).
         """
-        import numpy as np
-
-        self._check_fitted()
-        if n < 0:
-            raise ValueError("n must be >= 0.")
-        active_mask = self._resolve_active_mask(active_items)  # type: ignore[attr-defined]
-        unique_idx, agg_w = _canonicalize_basket(items, weights, self._n_items)
-        if n == 0 or unique_idx.size == 0 or self._n_items == 0:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float32)
-
-        row_indptr = np.array([0, unique_idx.size], dtype=np.int64)
-        exc_indptr: Any = row_indptr if exclude_seen else None
-        exc_indices: Any = unique_idx if exclude_seen else None
-        ids, scores = _rust.rp3beta_recommend_items(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            row_indptr,
-            unique_idx,
-            agg_w,
-            0,
-            int(n),
-            exc_indptr,
-            exc_indices,
-            self._n_items,
-            active_mask,
+        return graph_recommend_from_items(
+            self,
+            _rust.rp3beta_recommend_items,
+            self._state(),
+            items,
+            n,
+            exclude_seen,
+            weights,
+            active_items,
+            pass_n_items=True,
         )
-        return np.asarray(ids), np.asarray(scores)
 
     def recommend_batch(
         self,
@@ -467,27 +341,16 @@ class RP3Beta(ImplicitRecommender):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, scores)`` arrays padded with ``-1`` and ``-inf``.
         """
-        import numpy as np
-
-        self._check_fitted()
-        if n < 0:
-            raise ValueError("n must be >= 0.")
-        active_mask = self._resolve_active_mask(active_items)  # type: ignore[attr-defined]
-        u_arr = np.ascontiguousarray(user_ids, dtype=np.int64)
-        ids, scores = _rust.rp3beta_recommend_batch(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            self._fit_indptr,
-            self._fit_indices,
-            self._fit_data,
-            u_arr,
-            int(n),
-            bool(exclude_seen),
-            self._n_items,
-            active_mask,
+        return graph_recommend_batch(
+            self,
+            _rust.rp3beta_recommend_batch,
+            self._state(),
+            user_ids,
+            n,
+            exclude_seen,
+            active_items,
+            pass_n_items=True,
         )
-        return np.asarray(ids), np.asarray(scores)
 
     def similar_items(
         self,
@@ -511,24 +374,15 @@ class RP3Beta(ImplicitRecommender):
         tuple[np.ndarray, np.ndarray]
             ``(item_ids, scores)`` excluding ``item_id``.
         """
-        import numpy as np
-
-        self._check_fitted()
-        iid = _validate_scalar_index(item_id, self._n_items, "item_id")
-        if n < 0:
-            raise ValueError("n must be >= 0.")
-        active_mask = self._resolve_active_mask(active_items)  # type: ignore[attr-defined]
-
-        ids, scores = _rust.rp3beta_similar_items(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            iid,
-            int(n),
-            self._n_items,
-            active_mask,
+        return graph_similar(
+            self,
+            _rust.rp3beta_similar_items,
+            self._state(),
+            item_id,
+            n,
+            active_items,
+            pass_n_items=True,
         )
-        return np.asarray(ids), np.asarray(scores)
 
     def similar_items_batch(
         self,
@@ -554,23 +408,15 @@ class RP3Beta(ImplicitRecommender):
             ``(item_ids, scores)`` arrays of shape ``(len(item_ids), n)`` padded with
             ``-1`` and ``-inf``.
         """
-        import numpy as np
-
-        self._check_fitted()
-        if n < 0:
-            raise ValueError("n must be >= 0.")
-        active_mask = self._resolve_active_mask(active_items)  # type: ignore[attr-defined]
-        i_arr = _validate_id_array(item_ids, self._n_items, "item_ids", np.int64)
-        ids, scores = _rust.rp3beta_similar_items_batch(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            i_arr,
-            int(n),
-            self._n_items,
-            active_mask,
+        return graph_similar_batch(
+            self,
+            _rust.rp3beta_similar_items_batch,
+            self._state(),
+            item_ids,
+            n,
+            active_items,
+            pass_n_items=True,
         )
-        return np.asarray(ids), np.asarray(scores)
 
     def score_candidates(self, user_id: int, candidate_ids: Any) -> Any:
         """Compute exact RP3beta scores for an explicit list of candidate items.
@@ -587,26 +433,11 @@ class RP3Beta(ImplicitRecommender):
         np.ndarray
             1-D ``float32`` array aligned with ``candidate_ids``.
         """
-        import numpy as np
-
-        self._check_fitted()
-        uid = _validate_scalar_index(user_id, self._n_users, "user_id")
-        cand_i32 = _validate_id_array(candidate_ids, self._n_items, "candidate_ids", np.int32)
-        if cand_i32.size == 0:
-            return np.array([], dtype=np.float32)
-        scores = _rust.rp3beta_score_candidates(  # type: ignore[attr-defined]
-            self.w_indptr,
-            self.w_indices,
-            self.w_data,
-            self._fit_indptr,
-            self._fit_indices,
-            self._fit_data,
-            uid,
-            cand_i32,
-            self._n_items,
+        return graph_score_candidates(
+            self,
+            _rust.rp3beta_score_candidates,
+            self._state(),
+            user_id,
+            candidate_ids,
+            pass_n_items=True,
         )
-        return np.asarray(scores, dtype=np.float32)
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")

@@ -169,10 +169,8 @@ class FactorExplanation:
         }
 
 
-def _resolve_item_label(item_id: int, item_labels: Sequence[Any] | None) -> Any:
-    if item_labels is not None and 0 <= item_id < len(item_labels):
-        return item_labels[item_id]
-    return int(item_id)
+def _label_for(idx: int, labels: Sequence[Any] | None) -> Any:
+    return labels[idx] if labels is not None and 0 <= idx < len(labels) else int(idx)
 
 
 def _score_explanation_from_rust(
@@ -182,25 +180,25 @@ def _score_explanation_from_rust(
     item_labels: Sequence[Any] | None = None,
 ) -> ScoreExplanation:
     """Convert the tuple returned by Rust ``explain_*_score`` into :class:`ScoreExplanation`."""
-    total_score, bias, residual, raw_contribs = raw
-    contributions = tuple(
+    total, bias, residual, rows = raw
+    contribs = tuple(
         ItemContribution(
-            item_id=int(h_id),
-            item_label=_resolve_item_label(int(h_id), item_labels),
-            history_weight=float(h_w),
-            edge_weight=float(e_w),
-            contribution=float(contrib),
+            item_id=int(hid),
+            item_label=_label_for(int(hid), item_labels),
+            history_weight=float(hw),
+            edge_weight=float(ew),
+            contribution=float(c),
             relations=tuple(str(r) for r in rels),
         )
-        for h_id, h_w, e_w, contrib, rels in raw_contribs
+        for hid, hw, ew, c, rels in rows
     )
     return ScoreExplanation(
         item_id=int(item_id),
-        item_label=_resolve_item_label(int(item_id), item_labels),
-        total_score=float(total_score),
+        item_label=_label_for(int(item_id), item_labels),
+        total_score=float(total),
         bias=float(bias),
         residual=float(residual),
-        contributions=contributions,
+        contributions=contribs,
     )
 
 
@@ -211,23 +209,23 @@ def _factor_explanation_from_rust(
     item_labels: Sequence[Any] | None = None,
 ) -> FactorExplanation:
     """Convert the tuple returned by Rust ``explain_factor_score`` into :class:`FactorExplanation`."""
-    total_score, bias, residual, raw_contribs = raw
-    contributions = tuple(
+    total, bias, residual, rows = raw
+    contribs = tuple(
         FactorContribution(
             factor_index=int(f_idx),
-            user_value=float(u_val),
-            item_value=float(i_val),
-            contribution=float(contrib),
+            user_value=float(u_v),
+            item_value=float(i_v),
+            contribution=float(c),
         )
-        for f_idx, u_val, i_val, contrib in raw_contribs
+        for f_idx, u_v, i_v, c in rows
     )
     return FactorExplanation(
         item_id=int(item_id),
-        item_label=_resolve_item_label(int(item_id), item_labels),
-        total_score=float(total_score),
+        item_label=_label_for(int(item_id), item_labels),
+        total_score=float(total),
         bias=float(bias),
         residual=float(residual),
-        contributions=contributions,
+        contributions=contribs,
     )
 
 
@@ -248,31 +246,32 @@ def _build_active_mask(
             raise ValueError(f"active_items boolean mask must have shape ({n_items},), got {active_items.shape}.")
         return np.ascontiguousarray(active_items, dtype=np.bool_)
     mask = np.zeros(n_items, dtype=np.bool_)
-    for it in active_items:
-        idx = item_map.get(it)
-        if idx is not None and 0 <= idx < n_items:
-            mask[idx] = True
+    for elem in active_items:
+        pos = item_map.get(elem)
+        if pos is not None and 0 <= pos < n_items:
+            mask[pos] = True
     return mask
 
 
-def _is_int_like(val: Any) -> bool:
+def _is_nonbool_int(val: Any) -> bool:
     import numpy as np
 
     return isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_))
 
 
-def _to_i32_edge_array(values: Sequence[Any] | np.ndarray, name: str) -> np.ndarray:
+def _coerce_i32_1d(values: Sequence[Any] | np.ndarray, field: str) -> np.ndarray:
     import numpy as np
 
     arr = np.asarray(values)
     if arr.ndim != 1:
-        raise ValueError(f"{name} must be 1-D, got shape {arr.shape}.")
+        raise ValueError(f"{field} must be 1-D, got shape {arr.shape}.")
     if arr.size == 0:
         return np.empty(0, dtype=np.int32)
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
-        raise ValueError(f"{name} must contain integers, got dtype {arr.dtype}.")
-    if int(arr.min()) < 0 or int(arr.max()) > np.iinfo(np.int32).max:
-        raise ValueError(f"{name} entries must be in [0, {np.iinfo(np.int32).max}].")
+        raise ValueError(f"{field} must contain integers, got dtype {arr.dtype}.")
+    hi = np.iinfo(np.int32).max
+    if int(arr.min()) < 0 or int(arr.max()) > hi:
+        raise ValueError(f"{field} entries must be in [0, {hi}].")
     return np.ascontiguousarray(arr, dtype=np.int32)
 
 
@@ -294,7 +293,7 @@ class SparsePrior:
         self._rust_prior = inner
         self._item_labels: list[Any] | None = list(item_labels) if item_labels is not None else None
         self._item_map: dict[Any, int] = (
-            {label: idx for idx, label in enumerate(self._item_labels)} if self._item_labels is not None else {}
+            {lbl: i for i, lbl in enumerate(self._item_labels)} if self._item_labels is not None else {}
         )
 
     def __repr__(self) -> str:
@@ -378,45 +377,44 @@ class SparsePrior:
         """
         import numpy as np
 
-        from .._rusket import SparsePrior as _PySparsePrior  # type: ignore[attr-defined]
+        from .._rusket import SparsePrior as _RustPrior
 
-        src_arr = _to_i32_edge_array(src, "src")
-        dst_arr = _to_i32_edge_array(dst, "dst")
-        w_arr = np.asarray(weights)
-        if w_arr.ndim != 1:
-            raise ValueError(f"weights must be 1-D, got shape {w_arr.shape}.")
-        w_arr = np.ascontiguousarray(w_arr, dtype=np.float32)
+        s_arr = _coerce_i32_1d(src, "src")
+        d_arr = _coerce_i32_1d(dst, "dst")
+        w_raw = np.asarray(weights)
+        if w_raw.ndim != 1:
+            raise ValueError(f"weights must be 1-D, got shape {w_raw.shape}.")
+        w_arr = np.ascontiguousarray(w_raw, dtype=np.float32)
 
-        if src_arr.shape[0] != dst_arr.shape[0] or src_arr.shape[0] != w_arr.shape[0]:
+        n_edges = s_arr.shape[0]
+        if d_arr.shape[0] != n_edges or w_arr.shape[0] != n_edges:
             raise ValueError(
-                f"edge array lengths must match: src={src_arr.shape[0]}, dst={dst_arr.shape[0]}, weights={w_arr.shape[0]}."
+                f"edge array lengths must match: src={n_edges}, dst={d_arr.shape[0]}, weights={w_arr.shape[0]}."
             )
-
         if item_labels is not None and len(item_labels) != int(n_items):
             raise ValueError(f"item_labels length ({len(item_labels)}) must match n_items ({n_items}).")
 
-        rel_list = [str(r) for r in relations] if relations is not None else None
-        if rel_list is not None and len(rel_list) != src_arr.shape[0]:
-            raise ValueError(f"relations length ({len(rel_list)}) must match src length ({src_arr.shape[0]}).")
+        rel_strs = [str(r) for r in relations] if relations is not None else None
+        if rel_strs is not None and len(rel_strs) != n_edges:
+            raise ValueError(f"relations length ({len(rel_strs)}) must match src length ({n_edges}).")
 
-        rel_weights_list: list[float] | None = None
+        rw_vec: list[float] | None = None
         if relation_weights is not None:
             if isinstance(relation_weights, Mapping):
-                if rel_list is None:
+                if rel_strs is None:
                     raise ValueError("relation_weights mapping requires relations to be provided.")
-                sorted_names = sorted(set(rel_list))
-                rel_weights_list = [float(relation_weights.get(name, 1.0)) for name in sorted_names]
+                rw_vec = [float(relation_weights.get(name, 1.0)) for name in sorted(set(rel_strs))]
             else:
-                rel_weights_list = [float(w) for w in relation_weights]
+                rw_vec = [float(v) for v in relation_weights]
 
-        inner = _PySparsePrior.from_edges(
-            src_arr,
-            dst_arr,
+        inner = _RustPrior.from_edges(
+            s_arr,
+            d_arr,
             w_arr,
             int(n_items),
-            relations=rel_list,
+            relations=rel_strs,
             row_norm=row_norm,
-            relation_weights=rel_weights_list,
+            relation_weights=rw_vec,
             drop_self_edges=bool(drop_self_edges),
         )
         return cls(inner, item_labels=item_labels)
@@ -468,67 +466,61 @@ class SparsePrior:
             Constructed Rust-backed sparse prior graph.
         """
         frame = to_dataframe(df)
-        kind = detect_dataframe_type(frame)
+        if detect_dataframe_type(frame) == "polars":
 
-        if kind == "polars":
-            src_raw = [to_python_scalar(v) for v in frame[src_col].to_list()]
-            dst_raw = [to_python_scalar(v) for v in frame[dst_col].to_list()]
-            w_raw = frame[weight_col].to_list()
-            rel_raw = [str(to_python_scalar(v)) for v in frame[relation_col].to_list()] if relation_col else None
+            def col_list(c: str) -> list[Any]:
+                return frame[c].to_list()
         else:
             if hasattr(frame, "to_pandas") and not hasattr(frame, "iloc"):
                 frame = frame.to_pandas()
-            src_raw = [to_python_scalar(v) for v in frame[src_col].tolist()]
-            dst_raw = [to_python_scalar(v) for v in frame[dst_col].tolist()]
-            w_raw = frame[weight_col].tolist()
-            rel_raw = [str(to_python_scalar(v)) for v in frame[relation_col].tolist()] if relation_col else None
 
-        labels: list[Any] | None
+            def col_list(c: str) -> list[Any]:
+                return frame[c].tolist()
+
+        src_raw = [to_python_scalar(v) for v in col_list(src_col)]
+        dst_raw = [to_python_scalar(v) for v in col_list(dst_col)]
+        w_raw = col_list(weight_col)
+        rel_raw = [str(to_python_scalar(v)) for v in col_list(relation_col)] if relation_col else None
+
         if item_labels is not None:
             labels = list(item_labels)
             if n_items is not None and int(n_items) != len(labels):
                 raise ValueError(f"n_items ({n_items}) must match len(item_labels) ({len(labels)}).")
-            resolved_n_items = len(labels)
-            item_map = {lbl: idx for idx, lbl in enumerate(labels)}
-            src_idx: list[int] = []
-            dst_idx: list[int] = []
-            kept_w: list[float] = []
-            kept_rel: list[str] | None = [] if rel_raw is not None else None
-            for i, (s, d, w) in enumerate(zip(src_raw, dst_raw, w_raw, strict=False)):
-                si = item_map.get(s)
-                di = item_map.get(d)
+            lookup = {lbl: i for i, lbl in enumerate(labels)}
+            s_idx: list[int] = []
+            d_idx: list[int] = []
+            ws: list[float] = []
+            rels: list[str] | None = [] if rel_raw is not None else None
+            for idx, (s, d, w) in enumerate(zip(src_raw, dst_raw, w_raw, strict=False)):
+                si, di = lookup.get(s), lookup.get(d)
                 if si is None or di is None:
                     continue
-                src_idx.append(si)
-                dst_idx.append(di)
-                kept_w.append(float(w))
-                if kept_rel is not None and rel_raw is not None:
-                    kept_rel.append(rel_raw[i])
+                s_idx.append(si)
+                d_idx.append(di)
+                ws.append(float(w))
+                if rels is not None and rel_raw is not None:
+                    rels.append(rel_raw[idx])
             return cls.from_edges(
-                src_idx,
-                dst_idx,
-                kept_w,
-                resolved_n_items,
-                relations=kept_rel,
+                s_idx,
+                d_idx,
+                ws,
+                len(labels),
+                relations=rels,
                 row_norm=row_norm,
                 relation_weights=relation_weights,
                 drop_self_edges=drop_self_edges,
                 item_labels=labels,
             )
 
-        all_int = all(_is_int_like(v) for v in src_raw) and all(_is_int_like(v) for v in dst_raw)
-        if all_int:
-            src_ints = [int(v) for v in src_raw]
-            dst_ints = [int(v) for v in dst_raw]
-            if n_items is None:
-                resolved_n_items = max([*src_ints, *dst_ints], default=-1) + 1
-            else:
-                resolved_n_items = int(n_items)
+        if all(_is_nonbool_int(v) for v in src_raw) and all(_is_nonbool_int(v) for v in dst_raw):
+            s_ints = [int(v) for v in src_raw]
+            d_ints = [int(v) for v in dst_raw]
+            count = int(n_items) if n_items is not None else (max([*s_ints, *d_ints], default=-1) + 1)
             return cls.from_edges(
-                src_ints,
-                dst_ints,
+                s_ints,
+                d_ints,
                 [float(w) for w in w_raw],
-                resolved_n_items,
+                count,
                 relations=rel_raw,
                 row_norm=row_norm,
                 relation_weights=relation_weights,
@@ -536,56 +528,46 @@ class SparsePrior:
             )
 
         labels = sorted(set(src_raw) | set(dst_raw), key=str)
-        if n_items is not None:
-            resolved_n_items = int(n_items)
-            if resolved_n_items < len(labels):
-                raise ValueError(
-                    f"n_items ({resolved_n_items}) is smaller than unique items in DataFrame ({len(labels)})."
-                )
-        else:
-            resolved_n_items = len(labels)
-        item_map = {lbl: idx for idx, lbl in enumerate(labels)}
+        count = len(labels) if n_items is None else int(n_items)
+        if count < len(labels):
+            raise ValueError(f"n_items ({count}) is smaller than unique items in DataFrame ({len(labels)}).")
+        lookup = {lbl: i for i, lbl in enumerate(labels)}
         return cls.from_edges(
-            [item_map[s] for s in src_raw],
-            [item_map[d] for d in dst_raw],
+            [lookup[s] for s in src_raw],
+            [lookup[d] for d in dst_raw],
             [float(w) for w in w_raw],
-            resolved_n_items,
+            count,
             relations=rel_raw,
             row_norm=row_norm,
             relation_weights=relation_weights,
             drop_self_edges=drop_self_edges,
-            item_labels=labels if len(labels) == resolved_n_items else None,
+            item_labels=labels if len(labels) == count else None,
         )
+
+    def _lookup_node(self, node: Any) -> int | None:
+        if not self._item_map:
+            return int(node)
+        if node in self._item_map:
+            return self._item_map[node]
+        return int(node) if _is_nonbool_int(node) else None
 
     def relations_for_edge(self, src: Any, dst: Any) -> list[str]:
         """Return typed relation names attached to directed edge ``src -> dst``."""
-        if self._item_map:
-            if src in self._item_map:
-                s_idx = self._item_map[src]
-            elif _is_int_like(src):
-                s_idx = int(src)
-            else:
-                return []
-            if dst in self._item_map:
-                d_idx = self._item_map[dst]
-            elif _is_int_like(dst):
-                d_idx = int(dst)
-            else:
-                return []
-        else:
-            s_idx = int(src)
-            d_idx = int(dst)
+        s_idx = self._lookup_node(src)
+        d_idx = self._lookup_node(dst)
+        if s_idx is None or d_idx is None:
+            return []
         return list(self._rust_prior.relations_for_edge(s_idx, d_idx))
 
     def to_csr(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return underlying CSR arrays ``(indptr_i64, indices_i32, data_f32)``."""
         import numpy as np
 
-        indptr, indices, data = self._rust_prior.csr()
+        ip, ix, dt = self._rust_prior.csr()
         return (
-            np.asarray(indptr, dtype=np.int64),
-            np.asarray(indices, dtype=np.int32),
-            np.asarray(data, dtype=np.float32),
+            np.asarray(ip, dtype=np.int64),
+            np.asarray(ix, dtype=np.int32),
+            np.asarray(dt, dtype=np.float32),
         )
 
     def to_json_str(self) -> str:
@@ -595,10 +577,9 @@ class SparsePrior:
     @classmethod
     def from_json_str(cls, s: str, *, item_labels: Sequence[Any] | None = None) -> SparsePrior:
         """Deserialize a :class:`SparsePrior` from JSON produced by :meth:`to_json_str`."""
-        from .._rusket import SparsePrior as _PySparsePrior  # type: ignore[attr-defined]
+        from .._rusket import SparsePrior as _RustPrior
 
-        inner = _PySparsePrior.from_json_str(s)
-        return cls(inner, item_labels=item_labels)
+        return cls(_RustPrior.from_json_str(s), item_labels=item_labels)
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -607,10 +588,9 @@ class SparsePrior:
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        from .._rusket import SparsePrior as _PySparsePrior  # type: ignore[attr-defined]
+        from .._rusket import SparsePrior as _RustPrior
 
-        self._rust_prior = _PySparsePrior._from_bytes(state["rust_state"])
-        self._item_labels = list(state["item_labels"]) if state.get("item_labels") is not None else None
-        self._item_map = (
-            {label: idx for idx, label in enumerate(self._item_labels)} if self._item_labels is not None else {}
-        )
+        self._rust_prior = _RustPrior._from_bytes(state["rust_state"])
+        raw_labels = state.get("item_labels")
+        self._item_labels = list(raw_labels) if raw_labels is not None else None
+        self._item_map = {lbl: i for i, lbl in enumerate(self._item_labels)} if self._item_labels is not None else {}

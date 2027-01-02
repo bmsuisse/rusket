@@ -13,6 +13,15 @@ import numpy.typing as npt
 
 from .. import _rusket as _rust
 
+__all__ = ["PCA", "ProjectedSpace", "pca", "pca2", "pca3"]
+
+
+def _as_2d_f32(matrix: Any) -> npt.NDArray[np.float32]:
+    arr = np.asarray(matrix, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
 
 class PCA:
     """Principal Component Analysis (PCA).
@@ -69,7 +78,10 @@ class PCA:
     def __repr__(self) -> str:
         return f"PCA(n_components={self.n_components})"
 
-    # ── Fit ────────────────────────────────────────────────────────────
+    def _require_fitted(self) -> None:
+        if not self._fitted:
+            raise RuntimeError("PCA has not been fitted yet. Call .fit() first.")
+
     def fit(self, X: npt.NDArray[Any]) -> PCA:
         """Fit PCA on the data matrix ``X``.
 
@@ -82,8 +94,8 @@ class PCA:
         -------
         self
         """
-        X = self._validate(X)
-        comp, ev, evr, sv, mean = _rust.pca_fit(X, self.n_components, self.svd_solver)
+        mat = _as_2d_f32(X)
+        comp, ev, evr, sv, mean = _rust.pca_fit(mat, self.n_components, self.svd_solver)
         self._components = comp
         self._explained_variance = ev
         self._explained_variance_ratio = evr
@@ -93,7 +105,6 @@ class PCA:
         self._fitted = True
         return self
 
-    # ── Transform ──────────────────────────────────────────────────────
     def transform(self, X: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
         """Apply dimensionality reduction to ``X``.
 
@@ -105,12 +116,11 @@ class PCA:
         -------
         X_new : ndarray of shape (n_samples, n_components)
         """
-        self._check_fitted()
-        X = self._validate(X)
-        result: npt.NDArray[np.float32] = _rust.pca_transform(X, self.mean_, self.components_)
-        return result
+        self._require_fitted()
+        mat = _as_2d_f32(X)
+        projected: npt.NDArray[np.float32] = _rust.pca_transform(mat, self.mean_, self.components_)
+        return projected
 
-    # ── Fit + transform ────────────────────────────────────────────────
     def fit_transform(self, X: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
         """Fit the model with ``X`` and apply dimensionality reduction.
 
@@ -124,65 +134,47 @@ class PCA:
         """
         return self.fit(X).transform(X)
 
-    # ── Properties ─────────────────────────────────────────────────────
     @property
     def components_(self) -> npt.NDArray[np.float32]:
         """Principal axes, shape ``(n_components, n_features)``."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._components is not None
         return self._components
 
     @property
     def explained_variance_(self) -> npt.NDArray[np.float32]:
         """Explained variance per component."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._explained_variance is not None
         return self._explained_variance
 
     @property
     def explained_variance_ratio_(self) -> npt.NDArray[np.float32]:
         """Fraction of total variance per component."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._explained_variance_ratio is not None
         return self._explained_variance_ratio
 
     @property
     def singular_values_(self) -> npt.NDArray[np.float32]:
         """Singular values corresponding to each component."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._singular_values is not None
         return self._singular_values
 
     @property
     def mean_(self) -> npt.NDArray[np.float32]:
         """Per-feature empirical mean."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._mean is not None
         return self._mean
 
     @property
     def n_components_(self) -> int:
         """Actual number of fitted components."""
-        self._check_fitted()
+        self._require_fitted()
         assert self._n_components is not None
         return self._n_components
-
-    # ── Internal helpers ───────────────────────────────────────────────
-    def _check_fitted(self) -> None:
-        if not self._fitted:
-            raise RuntimeError("PCA has not been fitted yet. Call .fit() first.")
-
-    @staticmethod
-    def _validate(X: Any) -> npt.NDArray[np.float32]:
-        arr = np.asarray(X, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D array, got {arr.ndim}D.")
-        if not arr.flags["C_CONTIGUOUS"]:
-            arr = np.ascontiguousarray(arr, dtype=np.float32)
-        return arr
-
-
-# ── Fluent Visualization API ───────────────────────────────────────────
 
 
 class ProjectedSpace:
@@ -213,10 +205,9 @@ class ProjectedSpace:
         return len(self.data)
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
-        return np.asarray(self.data, dtype=dtype) if not copy else np.array(self.data, dtype=dtype, copy=True)
+        return np.array(self.data, dtype=dtype, copy=True) if copy else np.asarray(self.data, dtype=dtype)
 
     def __getattr__(self, name: str) -> Any:
-        # Proxy attributes like `.shape` directly to the underlying np.ndarray
         return getattr(self.data, name)  # type: ignore[misc]
 
     def plot(self, title: str | None = None, **kwargs: Any) -> Any:
@@ -233,12 +224,9 @@ class ProjectedSpace:
         -------
         plotly.graph_objects.Figure
         """
-        from ..viz.plots import plot_pca
+        from .plots import plot_pca
 
         return plot_pca(self.data, labels=self.labels, title=title, **kwargs)
-
-
-# ── Convenience functions ──────────────────────────────────────────────
 
 
 def pca(x: npt.NDArray[Any], n_components: int = 2, svd_solver: str = "auto") -> ProjectedSpace:
@@ -250,8 +238,7 @@ def pca(x: npt.NDArray[Any], n_components: int = 2, svd_solver: str = "auto") ->
     n_components : int, default=2
     svd_solver : {"auto", "exact", "randomized"}, default="auto"
     """
-    model = PCA(n_components, svd_solver=svd_solver).fit(x)
-    return ProjectedSpace(model.transform(x))
+    return ProjectedSpace(PCA(n_components, svd_solver=svd_solver).fit_transform(x))
 
 
 def pca2(x: npt.NDArray[Any], svd_solver: str = "auto") -> ProjectedSpace:

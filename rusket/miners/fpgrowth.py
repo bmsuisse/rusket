@@ -3,8 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..model import Miner, RuleMinerMixin
-from ..model._base import _reject_unknown_kwargs
-from ..model._miner import _validate_max_len, _validate_min_support
+from ._common import _configure_miner, _execute_miner, _mine_by_method
 
 if TYPE_CHECKING:
     import numpy as np
@@ -52,11 +51,7 @@ class FPGrowth(Miner, RuleMinerMixin):
             If > 0, print progress and backend selection details to standard output.
         """
         super().__init__(data=data, item_names=item_names, **kwargs)
-        self.min_support = min_support
-        self.null_values = null_values
-        self.use_colnames = use_colnames
-        self.max_len = max_len
-        self.verbose = verbose
+        _configure_miner(self, min_support, null_values, use_colnames, max_len, verbose)
 
     def mine(self, **kwargs: Any) -> pd.DataFrame:
         """Execute the FP-growth algorithm on the stored data.
@@ -68,31 +63,7 @@ class FPGrowth(Miner, RuleMinerMixin):
             - `support`: the support score.
             - `itemsets`: list of items (indices or column names).
         """
-        # Merge kwargs over instance attributes and reject unknown options
-        min_support = _validate_min_support(kwargs.pop("min_support", self.min_support))
-        null_values = kwargs.pop("null_values", self.null_values)
-        use_colnames = kwargs.pop("use_colnames", self.use_colnames)
-        max_len = _validate_max_len(kwargs.pop("max_len", self.max_len))
-        verbose = kwargs.pop("verbose", self.verbose)
-        _reject_unknown_kwargs(f"{type(self).__name__}.mine", kwargs)
-
-        from .._internal._core import dispatch
-
-        result_df = dispatch(
-            self.data,
-            min_support,
-            null_values,
-            use_colnames,
-            max_len,
-            "fpgrowth",
-            self.item_names,
-            verbose,
-        )  # type: ignore[arg-type]
-        result = self._convert_to_orig_type(result_df)
-        self._result = result
-        self.fitted = True
-        self._invalidate_rules_cache()
-        return result
+        return _execute_miner(self, "fpgrowth", kwargs)
 
 
 def fpgrowth(
@@ -109,64 +80,4 @@ def fpgrowth(
 
     This module-level function relies on the Object-Oriented APIs.
     """
-    if method not in ("fpgrowth", "eclat", "fin", "lcm", "negfin"):
-        raise ValueError(f"`method` must be 'fpgrowth', 'eclat', 'fin', 'lcm', or 'negfin'. Got: {method}")
-
-    if method == "eclat":
-        from .eclat import Eclat
-
-        return Eclat(
-            data=df,
-            item_names=column_names,
-            min_support=min_support,
-            null_values=null_values,
-            use_colnames=use_colnames,
-            max_len=max_len,
-            verbose=verbose,
-        ).mine()
-    elif method == "fin":
-        from .fin import FIN
-
-        return FIN(
-            data=df,
-            item_names=column_names,
-            min_support=min_support,
-            null_values=null_values,
-            use_colnames=use_colnames,
-            max_len=max_len,
-            verbose=verbose,
-        ).mine()
-    elif method == "negfin":
-        from .negfin import NegFIN
-
-        return NegFIN(
-            data=df,
-            item_names=column_names,
-            min_support=min_support,
-            null_values=null_values,
-            use_colnames=use_colnames,
-            max_len=max_len,
-            verbose=verbose,
-        ).mine()
-    elif method == "lcm":
-        from .lcm import LCM
-
-        return LCM(
-            data=df,
-            item_names=column_names,
-            min_support=min_support,
-            null_values=null_values,
-            use_colnames=use_colnames,
-            max_len=max_len,
-            verbose=verbose,
-        ).mine()
-
-    return FPGrowth(
-        data=df,
-        item_names=column_names,
-        min_support=min_support,
-        null_values=null_values,
-        use_colnames=use_colnames,
-        max_len=max_len,
-        verbose=verbose,
-    ).mine()
+    return _mine_by_method(df, min_support, null_values, use_colnames, max_len, method, verbose, column_names)

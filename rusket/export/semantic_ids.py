@@ -9,6 +9,15 @@ import numpy as np
 
 from ..model._persistence import PersistenceMixin
 
+__all__ = ["RQKMeans", "SemanticIDTokenizer", "to_prefix_tokens"]
+
+
+def _as_2d(data: Any, dtype: Any, label: str) -> np.ndarray:
+    arr = np.ascontiguousarray(data, dtype=dtype)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D {label} array, got shape {arr.shape}.")
+    return arr
+
 
 def to_prefix_tokens(
     codes: np.ndarray,
@@ -40,17 +49,10 @@ def to_prefix_tokens(
     list[list[str]]
         Hierarchical token list per row.
     """
-    from .._rusket import to_prefix_tokens as _rs_to_prefix_tokens  # type: ignore[attr-defined]
+    from .._rusket import to_prefix_tokens as _rust_prefix_tokens  # type: ignore[attr-defined]
 
-    arr = np.ascontiguousarray(codes, dtype=np.int32)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2-D codes array, got shape {arr.shape}.")
-    return _rs_to_prefix_tokens(
-        arr,
-        n_levels=n_levels,
-        prefix=prefix,
-        include_suffix=bool(include_suffix),
-    )
+    mat = _as_2d(codes, np.int32, "codes")
+    return _rust_prefix_tokens(mat, n_levels=n_levels, prefix=prefix, include_suffix=bool(include_suffix))
 
 
 class SemanticIDTokenizer(PersistenceMixin):
@@ -92,7 +94,6 @@ class SemanticIDTokenizer(PersistenceMixin):
         self.projected = bool(projected)
         self.deduplicate = bool(deduplicate)
         self.seed = int(seed)
-
         self._rust_model: Any = None
         self.fitted: bool = False
 
@@ -102,15 +103,18 @@ class SemanticIDTokenizer(PersistenceMixin):
             f"projected={self.projected}, deduplicate={self.deduplicate})"
         )
 
+    def _require_model(self) -> Any:
+        if not self.fitted or self._rust_model is None:
+            raise RuntimeError("Tokenizer has not been fitted. Call .fit() first.")
+        return self._rust_model
+
     def fit(self, embeddings: np.ndarray) -> SemanticIDTokenizer:
         """Fit residual codebooks on a 2-D float32 embedding matrix ``(n_samples, dim)``."""
         from .._rusket import rq_kmeans_fit  # type: ignore[attr-defined]
 
-        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2-D embeddings array, got shape {arr.shape}.")
+        mat = _as_2d(embeddings, np.float32, "embeddings")
         self._rust_model = rq_kmeans_fit(
-            arr,
+            mat,
             n_levels=self.n_levels,
             codebook_size=self.codebook_size,
             max_iter=self.max_iter,
@@ -123,18 +127,16 @@ class SemanticIDTokenizer(PersistenceMixin):
 
     def encode(self, embeddings: np.ndarray, *, unique: bool | None = None) -> np.ndarray:
         """Encode embeddings into integer Semantic ID tuples."""
-        self._check_fitted()
-        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
-        use_unique = self.deduplicate if unique is None else unique
-        if use_unique:
-            return np.asarray(self._rust_model.encode_unique(arr), dtype=np.int32)
-        return np.asarray(self._rust_model.encode(arr), dtype=np.int32)
+        model = self._require_model()
+        mat = np.ascontiguousarray(embeddings, dtype=np.float32)
+        fn = model.encode_unique if (self.deduplicate if unique is None else unique) else model.encode
+        return np.asarray(fn(mat), dtype=np.int32)
 
     def encode_unique(self, embeddings: np.ndarray) -> np.ndarray:
         """Encode embeddings into strictly collision-free tuples ``(n_samples, n_levels + 1)``."""
-        self._check_fitted()
-        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
-        return np.asarray(self._rust_model.encode_unique(arr), dtype=np.int32)
+        model = self._require_model()
+        mat = np.ascontiguousarray(embeddings, dtype=np.float32)
+        return np.asarray(model.encode_unique(mat), dtype=np.int32)
 
     def assign_unique_codes(self, item_keys: Sequence[str], embeddings: np.ndarray) -> np.ndarray:
         """Assign persistent, collision-free Semantic IDs ``(len(item_keys), n_levels + 1)``.
@@ -155,19 +157,16 @@ class SemanticIDTokenizer(PersistenceMixin):
         np.ndarray
             Assigned ``int32`` code matrix of shape ``(n_samples, n_levels + 1)``.
         """
-        self._check_fitted()
+        model = self._require_model()
         if isinstance(item_keys, (str, bytes)):
             raise TypeError("item_keys must be a sequence of strings, not str or bytes.")
-        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2-D embeddings array, got shape {arr.shape}.")
-        return np.asarray(self._rust_model.assign_unique_codes(list(item_keys), arr), dtype=np.int32)
+        mat = _as_2d(embeddings, np.float32, "embeddings")
+        return np.asarray(model.assign_unique_codes(list(item_keys), mat), dtype=np.int32)
 
     @property
     def assigned_count(self) -> int:
         """Number of item keys stored in the persistent collision registry."""
-        self._check_fitted()
-        return int(self._rust_model.assigned_count())
+        return int(self._require_model().assigned_count())
 
     def get_assigned_code(self, item_key: str) -> np.ndarray | None:
         """Return the persistently assigned code (including suffix) for ``item_key``.
@@ -182,11 +181,8 @@ class SemanticIDTokenizer(PersistenceMixin):
         np.ndarray | None
             1-D ``int32`` array of length ``n_levels + 1``, or ``None`` if unassigned.
         """
-        self._check_fitted()
-        code = self._rust_model.get_assigned_code(item_key)
-        if code is None:
-            return None
-        return np.asarray(code, dtype=np.int32)
+        raw = self._require_model().get_assigned_code(item_key)
+        return None if raw is None else np.asarray(raw, dtype=np.int32)
 
     def to_prefix_tokens(
         self,
@@ -211,13 +207,8 @@ class SemanticIDTokenizer(PersistenceMixin):
         list[list[str]]
             Hierarchical token list per row.
         """
-        self._check_fitted()
-        return to_prefix_tokens(
-            codes,
-            n_levels=self.n_levels,
-            prefix=prefix,
-            include_suffix=include_suffix,
-        )
+        self._require_model()
+        return to_prefix_tokens(codes, n_levels=self.n_levels, prefix=prefix, include_suffix=include_suffix)
 
     def decode(self, codes: np.ndarray) -> np.ndarray:
         """Decode Semantic ID tuples back to dense vectors.
@@ -225,27 +216,20 @@ class SemanticIDTokenizer(PersistenceMixin):
         Accepts both ``(n_samples, n_levels)`` and ``(n_samples, n_levels + 1)``
         arrays (any trailing collision-disambiguation suffix column is ignored).
         """
-        self._check_fitted()
-        arr = np.ascontiguousarray(codes, dtype=np.int32)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2-D codes array, got shape {arr.shape}.")
-        return np.asarray(self._rust_model.decode(arr), dtype=np.float32)
+        model = self._require_model()
+        mat = _as_2d(codes, np.int32, "codes")
+        return np.asarray(model.decode(mat), dtype=np.float32)
 
     def reconstruction_error(self, embeddings: np.ndarray) -> float:
         """Return mean squared reconstruction error on ``embeddings``."""
-        self._check_fitted()
-        arr = np.ascontiguousarray(embeddings, dtype=np.float32)
-        return float(self._rust_model.reconstruction_error(arr))
+        model = self._require_model()
+        mat = np.ascontiguousarray(embeddings, dtype=np.float32)
+        return float(model.reconstruction_error(mat))
 
     @property
     def codebooks_(self) -> list[np.ndarray]:
         """List of ``n_levels`` codebook arrays, each of shape ``(codebook_size, dim)``."""
-        self._check_fitted()
-        return [np.asarray(cb, dtype=np.float32) for cb in self._rust_model.codebooks()]
-
-    def _check_fitted(self) -> None:
-        if not self.fitted or self._rust_model is None:
-            raise RuntimeError("Tokenizer has not been fitted. Call .fit() first.")
+        return [np.asarray(cb, dtype=np.float32) for cb in self._require_model().codebooks()]
 
 
 RQKMeans = SemanticIDTokenizer

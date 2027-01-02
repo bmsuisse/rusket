@@ -1,5 +1,3 @@
-//! Private PyO3 extension module (`rusket._rusket`) wrapping the pure-Rust `rusket` crate.
-
 use pyo3::prelude::*;
 
 #[cfg(feature = "fast-allocator")]
@@ -7,6 +5,7 @@ use pyo3::prelude::*;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod arrow_ffi;
+mod common;
 mod covisit;
 mod embed;
 mod errors;
@@ -24,159 +23,165 @@ mod rq_kmeans;
 mod sequential;
 mod svd_recommend;
 
-/// Extension module entry point.
-///
-/// Explicitly pins `gil_used = true` until borrowed NumPy/Arrow buffers and Python-side
-/// globals are audited for free-threaded CPython.
+macro_rules! register_fns {
+    ($m:expr, $( $path:path ),* $(,)?) => {
+        $( $m.add_function(wrap_pyfunction!($path, $m)?)?; )*
+    };
+}
+
+macro_rules! register_classes {
+    ($m:expr, $( $cls:path ),* $(,)?) => {
+        $( $m.add_class::<$cls>()?; )*
+    };
+}
+
 #[pymodule(gil_used = true)]
 fn _rusket(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Arrow PyCapsule bridge
-    m.add_class::<arrow_ffi::PyTable>()?;
-    m.add_function(wrap_pyfunction!(arrow_ffi::arrow_to_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(arrow_ffi::make_recommendations_table, m)?)?;
+    register_classes!(
+        m,
+        arrow_ffi::PyTable,
+        mining::FPMiner,
+        graph_prior::PySparsePrior,
+        sequential::PySasRecModel,
+        sequential::PyBert4RecModel,
+        sequential::PyGru4RecModel,
+        next_item::PyTransitionModel,
+        covisit::PyCoVisitationModel,
+        rq_kmeans::PyRqKMeansModel,
+        embed::AnnIndex,
+        embed::RustIncrementalPCA,
+        embed::PyEmbeddingAlignerModel,
+    );
 
-    // Mining
-    m.add_function(wrap_pyfunction!(mining::fpgrowth_from_dense, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::fpgrowth_from_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::eclat_from_dense, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::eclat_from_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::fin_from_dense, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::fin_from_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::negfin_from_dense, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::negfin_from_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::lcm_from_dense, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::lcm_from_csr, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::association_rules_inner, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::prefixspan_mine_py, m)?)?;
-    m.add_function(wrap_pyfunction!(mining::hupm_mine_py, m)?)?;
-    m.add_class::<mining::FPMiner>()?;
-
-    // Recommenders
-    m.add_function(wrap_pyfunction!(recommend::als_fit_implicit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::als_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::als_recalculate_user, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::als_recommend_all, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::als_recommend_users, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::factor_score_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::bpr_fit_implicit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::ease_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::ease_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_top_k, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_gram_top_k, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_similar_items, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_similar_items_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::itemknn_score_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::userknn_top_k, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::userknn_gram_top_k, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_recommend::userknn_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svd_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svd_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svd_recommend_users, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svd_recommend_all, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svdpp_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svdpp_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svdpp_recommend_users, m)?)?;
-    m.add_function(wrap_pyfunction!(svd_recommend::svdpp_recommend_all, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::fm_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::fm_predict, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::lightgcn_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::nmf_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(recommend::tfidf_cosine_similarity, m)?)?;
-
-    // Graph & linear recommenders (RP3Beta, ELSA, SANSA, GFCF)
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_recommend_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_similar_items, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_similar_items_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::rp3beta_score_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_recommend_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_similar_items, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_similar_items_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::elsa_score_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_recommend_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_similar_items, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_similar_items_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(linear_recommend::sansa_score_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_recommend_items, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_recommend_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_similar_items, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_similar_items_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_recommend::gfcf_score_candidates, m)?)?;
-
-    // Sparse typed priors and exact score attribution
-    m.add_class::<graph_prior::PySparsePrior>()?;
-    m.add_function(wrap_pyfunction!(graph_prior::blend_csr_graphs, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_prior::explain_csr_score, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_prior::explain_dense_ease_score, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_prior::explain_factor_score, m)?)?;
-    m.add_function(wrap_pyfunction!(graph_prior::recommend_from_items_csr, m)?)?;
-
-    // Sequential
-    m.add_function(wrap_pyfunction!(sequential::fpmc_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::sasrec_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::sasrec_predict, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::sasrec_fit_model, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::bert4rec_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::bert4rec_predict, m)?)?;
-    m.add_function(wrap_pyfunction!(sequential::bert4rec_fit_model, m)?)?;
-    m.add_class::<sequential::PySasRecModel>()?;
-    m.add_class::<sequential::PyBert4RecModel>()?;
-    m.add_class::<next_item::PyGru4RecModel>()?;
-    m.add_class::<next_item::PyTransitionModel>()?;
-    m.add_function(wrap_pyfunction!(next_item::gru4rec_fit_model, m)?)?;
-    m.add_function(wrap_pyfunction!(next_item::transition_fit_model, m)?)?;
-
-    // CoVisitation, LightFM, and RQ-KMeans Semantic IDs
-    m.add_class::<covisit::PyCoVisitationModel>()?;
-    m.add_function(wrap_pyfunction!(covisit::covisit_fit_model, m)?)?;
-    m.add_function(wrap_pyfunction!(lightfm::lightfm_fit, m)?)?;
-    m.add_class::<rq_kmeans::PyRqKMeansModel>()?;
-    m.add_function(wrap_pyfunction!(rq_kmeans::rq_kmeans_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(rq_kmeans::to_prefix_tokens, m)?)?;
-
-    // Zero-dependency ONNX exporter
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_mf, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_linear, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_elsa, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_sansa, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_gfcf, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_fm, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_fpmc, m)?)?;
-    m.add_function(wrap_pyfunction!(onnx::onnx_export_pca, m)?)?;
-
-    // Evaluation
-    m.add_function(wrap_pyfunction!(evaluation::ndcg_at_k, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::precision_at_k, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::recall_at_k, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::hit_rate_at_k, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::metrics_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::leave_one_out, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::train_test_split, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::pipeline_batch_recommend, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::cross_validate_als, m)?)?;
-    m.add_function(wrap_pyfunction!(evaluation::cross_validate_generic, m)?)?;
-
-    // Embed
-    m.add_function(wrap_pyfunction!(embed::pca_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::pca_transform, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::nn_descent_build, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::pacmap_fit, m)?)?;
-    m.add_class::<embed::AnnIndex>()?;
-    m.add_class::<embed::RustIncrementalPCA>()?;
-    m.add_class::<embed::PyEmbeddingAlignerModel>()?;
-    m.add_function(wrap_pyfunction!(embed::align_embeddings_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::blend_embeddings, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::mips_to_cosine_items, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::mips_to_cosine_queries, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::l2_normalize_rows, m)?)?;
-    m.add_function(wrap_pyfunction!(embed::rrf_fuse, m)?)?;
+    register_fns!(
+        m,
+        // Arrow FFI
+        arrow_ffi::arrow_to_csr,
+        arrow_ffi::make_recommendations_table,
+        // Mining
+        mining::fpgrowth_from_dense,
+        mining::fpgrowth_from_csr,
+        mining::eclat_from_dense,
+        mining::eclat_from_csr,
+        mining::fin_from_dense,
+        mining::fin_from_csr,
+        mining::negfin_from_dense,
+        mining::negfin_from_csr,
+        mining::lcm_from_dense,
+        mining::lcm_from_csr,
+        mining::association_rules_inner,
+        mining::prefixspan_mine_py,
+        mining::hupm_mine_py,
+        // Factor, linear, and general recommenders
+        recommend::als_fit_implicit,
+        recommend::als_recommend_items,
+        recommend::als_recalculate_user,
+        recommend::als_recommend_all,
+        recommend::als_recommend_users,
+        recommend::factor_score_candidates,
+        recommend::bpr_fit_implicit,
+        recommend::ease_fit,
+        recommend::ease_recommend_items,
+        svd_recommend::svd_fit,
+        svd_recommend::svd_recommend_items,
+        svd_recommend::svd_recommend_users,
+        svd_recommend::svd_recommend_all,
+        svd_recommend::svdpp_fit,
+        svd_recommend::svdpp_recommend_items,
+        svd_recommend::svdpp_recommend_users,
+        svd_recommend::svdpp_recommend_all,
+        recommend::fm_fit,
+        recommend::fm_predict,
+        recommend::lightgcn_fit,
+        recommend::nmf_fit,
+        recommend::tfidf_cosine_similarity,
+        lightfm::lightfm_fit,
+        // Sparse, graph, and low-rank recommenders
+        knn_recommend::itemknn_top_k,
+        knn_recommend::itemknn_gram_top_k,
+        knn_recommend::itemknn_recommend_items,
+        knn_recommend::itemknn_similar_items,
+        knn_recommend::itemknn_similar_items_batch,
+        knn_recommend::itemknn_score_candidates,
+        knn_recommend::userknn_top_k,
+        knn_recommend::userknn_gram_top_k,
+        knn_recommend::userknn_recommend_items,
+        graph_recommend::rp3beta_fit,
+        graph_recommend::rp3beta_recommend_items,
+        graph_recommend::rp3beta_recommend_batch,
+        graph_recommend::rp3beta_similar_items,
+        graph_recommend::rp3beta_similar_items_batch,
+        graph_recommend::rp3beta_score_candidates,
+        linear_recommend::elsa_fit,
+        linear_recommend::elsa_recommend_items,
+        linear_recommend::elsa_recommend_batch,
+        linear_recommend::elsa_similar_items,
+        linear_recommend::elsa_similar_items_batch,
+        linear_recommend::elsa_score_candidates,
+        linear_recommend::sansa_fit,
+        linear_recommend::sansa_recommend_items,
+        linear_recommend::sansa_recommend_batch,
+        linear_recommend::sansa_similar_items,
+        linear_recommend::sansa_similar_items_batch,
+        linear_recommend::sansa_score_candidates,
+        graph_recommend::gfcf_fit,
+        graph_recommend::gfcf_recommend_items,
+        graph_recommend::gfcf_recommend_batch,
+        graph_recommend::gfcf_similar_items,
+        graph_recommend::gfcf_similar_items_batch,
+        graph_recommend::gfcf_score_candidates,
+        // Sparse typed priors & score attribution
+        graph_prior::blend_csr_graphs,
+        graph_prior::explain_csr_score,
+        graph_prior::explain_dense_ease_score,
+        graph_prior::explain_factor_score,
+        graph_prior::recommend_from_items_csr,
+        // Sequential & next-item models
+        sequential::fpmc_fit,
+        sequential::sasrec_fit,
+        sequential::sasrec_predict,
+        sequential::sasrec_fit_model,
+        sequential::bert4rec_fit,
+        sequential::bert4rec_predict,
+        sequential::bert4rec_fit_model,
+        sequential::gru4rec_fit_model,
+        next_item::transition_fit_model,
+        // CoVisitation & RQ-KMeans
+        covisit::covisit_fit_model,
+        rq_kmeans::rq_kmeans_fit,
+        rq_kmeans::to_prefix_tokens,
+        // ONNX export
+        onnx::onnx_export_mf,
+        onnx::onnx_export_linear,
+        onnx::onnx_export_elsa,
+        onnx::onnx_export_sansa,
+        onnx::onnx_export_gfcf,
+        onnx::onnx_export_fm,
+        onnx::onnx_export_fpmc,
+        onnx::onnx_export_pca,
+        // Evaluation
+        evaluation::ndcg_at_k,
+        evaluation::precision_at_k,
+        evaluation::recall_at_k,
+        evaluation::hit_rate_at_k,
+        evaluation::metrics_batch,
+        evaluation::leave_one_out,
+        evaluation::train_test_split,
+        evaluation::pipeline_batch_recommend,
+        evaluation::cross_validate_als,
+        evaluation::cross_validate_generic,
+        // Embeddings & MIPS/RRF
+        embed::pca_fit,
+        embed::pca_transform,
+        embed::nn_descent_build,
+        embed::pacmap_fit,
+        embed::align_embeddings_fit,
+        embed::blend_embeddings,
+        embed::mips_to_cosine_items,
+        embed::mips_to_cosine_queries,
+        embed::l2_normalize_rows,
+        embed::rrf_fuse,
+    );
 
     Ok(())
 }

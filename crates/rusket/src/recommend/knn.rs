@@ -1,5 +1,3 @@
-//! Unified Item-KNN and User-KNN collaborative filtering via Gustavson sparse Gram + top-K.
-
 use std::cell::RefCell;
 
 use ahash::{AHashMap, AHashSet};
@@ -10,32 +8,55 @@ use crate::data::{CsrMatrix, CsrView};
 use crate::error::{Error, Result};
 use crate::math::scoring::{checked_csr_row, cmp_score_desc};
 
-type GramScratch = (Vec<f32>, Vec<bool>, Vec<u32>, Vec<u32>);
-
-thread_local! {
-    /// Per-thread scratch buffers `(scores, seen, touched, counts)` for sparse row accumulation.
-    static GRAM_SCRATCH: RefCell<GramScratch> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+struct RowScratch {
+    vals: Vec<f32>,
+    stamp: Vec<u32>,
+    epoch: u32,
+    touched: Vec<u32>,
+    co_counts: Vec<u32>,
 }
 
-/// Neighborhood orientation for [`Knn`].
+impl RowScratch {
+    const fn new() -> Self {
+        Self {
+            vals: Vec::new(),
+            stamp: Vec::new(),
+            epoch: 0,
+            touched: Vec::new(),
+            co_counts: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, n: usize, track_counts: bool) {
+        if self.vals.len() < n {
+            self.vals.resize(n, 0.0);
+            self.stamp.resize(n, 0);
+        }
+        if track_counts && self.co_counts.len() < n {
+            self.co_counts.resize(n, 0);
+        }
+        if self.epoch == u32::MAX {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        self.touched.clear();
+    }
+}
+
+thread_local! {
+    static KNN_SCRATCH: RefCell<RowScratch> = const { RefCell::new(RowScratch::new()) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KnnMode {
-    /// Item-item similarity (`W = A^T B`, shape `n_items x n_items`).
     #[default]
     Item,
-    /// User-user similarity (`W = A B^T`, shape `n_users x n_users`).
     User,
 }
 
-/// Compute a fused sparse Gram product and retain the top-`k` non-diagonal entries per row.
-///
-/// - For [`KnnMode::Item`]: computes `W = A^T * B` of shape `(n_items, n_items)` where `A` and `B`
-///   have shape `(n_users, n_items)`.
-/// - For [`KnnMode::User`]: computes `W = A * B^T` of shape `(n_users, n_users)` where `A` and `B`
-///   have shape `(n_users, n_items)`.
-///
-/// When `shrinkage > 0.0`, applies similarity shrinkage `s * co_count / (co_count + shrinkage)`.
+// Item mode computes A^T * B (n_items x n_items); User mode computes A * B^T (n_users x n_users).
 pub fn fused_gram_top_k(
     a: &CsrView<'_>,
     b: &CsrView<'_>,
@@ -56,177 +77,143 @@ pub fn fused_gram_top_k(
         return Err(Error::InvalidParameter("shrinkage must be finite and >= 0".into()));
     }
 
-    // Standardize to left * right of shape (n_out, n_inner) * (n_inner, n_out),
-    // borrowing the non-transposed CSR view directly to avoid cloning it.
-    let transposed_owned;
-    let (left, right, n_out): (CsrView<'_>, CsrView<'_>, usize) = match mode {
+    let transposed: CsrMatrix;
+    let (lhs, rhs, n_out): (CsrView<'_>, CsrView<'_>, usize) = match mode {
         KnnMode::Item => {
-            transposed_owned = a.transpose();
-            (transposed_owned.as_view(), *b, a.n_cols())
+            transposed = a.transpose();
+            (transposed.as_view(), *b, a.n_cols())
         }
         KnnMode::User => {
-            transposed_owned = b.transpose();
-            (*a, transposed_owned.as_view(), a.n_rows())
+            transposed = b.transpose();
+            (*a, transposed.as_view(), a.n_rows())
         }
     };
 
-    let use_shrinkage = shrinkage > 0.0;
+    let apply_shrink = shrinkage > 0.0;
+    let build_row = |row: usize| -> Vec<(i32, f32)> {
+        if k == 0 {
+            return Vec::new();
+        }
+        KNN_SCRATCH.with(|cell| {
+            let ws = &mut *cell.borrow_mut();
+            ws.reset(n_out, apply_shrink);
+            let tag = ws.epoch;
 
-    let compute_row = |row_idx: usize| -> (Vec<i32>, Vec<f32>) {
-        GRAM_SCRATCH.with(|cell| {
-            let (scores, seen, touched, counts) = &mut *cell.borrow_mut();
-            if scores.len() < n_out {
-                scores.resize(n_out, 0.0);
-                seen.resize(n_out, false);
-            }
-            if use_shrinkage && counts.len() < n_out {
-                counts.resize(n_out, 0);
-            }
-            touched.clear();
-
-            let l_start = left.indptr()[row_idx] as usize;
-            let l_end = left.indptr()[row_idx + 1] as usize;
-            for (&mid_raw, &val_l) in left.indices()[l_start..l_end]
-                .iter()
-                .zip(left.data()[l_start..l_end].iter())
-            {
+            let l_lo = lhs.indptr()[row] as usize;
+            let l_hi = lhs.indptr()[row + 1] as usize;
+            for (&mid_raw, &lv) in lhs.indices()[l_lo..l_hi].iter().zip(&lhs.data()[l_lo..l_hi]) {
                 let mid = mid_raw as usize;
-                let r_start = right.indptr()[mid] as usize;
-                let r_end = right.indptr()[mid + 1] as usize;
-                for (&col_raw, &val_r) in right.indices()[r_start..r_end]
-                    .iter()
-                    .zip(right.data()[r_start..r_end].iter())
-                {
-                    let col = col_raw as usize;
-                    if !seen[col] {
-                        seen[col] = true;
-                        touched.push(col as u32);
+                let r_lo = rhs.indptr()[mid] as usize;
+                let r_hi = rhs.indptr()[mid + 1] as usize;
+                for (&col_raw, &rv) in rhs.indices()[r_lo..r_hi].iter().zip(&rhs.data()[r_lo..r_hi]) {
+                    let c = col_raw as usize;
+                    if ws.stamp[c] != tag {
+                        ws.stamp[c] = tag;
+                        ws.vals[c] = 0.0;
+                        if apply_shrink {
+                            ws.co_counts[c] = 0;
+                        }
+                        ws.touched.push(c as u32);
                     }
-                    scores[col] += val_l * val_r;
-                    if use_shrinkage {
-                        counts[col] += 1;
+                    ws.vals[c] += lv * rv;
+                    if apply_shrink {
+                        ws.co_counts[c] += 1;
                     }
                 }
             }
 
-            let mut row_data: Vec<(i32, f32)> = Vec::with_capacity(touched.len());
-            for &col_u32 in touched.iter() {
-                let col = col_u32 as usize;
-                let mut val = scores[col];
-                if use_shrinkage {
-                    let c = counts[col] as f32;
-                    val *= c / (c + shrinkage);
-                    counts[col] = 0;
+            let mut entries: Vec<(i32, f32)> = Vec::with_capacity(ws.touched.len());
+            for &c_u32 in &ws.touched {
+                let c = c_u32 as usize;
+                if c == row {
+                    continue;
                 }
-                scores[col] = 0.0;
-                seen[col] = false;
-                if col != row_idx && val != 0.0 && val.is_finite() {
-                    row_data.push((col as i32, val));
+                let mut v = ws.vals[c];
+                if apply_shrink {
+                    let cnt = ws.co_counts[c] as f32;
+                    v *= cnt / (cnt + shrinkage);
+                }
+                if v != 0.0 && v.is_finite() {
+                    entries.push((c as i32, v));
                 }
             }
 
-            if k == 0 || row_data.is_empty() {
-                return (Vec::new(), Vec::new());
+            if entries.len() > k {
+                entries.select_nth_unstable_by(k - 1, cmp_score_desc);
+                entries.truncate(k);
             }
-            if row_data.len() > k {
-                row_data.select_nth_unstable_by(k - 1, cmp_score_desc);
-                row_data.truncate(k);
-            }
-            row_data.sort_unstable_by_key(|&(idx, _)| idx);
-
-            let out_idx = row_data.iter().map(|&(idx, _)| idx).collect();
-            let out_val = row_data.iter().map(|&(_, val)| val).collect();
-            (out_idx, out_val)
+            entries.sort_unstable_by_key(|&(c, _)| c);
+            entries
         })
     };
 
     #[cfg(feature = "parallel")]
-    let rows: Vec<(Vec<i32>, Vec<f32>)> = (0..n_out).into_par_iter().map(compute_row).collect();
+    let rows: Vec<Vec<(i32, f32)>> = (0..n_out).into_par_iter().map(build_row).collect();
     #[cfg(not(feature = "parallel"))]
-    let rows: Vec<(Vec<i32>, Vec<f32>)> = (0..n_out).map(compute_row).collect();
+    let rows: Vec<Vec<(i32, f32)>> = (0..n_out).map(build_row).collect();
 
+    let total_nnz: usize = rows.iter().map(Vec::len).sum();
     let mut indptr = Vec::with_capacity(n_out + 1);
-    indptr.push(0i64);
-    let mut total_nnz = 0usize;
-    for (idx, _) in &rows {
-        total_nnz += idx.len();
-        indptr.push(total_nnz as i64);
-    }
     let mut indices = Vec::with_capacity(total_nnz);
     let mut data = Vec::with_capacity(total_nnz);
-    for (idx, val) in rows {
-        indices.extend(idx);
-        data.extend(val);
+    indptr.push(0i64);
+    for row in rows {
+        for (c, v) in row {
+            indices.push(c);
+            data.push(v);
+        }
+        indptr.push(indices.len() as i64);
     }
     CsrMatrix::new(indptr, indices, data, n_out, n_out)
 }
 
-/// L2-normalize each row (User mode) or column (Item mode) for cosine similarity.
-fn normalize_for_cosine(mat: &CsrView<'_>, mode: KnnMode) -> CsrMatrix {
+fn cosine_normalize(mat: &CsrView<'_>, mode: KnnMode) -> Result<CsrMatrix> {
+    let mut data = mat.data().to_vec();
     match mode {
         KnnMode::User => {
-            let n_rows = mat.n_rows();
-            let mut data = mat.data().to_vec();
-            for r in 0..n_rows {
-                let s = mat.indptr()[r] as usize;
-                let e = mat.indptr()[r + 1] as usize;
-                let norm_sq: f64 = data[s..e].iter().map(|&v| (v as f64) * (v as f64)).sum();
-                let norm = norm_sq.sqrt() as f32;
+            for r in 0..mat.n_rows() {
+                let lo = mat.indptr()[r] as usize;
+                let hi = mat.indptr()[r + 1] as usize;
+                let norm = data[lo..hi]
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    .sqrt();
                 if norm > 0.0 {
-                    let inv = 1.0 / norm;
-                    for v in &mut data[s..e] {
+                    let inv = (1.0 / norm) as f32;
+                    for v in &mut data[lo..hi] {
                         *v *= inv;
                     }
                 }
             }
-            CsrMatrix::new(
-                mat.indptr().to_vec(),
-                mat.indices().to_vec(),
-                data,
-                mat.n_rows(),
-                mat.n_cols(),
-            )
-            .unwrap_or_else(|_| mat.to_owned())
         }
         KnnMode::Item => {
-            let n_cols = mat.n_cols();
-            let mut col_norm_sq = vec![0.0f64; n_cols];
-            for (&col, &val) in mat.indices().iter().zip(mat.data().iter()) {
-                col_norm_sq[col as usize] += (val as f64) * (val as f64);
+            let mut col_sq = vec![0.0f64; mat.n_cols()];
+            for (&c, &v) in mat.indices().iter().zip(&data) {
+                col_sq[c as usize] += (v as f64) * (v as f64);
             }
-            let inv_norms: Vec<f32> = col_norm_sq
+            let inv_col: Vec<f32> = col_sq
                 .into_iter()
-                .map(|ns| {
-                    let n = ns.sqrt();
-                    if n > 0.0 { (1.0 / n) as f32 } else { 0.0 }
-                })
+                .map(|sq| if sq > 0.0 { (1.0 / sq.sqrt()) as f32 } else { 0.0 })
                 .collect();
-            let data: Vec<f32> = mat
-                .indices()
-                .iter()
-                .zip(mat.data().iter())
-                .map(|(&col, &val)| val * inv_norms[col as usize])
-                .collect();
-            CsrMatrix::new(
-                mat.indptr().to_vec(),
-                mat.indices().to_vec(),
-                data,
-                mat.n_rows(),
-                mat.n_cols(),
-            )
-            .unwrap_or_else(|_| mat.to_owned())
+            for (&c, v) in mat.indices().iter().zip(&mut data) {
+                *v *= inv_col[c as usize];
+            }
         }
     }
+    CsrMatrix::new(
+        mat.indptr().to_vec(),
+        mat.indices().to_vec(),
+        data,
+        mat.n_rows(),
+        mat.n_cols(),
+    )
 }
 
-/// Builder for fitting a unified Item-KNN or User-KNN [`KnnModel`].
 #[derive(Debug, Clone)]
 pub struct Knn {
-    /// Whether to compute item-item or user-user neighborhoods.
     pub mode: KnnMode,
-    /// Maximum number of nearest neighbors kept per entity.
     pub k: usize,
-    /// Shrinkage factor applied to raw cosine similarities (`0.0` disables).
     pub shrinkage: f32,
 }
 
@@ -241,7 +228,6 @@ impl Default for Knn {
 }
 
 impl Knn {
-    /// Create a new [`Knn`] builder with the given [`KnnMode`].
     pub fn new(mode: KnnMode) -> Self {
         Self {
             mode,
@@ -249,29 +235,24 @@ impl Knn {
         }
     }
 
-    /// Set the neighborhood size `k`.
     pub fn k(mut self, k: usize) -> Self {
         self.k = k;
         self
     }
 
-    /// Set the cosine similarity shrinkage parameter.
     pub fn shrinkage(mut self, shrinkage: f32) -> Self {
         self.shrinkage = shrinkage;
         self
     }
 
-    /// Fit the KNN cosine similarity graph on `interactions`.
     pub fn fit(&self, interactions: &CsrView<'_>) -> Result<KnnModel> {
-        let canon_owned = if interactions.is_canonical() {
-            None
-        } else {
+        let canon = (!interactions.is_canonical()).then(|| {
             let mut m = interactions.to_owned();
             m.sort_and_sum_duplicates();
-            Some(m)
-        };
-        let canon_view = canon_owned.as_ref().map(CsrMatrix::as_view).unwrap_or(*interactions);
-        let normed = normalize_for_cosine(&canon_view, self.mode);
+            m
+        });
+        let view = canon.as_ref().map_or(*interactions, CsrMatrix::as_view);
+        let normed = cosine_normalize(&view, self.mode)?;
         let nv = normed.as_view();
         let similarity = fused_gram_top_k(&nv, &nv, self.mode, self.k, self.shrinkage)?;
         Ok(KnnModel {
@@ -285,25 +266,17 @@ impl Knn {
     }
 }
 
-/// Fitted Item-KNN or User-KNN model backed by a sparse similarity CSR matrix.
 #[derive(Debug, Clone)]
 pub struct KnnModel {
-    /// Neighborhood orientation.
     pub mode: KnnMode,
-    /// Sparse row-truncated similarity matrix (`n_items x n_items` or `n_users x n_users`).
     pub similarity: CsrMatrix,
-    /// Number of users in the training matrix.
     pub n_users: usize,
-    /// Number of items in the training matrix.
     pub n_items: usize,
-    /// Neighborhood size `k`.
     pub k: usize,
-    /// Shrinkage parameter used during fitting.
     pub shrinkage: f32,
 }
 
 impl KnnModel {
-    /// Recommend top-`n` items for `user_id`, scoring only touched non-zero candidates.
     pub fn top_n_recommend(
         &self,
         interactions: &CsrView<'_>,
@@ -317,53 +290,40 @@ impl KnnModel {
                 interactions.n_rows()
             )));
         }
-        if n == 0 {
+        if n == 0 || self.n_items == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let n_items = self.n_items;
-        let mut scores = vec![0.0f32; n_items];
-        let mut seen = vec![false; n_items];
-        let mut touched: Vec<usize> = Vec::new();
-
+        let mut acc: AHashMap<i32, f64> = AHashMap::new();
+        let sim_view = self.similarity.as_view();
         match self.mode {
             KnnMode::Item => {
                 let (u_items, u_vals) = interactions.row(user_id)?;
-                for (&j_raw, &u_val) in u_items.iter().zip(u_vals.iter()) {
+                for (&j_raw, &u_val) in u_items.iter().zip(u_vals) {
                     let j = j_raw as usize;
-                    if j >= self.similarity.n_rows() {
+                    if j >= sim_view.n_rows() {
                         continue;
                     }
-                    let (nbrs, sims) = self.similarity.as_view().row(j)?;
-                    for (&i_raw, &sim) in nbrs.iter().zip(sims.iter()) {
-                        let i = i_raw as usize;
-                        if i < n_items {
-                            if !seen[i] {
-                                seen[i] = true;
-                                touched.push(i);
-                            }
-                            scores[i] += sim * u_val;
+                    let (nbrs, sims) = sim_view.row(j)?;
+                    for (&item, &sim) in nbrs.iter().zip(sims) {
+                        if (item as usize) < self.n_items {
+                            *acc.entry(item).or_insert(0.0) += (sim as f64) * (u_val as f64);
                         }
                     }
                 }
             }
             KnnMode::User => {
-                if user_id < self.similarity.n_rows() {
-                    let (nbrs, sims) = self.similarity.as_view().row(user_id)?;
-                    for (&v_raw, &sim) in nbrs.iter().zip(sims.iter()) {
+                if user_id < sim_view.n_rows() {
+                    let (nbrs, sims) = sim_view.row(user_id)?;
+                    for (&v_raw, &sim) in nbrs.iter().zip(sims) {
                         let v = v_raw as usize;
                         if v >= interactions.n_rows() {
                             continue;
                         }
                         let (v_items, v_vals) = interactions.row(v)?;
-                        for (&i_raw, &v_val) in v_items.iter().zip(v_vals.iter()) {
-                            let i = i_raw as usize;
-                            if i < n_items {
-                                if !seen[i] {
-                                    seen[i] = true;
-                                    touched.push(i);
-                                }
-                                scores[i] += sim * v_val;
+                        for (&item, &v_val) in v_items.iter().zip(v_vals) {
+                            if (item as usize) < self.n_items {
+                                *acc.entry(item).or_insert(0.0) += (sim as f64) * (v_val as f64);
                             }
                         }
                     }
@@ -371,40 +331,33 @@ impl KnnModel {
             }
         }
 
-        let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(touched.len());
-        for i in touched {
-            let s = scores[i];
-            if s <= 0.0 || !s.is_finite() {
+        let mut ranked: Vec<(i32, f32)> = Vec::with_capacity(acc.len());
+        for (id, total) in acc {
+            let score = total as f32;
+            if score <= 0.0 || !score.is_finite() {
                 continue;
             }
-            let id = i as i32;
-            if let Some(excl) = exclude_sorted
-                && excl.binary_search(&id).is_ok()
-            {
+            if exclude_sorted.is_some_and(|ex| ex.binary_search(&id).is_ok()) {
                 continue;
             }
-            candidates.push((id, s));
+            ranked.push((id, score));
         }
-
-        if candidates.len() > n {
-            candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
-            candidates.truncate(n);
+        if ranked.len() > n {
+            ranked.select_nth_unstable_by(n - 1, cmp_score_desc);
+            ranked.truncate(n);
         }
-        candidates.sort_unstable_by(cmp_score_desc);
-
-        let ids = candidates.iter().map(|&(id, _)| id).collect();
-        let vals = candidates.iter().map(|&(_, s)| s).collect();
-        Ok((ids, vals))
+        ranked.sort_unstable_by(cmp_score_desc);
+        Ok(ranked.into_iter().unzip())
     }
 }
 
-fn validate_knn_csr_params(w_indptr: &[i64], n_items: usize, active_mask: Option<&[bool]>) -> Result<()> {
+fn check_csr_shape(w_indptr: &[i64], n_items: usize, active_mask: Option<&[bool]>) -> Result<()> {
     let expected = n_items
         .checked_add(1)
-        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflows usize".into()))?;
+        .ok_or_else(|| Error::CapacityExceeded("n_items + 1 overflow".into()))?;
     if w_indptr.len() != expected {
         return Err(Error::InvalidShape(format!(
-            "w_indptr length ({}) must equal n_items + 1 ({expected})",
+            "w_indptr len ({}) != n_items + 1 ({expected})",
             w_indptr.len()
         )));
     }
@@ -412,17 +365,36 @@ fn validate_knn_csr_params(w_indptr: &[i64], n_items: usize, active_mask: Option
         && mask.len() != n_items
     {
         return Err(Error::InvalidShape(format!(
-            "active_mask length ({}) != n_items ({n_items})",
+            "active_mask len ({}) != n_items ({n_items})",
             mask.len()
         )));
     }
     Ok(())
 }
 
-/// Recommend top-`n` items from a borrowed Item-KNN similarity CSR matrix.
-///
-/// Only rows referenced by `user_indices` are inspected via [`checked_csr_row`].
-/// Preserves Item-KNN's positive-only (`score > 0.0`) ranking contract.
+fn check_user_vec(user_indices: &[i32], user_data: &[f32], n_items: usize) -> Result<()> {
+    if user_indices.len() != user_data.len() {
+        return Err(Error::InvalidShape(format!(
+            "user_indices len ({}) != user_data len ({})",
+            user_indices.len(),
+            user_data.len()
+        )));
+    }
+    for (&id, &v) in user_indices.iter().zip(user_data) {
+        if id < 0 || (id as usize) >= n_items {
+            return Err(Error::InvalidIndex(format!(
+                "user item index {id} out of bounds for n_items={n_items}"
+            )));
+        }
+        if !v.is_finite() {
+            return Err(Error::NumericalFailure(format!(
+                "non-finite user weight {v} for item {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn itemknn_recommend_from_csr(
     w_indptr: &[i64],
@@ -435,80 +407,54 @@ pub fn itemknn_recommend_from_csr(
     exclude_sorted: Option<&[i32]>,
     active_mask: Option<&[bool]>,
 ) -> Result<(Vec<i32>, Vec<f32>)> {
-    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
-    if user_indices.len() != user_data.len() {
-        return Err(Error::InvalidShape(format!(
-            "user_indices length ({}) != user_data length ({})",
-            user_indices.len(),
-            user_data.len()
-        )));
-    }
+    check_csr_shape(w_indptr, n_items, active_mask)?;
+    check_user_vec(user_indices, user_data, n_items)?;
 
-    let mut scores: AHashMap<i32, f64> = AHashMap::new();
-    for (&j_raw, &u_val) in user_indices.iter().zip(user_data.iter()) {
-        if j_raw < 0 || (j_raw as usize) >= n_items {
-            return Err(Error::InvalidIndex(format!(
-                "user item index {j_raw} out of bounds for n_items={n_items}"
-            )));
-        }
-        if !u_val.is_finite() {
-            return Err(Error::NumericalFailure(format!(
-                "non-finite user value {u_val} for item {j_raw}"
-            )));
-        }
+    let mut acc: AHashMap<i32, f64> = AHashMap::new();
+    for (&j_raw, &u_val) in user_indices.iter().zip(user_data) {
         let (nbrs, sims) = checked_csr_row(w_indptr, w_indices, w_data, j_raw as usize, n_items)?;
         if u_val == 0.0 || n == 0 {
             continue;
         }
-        for (&i_raw, &sim) in nbrs.iter().zip(sims.iter()) {
-            *scores.entry(i_raw).or_insert(0.0) += (sim as f64) * (u_val as f64);
+        let uv = u_val as f64;
+        for (&col, &sim) in nbrs.iter().zip(sims) {
+            *acc.entry(col).or_insert(0.0) += (sim as f64) * uv;
         }
     }
-
-    if n == 0 || scores.is_empty() {
+    if n == 0 || acc.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let excl_set: Option<AHashSet<i32>> = exclude_sorted.and_then(|ex| {
-        if ex.windows(2).all(|w| w[0] <= w[1]) {
-            None
-        } else {
-            Some(ex.iter().copied().collect())
-        }
-    });
+    let unsorted_excl: Option<AHashSet<i32>> = exclude_sorted
+        .filter(|ex| !ex.windows(2).all(|w| w[0] <= w[1]))
+        .map(|ex| ex.iter().copied().collect());
 
-    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(scores.len());
-    for (id, s) in scores {
-        let sf = s as f32;
-        if sf <= 0.0 || !sf.is_finite() {
+    let mut ranked: Vec<(i32, f32)> = Vec::with_capacity(acc.len());
+    for (id, total) in acc {
+        let score = total as f32;
+        if score <= 0.0 || !score.is_finite() {
             continue;
         }
         if active_mask.is_some_and(|m| !m[id as usize]) {
             continue;
         }
-        if let Some(ref set) = excl_set {
-            if set.contains(&id) {
-                continue;
-            }
-        } else if let Some(excl) = exclude_sorted
-            && excl.binary_search(&id).is_ok()
-        {
-            continue;
+        let excluded = match (&unsorted_excl, exclude_sorted) {
+            (Some(set), _) => set.contains(&id),
+            (None, Some(sorted)) => sorted.binary_search(&id).is_ok(),
+            _ => false,
+        };
+        if !excluded {
+            ranked.push((id, score));
         }
-        candidates.push((id, sf));
     }
-
-    if candidates.len() > n {
-        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
-        candidates.truncate(n);
+    if ranked.len() > n {
+        ranked.select_nth_unstable_by(n - 1, cmp_score_desc);
+        ranked.truncate(n);
     }
-    candidates.sort_unstable_by(cmp_score_desc);
-    Ok(candidates.into_iter().unzip())
+    ranked.sort_unstable_by(cmp_score_desc);
+    Ok(ranked.into_iter().unzip())
 }
 
-/// Return the top-`n` most similar active items to `item_id` from a borrowed Item-KNN CSR matrix.
-///
-/// Excludes `item_id` itself and retains only strictly positive finite similarities.
 pub fn itemknn_similar_items_from_csr(
     w_indptr: &[i64],
     w_indices: &[i32],
@@ -518,7 +464,7 @@ pub fn itemknn_similar_items_from_csr(
     n: usize,
     active_mask: Option<&[bool]>,
 ) -> Result<(Vec<i32>, Vec<f32>)> {
-    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
+    check_csr_shape(w_indptr, n_items, active_mask)?;
     if item_id >= n_items {
         return Err(Error::InvalidIndex(format!(
             "item_id {item_id} out of bounds for n_items={n_items}"
@@ -531,25 +477,22 @@ pub fn itemknn_similar_items_from_csr(
             w_data.len()
         )));
     }
-    let start =
+    let lo =
         usize::try_from(w_indptr[item_id]).map_err(|_| Error::InvalidIndex(format!("negative indptr[{item_id}]")))?;
-    let end = usize::try_from(w_indptr[item_id + 1])
+    let hi = usize::try_from(w_indptr[item_id + 1])
         .map_err(|_| Error::InvalidIndex(format!("negative indptr[{}]", item_id + 1)))?;
-    if start > end || end > w_indices.len() {
+    if lo > hi || hi > w_indices.len() {
         return Err(Error::InvalidSparseMatrix(format!(
-            "invalid CSR row slice [{start}..{end}] for indices len {}",
+            "invalid CSR row slice [{lo}..{hi}] for indices len {}",
             w_indices.len()
         )));
     }
-    let nbrs = &w_indices[start..end];
-    let sims = &w_data[start..end];
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-
     let self_id = item_id as i32;
-    let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(nbrs.len());
-    for (&col, &val) in nbrs.iter().zip(sims.iter()) {
+    let mut ranked: Vec<(i32, f32)> = Vec::with_capacity(hi - lo);
+    for (&col, &val) in w_indices[lo..hi].iter().zip(&w_data[lo..hi]) {
         if col < 0 || (col as usize) >= n_items {
             return Err(Error::InvalidIndex(format!(
                 "column index {col} out of bounds for n_items={n_items}"
@@ -561,17 +504,16 @@ pub fn itemknn_similar_items_from_csr(
         if active_mask.is_some_and(|m| !m[col as usize]) {
             continue;
         }
-        candidates.push((col, val));
+        ranked.push((col, val));
     }
-    if candidates.len() > n {
-        candidates.select_nth_unstable_by(n - 1, cmp_score_desc);
-        candidates.truncate(n);
+    if ranked.len() > n {
+        ranked.select_nth_unstable_by(n - 1, cmp_score_desc);
+        ranked.truncate(n);
     }
-    candidates.sort_unstable_by(cmp_score_desc);
-    Ok(candidates.into_iter().unzip())
+    ranked.sort_unstable_by(cmp_score_desc);
+    Ok(ranked.into_iter().unzip())
 }
 
-/// Return top-`n` most similar active items for a batch of query items from a borrowed Item-KNN CSR matrix.
 pub fn itemknn_similar_items_batch_from_csr(
     w_indptr: &[i64],
     w_indices: &[i32],
@@ -581,23 +523,14 @@ pub fn itemknn_similar_items_batch_from_csr(
     n: usize,
     active_mask: Option<&[bool]>,
 ) -> Result<Vec<(Vec<i32>, Vec<f32>)>> {
-    validate_knn_csr_params(w_indptr, n_items, active_mask)?;
+    check_csr_shape(w_indptr, n_items, active_mask)?;
+    let run = |&id: &usize| itemknn_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, id, n, active_mask);
     #[cfg(feature = "parallel")]
-    let out: Result<Vec<_>> = item_ids
-        .par_iter()
-        .map(|&id| itemknn_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, id, n, active_mask))
-        .collect();
+    return item_ids.par_iter().map(run).collect();
     #[cfg(not(feature = "parallel"))]
-    let out: Result<Vec<_>> = item_ids
-        .iter()
-        .map(|&id| itemknn_similar_items_from_csr(w_indptr, w_indices, w_data, n_items, id, n, active_mask))
-        .collect();
-    out
+    return item_ids.iter().map(run).collect();
 }
 
-/// Score an explicit list of candidate items from a borrowed Item-KNN CSR matrix.
-///
-/// Preserves candidate order and duplicates; rejects negative or out-of-bounds candidate IDs.
 pub fn itemknn_score_candidates_from_csr(
     w_indptr: &[i64],
     w_indices: &[i32],
@@ -607,47 +540,32 @@ pub fn itemknn_score_candidates_from_csr(
     user_data: &[f32],
     candidate_ids: &[i32],
 ) -> Result<Vec<f32>> {
-    validate_knn_csr_params(w_indptr, n_items, None)?;
-    if user_indices.len() != user_data.len() {
-        return Err(Error::InvalidShape(format!(
-            "user_indices length ({}) != user_data length ({})",
-            user_indices.len(),
-            user_data.len()
-        )));
-    }
-    let mut cand_scores: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
+    check_csr_shape(w_indptr, n_items, None)?;
+    check_user_vec(user_indices, user_data, n_items)?;
+
+    let mut targets: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
     for &cid in candidate_ids {
         if cid < 0 || (cid as usize) >= n_items {
             return Err(Error::InvalidIndex(format!(
                 "candidate item_id {cid} out of bounds for n_items={n_items}"
             )));
         }
-        cand_scores.entry(cid).or_insert(0.0);
+        targets.entry(cid).or_insert(0.0);
     }
 
-    for (&j_raw, &u_val) in user_indices.iter().zip(user_data.iter()) {
-        if j_raw < 0 || (j_raw as usize) >= n_items {
-            return Err(Error::InvalidIndex(format!(
-                "user item index {j_raw} out of bounds for n_items={n_items}"
-            )));
-        }
-        if !u_val.is_finite() {
-            return Err(Error::NumericalFailure(format!(
-                "non-finite user value {u_val} for item {j_raw}"
-            )));
-        }
+    for (&j_raw, &u_val) in user_indices.iter().zip(user_data) {
         let (nbrs, sims) = checked_csr_row(w_indptr, w_indices, w_data, j_raw as usize, n_items)?;
         if u_val == 0.0 || candidate_ids.is_empty() {
             continue;
         }
-        for (&i_raw, &sim) in nbrs.iter().zip(sims.iter()) {
-            if let Some(acc) = cand_scores.get_mut(&i_raw) {
-                *acc += (sim as f64) * (u_val as f64);
+        let uv = u_val as f64;
+        for (&col, &sim) in nbrs.iter().zip(sims) {
+            if let Some(slot) = targets.get_mut(&col) {
+                *slot += (sim as f64) * uv;
             }
         }
     }
-
-    Ok(candidate_ids.iter().map(|cid| cand_scores[cid] as f32).collect())
+    Ok(candidate_ids.iter().map(|cid| targets[cid] as f32).collect())
 }
 
 #[cfg(test)]

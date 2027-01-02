@@ -9,6 +9,22 @@ from .. import _rusket as _rust
 from ..model import BaseModel
 
 
+def _to_feature_csr(X: Any) -> tuple[Any, int, int]:
+    import numpy as np
+    from scipy import sparse as sp
+
+    from .._internal._validation import canonicalize_csr
+
+    if sp.issparse(X):
+        csr = canonicalize_csr(X, dtype=np.float32)
+    elif isinstance(X, np.ndarray):
+        csr = canonicalize_csr(sp.csr_matrix(X.astype(np.float32)), dtype=np.float32)
+    else:
+        raise TypeError(f"Expected scipy sparse matrix or numpy array for X, got {type(X)}")
+    n_samples, n_features = typing.cast(tuple[int, int], csr.shape)
+    return csr, n_samples, n_features
+
+
 class FM(BaseModel):
     """Factorization Machines (FM) context-aware model for predictive tasks (e.g. CTR).
 
@@ -46,7 +62,8 @@ class FM(BaseModel):
         use_cuda: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        _use_cuda = kwargs.pop("use_gpu", use_cuda)  # backward compat
+        resolved = kwargs.pop("use_gpu", use_cuda)
+        from .._internal._config import _resolve_cuda
         from ..model._base import _reject_unknown_kwargs
 
         _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
@@ -57,14 +74,11 @@ class FM(BaseModel):
         self.iterations = iterations
         self.seed = seed
         self.verbose = verbose
-        from .._internal._config import _resolve_cuda
-
-        self.use_cuda = _resolve_cuda(_use_cuda)
+        self.use_cuda = _resolve_cuda(resolved)
 
         self.w0_: float | None = None
         self.w_: Any = None
         self.v_: Any = None
-
         self._n_features: int = 0
         self.fitted: bool = False
 
@@ -90,33 +104,18 @@ class FM(BaseModel):
             Binary target labels (0.0 or 1.0) of shape (n_samples,).
         """
         import numpy as np
-        from scipy import sparse as sp
 
         if self.fitted:
             raise RuntimeError("Model is already fitted.")
+        csr, n_samples, n_features = _to_feature_csr(X)
+        target = np.asarray(y, dtype=np.float32)
+        if len(target) != n_samples:
+            raise ValueError(f"X has {n_samples} samples but y has {len(target)} labels.")
 
-        from .._internal._validation import canonicalize_csr
-
-        if sp.issparse(X):
-            csr = canonicalize_csr(X, dtype=np.float32)
-        elif isinstance(X, np.ndarray):
-            csr = canonicalize_csr(sp.csr_matrix(X.astype(np.float32)), dtype=np.float32)
-        else:
-            raise TypeError(f"Expected scipy sparse matrix or numpy array for X, got {type(X)}")
-
-        y_arr = np.asarray(y, dtype=np.float32)
-        n_samples, n_features = typing.cast(tuple[int, int], csr.shape)
-
-        if len(y_arr) != n_samples:
-            raise ValueError(f"X has {n_samples} samples but y has {len(y_arr)} labels.")
-
-        indptr = np.asarray(csr.indptr, dtype=np.int64)
-        indices = np.asarray(csr.indices, dtype=np.int32)
-
-        self.w0_, self.w_, self.v_ = _rust.fm_fit(  # type: ignore[attr-defined]
-            indptr,
-            indices,
-            y_arr,
+        self.w0_, self.w_, self.v_ = _rust.fm_fit(
+            np.asarray(csr.indptr, dtype=np.int64),
+            np.asarray(csr.indices, dtype=np.int32),
+            target,
             n_samples,
             n_features,
             self.factors,
@@ -126,7 +125,6 @@ class FM(BaseModel):
             self.seed,
             bool(self.verbose),
         )
-
         self._n_features = n_features
         self.fitted = True
         return self
@@ -145,41 +143,21 @@ class FM(BaseModel):
             Predicted probabilities of shape (n_samples,).
         """
         import numpy as np
-        from scipy import sparse as sp
 
-        self._check_fitted()
-        assert self.w0_ is not None
-        assert self.w_ is not None
-        assert self.v_ is not None
-
-        from .._internal._validation import canonicalize_csr
-
-        if sp.issparse(X):
-            csr = canonicalize_csr(X, dtype=np.float32)
-        else:
-            csr = canonicalize_csr(sp.csr_matrix(X.astype(np.float32)), dtype=np.float32)
-
-        n_samples, n_features = typing.cast(tuple[int, int], csr.shape)
-
+        if not self.fitted or self.w0_ is None or self.w_ is None or self.v_ is None:
+            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
+        csr, n_samples, n_features = _to_feature_csr(X)
         if n_features != self._n_features:
             raise ValueError(f"X has {n_features} features, but model expects {self._n_features}.")
-
-        indptr = np.asarray(csr.indptr, dtype=np.int64)
-        indices = np.asarray(csr.indices, dtype=np.int32)
-
-        return _rust.fm_predict(  # type: ignore[attr-defined]
-            indptr,
-            indices,
+        return _rust.fm_predict(
+            np.asarray(csr.indptr, dtype=np.int64),
+            np.asarray(csr.indices, dtype=np.int32),
             self.w0_,
             self.w_,
             self.v_,
             self.factors,
             n_samples,
         )
-
-    def _check_fitted(self) -> None:
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted yet. Call .fit() first.")
 
     def predict(self, X: Any) -> Any:
         """Alias for :meth:`predict_proba`."""

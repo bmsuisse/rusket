@@ -14,11 +14,10 @@ Falls back gracefully when no CUDA library is available.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import numpy as np
-
-# ── Backend detection ────────────────────────────────────────────────────────
 
 
 def _get_cuda_backend() -> tuple[str, Any]:
@@ -29,22 +28,18 @@ def _get_cuda_backend() -> tuple[str, Any]:
     (name, module) : tuple[str, module]
         ``("cupy", cupy)`` or ``("torch", torch)`` or raises ImportError.
     """
-    import importlib
-
     try:
         cupy = importlib.import_module("cupy")
-
         if cupy.cuda.runtime.getDeviceCount() > 0:
             return ("cupy", cupy)
-    except (ImportError, Exception):
+    except Exception:
         pass
 
     try:
         torch = importlib.import_module("torch")
-
         if torch.cuda.is_available():
             return ("torch", torch)
-    except (ImportError, Exception):
+    except Exception:
         pass
 
     raise ImportError(
@@ -64,7 +59,29 @@ def check_cuda_available() -> bool:
         return False
 
 
-# ── Gramian ──────────────────────────────────────────────────────────────────
+def get_cuda_backend_safe() -> tuple[str, Any] | None:
+    """Try to get a CUDA backend, returning None on failure."""
+    try:
+        return _get_cuda_backend()
+    except ImportError:
+        return None
+
+
+def _to_device(arr: np.ndarray, backend: str, lib: Any, dtype_name: str = "float32") -> Any:
+    if backend == "cupy":
+        return lib.asarray(arr)
+    if backend == "torch":
+        return lib.tensor(arr, device="cuda", dtype=getattr(lib, dtype_name))
+    raise ValueError(f"Unknown backend: {backend}")
+
+
+def _to_host(tensor: Any, backend: str, lib: Any) -> np.ndarray:
+    return lib.asnumpy(tensor) if backend == "cupy" else tensor.cpu().numpy()
+
+
+def _check_backend(backend: str) -> None:
+    if backend not in ("cupy", "torch"):
+        raise ValueError(f"Unknown backend: {backend}")
 
 
 def gpu_gramian(factors: np.ndarray, backend: str, lib: Any) -> np.ndarray:
@@ -84,19 +101,9 @@ def gpu_gramian(factors: np.ndarray, backend: str, lib: Any) -> np.ndarray:
     ndarray of shape (k, k)
         The Gramian matrix, back on CPU.
     """
-    if backend == "cupy":
-        d = lib.asarray(factors)
-        g = d.T @ d
-        return lib.asnumpy(g)
-    elif backend == "torch":
-        d = lib.tensor(factors, device="cuda", dtype=lib.float32)
-        g = d.T @ d
-        return g.cpu().numpy()
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Cholesky solve ──────────────────────────────────────────────────────────
+    _check_backend(backend)
+    mat = _to_device(factors, backend, lib)
+    return _to_host(mat.T @ mat, backend, lib)
 
 
 def gpu_solve_cholesky(
@@ -131,24 +138,62 @@ def gpu_solve_cholesky(
     ndarray (k, n_rhs)
         Solved factors.
     """
+    _check_backend(backend)
     k = gramian.shape[0]
+    eye = lib.eye(k, dtype=lib.float32) if backend == "cupy" else lib.eye(k, device="cuda", dtype=lib.float32)
+    lhs = _to_device(gramian, backend, lib) + regularization * eye
+    rhs = _to_device(interactions_yt, backend, lib)
+    return _to_host(lib.linalg.solve(lhs, rhs), backend, lib)
+
+
+def gpu_matmul(a: np.ndarray, b: np.ndarray, backend: str, lib: Any) -> np.ndarray:
+    """Dense matrix multiply A @ B on CUDA.
+
+    Parameters
+    ----------
+    a : ndarray (m, k)
+    b : ndarray (k, n)
+    backend : str
+    lib : module
+
+    Returns
+    -------
+    ndarray (m, n)
+    """
+    _check_backend(backend)
+    return _to_host(_to_device(a, backend, lib) @ _to_device(b, backend, lib), backend, lib)
+
+
+def gpu_score_user(user_vec: np.ndarray, item_factors: np.ndarray, backend: str, lib: Any) -> np.ndarray:
+    """Compute scores for a single user against all items on CUDA.
+
+    Parameters
+    ----------
+    user_vec : ndarray (d,)
+        Single user factor vector.
+    item_factors : ndarray (n_items, d)
+        Item factor matrix.
+    backend : str
+    lib : module
+
+    Returns
+    -------
+    ndarray (n_items,)
+        Scores for each item.
+    """
+    _check_backend(backend)
+    u = _to_device(user_vec, backend, lib)
+    items = _to_device(item_factors, backend, lib)
+    return _to_host(items @ u, backend, lib)
+
+
+def _device_topk(scores_dev: Any, k_eff: int, backend: str, lib: Any) -> tuple[np.ndarray, np.ndarray]:
     if backend == "cupy":
-        A = lib.asarray(gramian) + regularization * lib.eye(k, dtype=lib.float32)
-        B = lib.asarray(interactions_yt)
-        X = lib.linalg.solve(A, B)
-        return lib.asnumpy(X)
-    elif backend == "torch":
-        A = lib.tensor(gramian, device="cuda", dtype=lib.float32) + regularization * lib.eye(
-            k, device="cuda", dtype=lib.float32
-        )
-        B = lib.tensor(interactions_yt, device="cuda", dtype=lib.float32)
-        X = lib.linalg.solve(A, B)
-        return X.cpu().numpy()
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Batch recommend (matmul + top-K) ─────────────────────────────────────────
+        idx = lib.argsort(-scores_dev, axis=1)[:, :k_eff]
+        vals = lib.take_along_axis(scores_dev, idx, axis=1)
+        return lib.asnumpy(idx).astype(np.int32), lib.asnumpy(vals).astype(np.float32)
+    vals, idx = lib.topk(scores_dev, k=k_eff, dim=1)
+    return idx.cpu().numpy().astype(np.int32), vals.cpu().numpy().astype(np.float32)
 
 
 def gpu_batch_recommend(
@@ -180,78 +225,21 @@ def gpu_batch_recommend(
     (ids, scores) : tuple of ndarrays
         ids: (n_users, k_eff), scores: (n_users, k_eff)
     """
-    n_users = user_factors.shape[0]
-    n_items = item_factors.shape[0]
-    k_eff = min(k, n_items)
+    _check_backend(backend)
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
-
-    if backend == "cupy":
-        V = lib.asarray(item_factors)
-        ids_out = np.empty((n_users, k_eff), dtype=np.int32)
-        scores_out = np.empty((n_users, k_eff), dtype=np.float32)
-        for start in range(0, n_users, chunk_size):
-            end = min(start + chunk_size, n_users)
-            U = lib.asarray(user_factors[start:end])
-            scores = U @ V.T
-            top_idx = lib.argsort(-scores, axis=1)[:, :k_eff]
-            top_scores = lib.take_along_axis(scores, top_idx, axis=1)
-            ids_out[start:end] = lib.asnumpy(top_idx).astype(np.int32)
-            scores_out[start:end] = lib.asnumpy(top_scores).astype(np.float32)
-        return ids_out, scores_out
-    elif backend == "torch":
-        V = lib.tensor(item_factors, device="cuda", dtype=lib.float32)
-        ids_out = np.empty((n_users, k_eff), dtype=np.int32)
-        scores_out = np.empty((n_users, k_eff), dtype=np.float32)
-        for start in range(0, n_users, chunk_size):
-            end = min(start + chunk_size, n_users)
-            U = lib.tensor(user_factors[start:end], device="cuda", dtype=lib.float32)
-            scores = U @ V.T
-            top_scores, top_idx = lib.topk(scores, k=k_eff, dim=1)
-            ids_out[start:end] = top_idx.cpu().numpy().astype(np.int32)
-            scores_out[start:end] = top_scores.cpu().numpy().astype(np.float32)
-        return ids_out, scores_out
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Dense matrix multiply ────────────────────────────────────────────────────
-
-
-def gpu_matmul(
-    a: np.ndarray,
-    b: np.ndarray,
-    backend: str,
-    lib: Any,
-) -> np.ndarray:
-    """Dense matrix multiply A @ B on CUDA.
-
-    Parameters
-    ----------
-    a : ndarray (m, k)
-    b : ndarray (k, n)
-    backend : str
-    lib : module
-
-    Returns
-    -------
-    ndarray (m, n)
-    """
-    if backend == "cupy":
-        A = lib.asarray(a)
-        B = lib.asarray(b)
-        C = A @ B
-        return lib.asnumpy(C)
-    elif backend == "torch":
-        A = lib.tensor(a, device="cuda", dtype=lib.float32)
-        B = lib.tensor(b, device="cuda", dtype=lib.float32)
-        C = A @ B
-        return C.cpu().numpy()
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Top-K selection ──────────────────────────────────────────────────────────
+    n_users, n_items = user_factors.shape[0], item_factors.shape[0]
+    k_eff = min(k, n_items)
+    items_dev = _to_device(item_factors, backend, lib)
+    out_ids = np.empty((n_users, k_eff), dtype=np.int32)
+    out_scores = np.empty((n_users, k_eff), dtype=np.float32)
+    for lo in range(0, n_users, chunk_size):
+        hi = min(lo + chunk_size, n_users)
+        u_dev = _to_device(user_factors[lo:hi], backend, lib)
+        ids_blk, sc_blk = _device_topk(u_dev @ items_dev.T, k_eff, backend, lib)
+        out_ids[lo:hi] = ids_blk
+        out_scores[lo:hi] = sc_blk
+    return out_ids, out_scores
 
 
 def gpu_topk(
@@ -279,76 +267,20 @@ def gpu_topk(
     (ids, top_scores) : tuple of ndarrays
         ids: (n, k_eff), top_scores: (n, k_eff)
     """
-    n_rows, n_cols = scores.shape
-    k_eff = min(k, n_cols)
+    _check_backend(backend)
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
-
-    if backend == "cupy":
-        ids_out = np.empty((n_rows, k_eff), dtype=np.int32)
-        scores_out = np.empty((n_rows, k_eff), dtype=np.float32)
-        for start in range(0, n_rows, chunk_size):
-            end = min(start + chunk_size, n_rows)
-            S = lib.asarray(scores[start:end])
-            top_idx = lib.argsort(-S, axis=1)[:, :k_eff]
-            top_scores = lib.take_along_axis(S, top_idx, axis=1)
-            ids_out[start:end] = lib.asnumpy(top_idx).astype(np.int32)
-            scores_out[start:end] = lib.asnumpy(top_scores).astype(np.float32)
-        return ids_out, scores_out
-    elif backend == "torch":
-        ids_out = np.empty((n_rows, k_eff), dtype=np.int32)
-        scores_out = np.empty((n_rows, k_eff), dtype=np.float32)
-        for start in range(0, n_rows, chunk_size):
-            end = min(start + chunk_size, n_rows)
-            S = lib.tensor(scores[start:end], device="cuda", dtype=lib.float32)
-            top_scores, top_idx = lib.topk(S, k=k_eff, dim=1)
-            ids_out[start:end] = top_idx.cpu().numpy().astype(np.int32)
-            scores_out[start:end] = top_scores.cpu().numpy().astype(np.float32)
-        return ids_out, scores_out
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── User scoring (single user x all items) ───────────────────────────────────
-
-
-def gpu_score_user(
-    user_vec: np.ndarray,
-    item_factors: np.ndarray,
-    backend: str,
-    lib: Any,
-) -> np.ndarray:
-    """Compute scores for a single user against all items on CUDA.
-
-    Parameters
-    ----------
-    user_vec : ndarray (d,)
-        Single user factor vector.
-    item_factors : ndarray (n_items, d)
-        Item factor matrix.
-    backend : str
-    lib : module
-
-    Returns
-    -------
-    ndarray (n_items,)
-        Scores for each item.
-    """
-    if backend == "cupy":
-        u = lib.asarray(user_vec)
-        V = lib.asarray(item_factors)
-        scores = V @ u
-        return lib.asnumpy(scores)
-    elif backend == "torch":
-        u = lib.tensor(user_vec, device="cuda", dtype=lib.float32)
-        V = lib.tensor(item_factors, device="cuda", dtype=lib.float32)
-        scores = V @ u
-        return scores.cpu().numpy()
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Matrix inversion via Cholesky ─────────────────────────────────────────────
+    n_rows, n_cols = scores.shape
+    k_eff = min(k, n_cols)
+    out_ids = np.empty((n_rows, k_eff), dtype=np.int32)
+    out_scores = np.empty((n_rows, k_eff), dtype=np.float32)
+    for lo in range(0, n_rows, chunk_size):
+        hi = min(lo + chunk_size, n_rows)
+        s_dev = _to_device(scores[lo:hi], backend, lib)
+        ids_blk, sc_blk = _device_topk(s_dev, k_eff, backend, lib)
+        out_ids[lo:hi] = ids_blk
+        out_scores[lo:hi] = sc_blk
+    return out_ids, out_scores
 
 
 def gpu_cholesky_inverse(
@@ -374,22 +306,18 @@ def gpu_cholesky_inverse(
         Inverted matrix.
     """
     n = gram.shape[0]
+    gram64 = gram.astype(np.float64)
     if backend == "cupy":
-        G = lib.asarray(gram.astype(np.float64)) + regularization * lib.eye(n, dtype=lib.float64)
-        identity = lib.eye(n, dtype=lib.float64)
-        P = lib.linalg.solve(G, identity)
-        return lib.asnumpy(P).astype(np.float32)
-    elif backend == "torch":
-        G = lib.tensor(gram.astype(np.float64), device="cuda", dtype=lib.float64)
-        G = G + regularization * lib.eye(n, device="cuda", dtype=lib.float64)
-        L = lib.linalg.cholesky(G)
-        P = lib.cholesky_inverse(L)
-        return P.cpu().numpy().astype(np.float32)
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
-
-
-# ── Sparse-dense matrix multiply ─────────────────────────────────────────────
+        eye = lib.eye(n, dtype=lib.float64)
+        inv = lib.linalg.solve(lib.asarray(gram64) + regularization * eye, eye)
+        return lib.asnumpy(inv).astype(np.float32)
+    if backend == "torch":
+        reg_mat = lib.tensor(gram64, device="cuda", dtype=lib.float64) + regularization * lib.eye(
+            n, device="cuda", dtype=lib.float64
+        )
+        chol = lib.linalg.cholesky(reg_mat)
+        return lib.cholesky_inverse(chol).cpu().numpy().astype(np.float32)
+    raise ValueError(f"Unknown backend: {backend}")
 
 
 def gpu_sparse_dense_matmul(
@@ -420,10 +348,7 @@ def gpu_sparse_dense_matmul(
         Result of sparse @ dense.
     """
     if backend == "cupy":
-        import importlib
-
         cusp = importlib.import_module("cupyx.scipy.sparse")
-
         sp_gpu = cusp.csr_matrix(
             (
                 lib.asarray(sparse_data.astype(np.float32)),
@@ -432,42 +357,21 @@ def gpu_sparse_dense_matmul(
             ),
             shape=shape,
         )
-        D = lib.asarray(dense.astype(np.float32))
-        result = sp_gpu @ D
-        return lib.asnumpy(result)
-    elif backend == "torch":
+        return lib.asnumpy(sp_gpu @ lib.asarray(dense.astype(np.float32)))
+    if backend == "torch":
         import scipy.sparse as sp
 
-        csr = sp.csr_matrix(
+        coo = sp.csr_matrix(
             (sparse_data.astype(np.float32), sparse_indices.astype(np.int32), sparse_indptr),
             shape=shape,
-        )
-        coo = csr.tocoo()
-        indices = lib.tensor(
-            np.vstack([coo.row, coo.col]).astype(np.int64),
-            device="cuda",
-        )
-        values = lib.tensor(coo.data.astype(np.float32), device="cuda")
-        sp_gpu = lib.sparse_coo_tensor(indices, values, size=shape).to_sparse_csr()
-        D = lib.tensor(dense.astype(np.float32), device="cuda")
-        result = sp_gpu @ D
-        return result.cpu().numpy()
-    else:
-        raise ValueError(f"Unknown backend: {backend}")
+        ).tocoo()
+        idx_t = lib.tensor(np.vstack([coo.row, coo.col]).astype(np.int64), device="cuda")
+        val_t = lib.tensor(coo.data.astype(np.float32), device="cuda")
+        sp_gpu = lib.sparse_coo_tensor(idx_t, val_t, size=shape).to_sparse_csr()
+        dense_t = lib.tensor(dense.astype(np.float32), device="cuda")
+        return (sp_gpu @ dense_t).cpu().numpy()
+    raise ValueError(f"Unknown backend: {backend}")
 
-
-# ── Convenience: get backend or None ──────────────────────────────────────────
-
-
-def get_cuda_backend_safe() -> tuple[str, Any] | None:
-    """Try to get a CUDA backend, returning None on failure."""
-    try:
-        return _get_cuda_backend()
-    except ImportError:
-        return None
-
-
-# ── Backward compatibility aliases ──────────────────────────────────────────
 
 _get_gpu_backend = _get_cuda_backend
 check_gpu_available = check_cuda_available

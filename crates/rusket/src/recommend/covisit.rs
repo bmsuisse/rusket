@@ -1,14 +1,3 @@
-//! Multi-event, time-decayed, recency-decayed, popularity-debiased sparse top-`K`
-//! Co-Visitation Matrix recommender.
-//!
-//! ```text
-//! W[i, j] = sum_{(a, b) in session} decay(t_b - t_a) * recency(t_ref - t_b) * w(e_a, e_b)
-//!           / (d_i^alpha * d_j^beta),   i != j
-//! ```
-//!
-//! Rows are pruned deterministically to at most `top_k_neighbors` entries ordered
-//! descending by score with ascending item-id tie breaking.
-
 use ahash::{AHashMap, AHashSet};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -17,53 +6,39 @@ use crate::error::{Error, Result};
 use crate::math::scoring::cmp_score_desc;
 use crate::recommend::graph_prior::{SparsePrior, blend_csr_graphs};
 
-/// Pairwise time-decay kernel applied to the elapsed gap `dt = |t_b - t_a|`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     any(feature = "serde", feature = "safetensors"),
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum TimeDecay {
-    /// Hyperbolic inverse decay: `1.0 / (1.0 + dt / tau)`.
     #[default]
     Inverse,
-    /// Exponential decay: `exp(-dt / tau)`.
     Exponential,
 }
 
 impl TimeDecay {
     #[inline]
-    fn weight(self, dt: f64, tau: f64) -> f64 {
-        let ratio = dt.max(0.0) / tau;
+    fn factor(self, dt: f64, tau: f64) -> f64 {
+        let r = dt.max(0.0) / tau;
         match self {
-            Self::Inverse => 1.0 / (1.0 + ratio),
-            Self::Exponential => (-ratio).exp(),
+            Self::Inverse => 1.0 / (1.0 + r),
+            Self::Exponential => (-r).exp(),
         }
     }
 }
 
-/// Configuration builder for fitting a [`CoVisitationModel`].
 #[derive(Debug, Clone)]
 pub struct CoVisitation {
-    /// Maximum allowed time gap between paired events (`<= 0.0` disables the limit).
     pub max_time_gap: f64,
-    /// Time-decay kernel applied to pairwise event gaps.
     pub time_decay: TimeDecay,
-    /// Characteristic time scale `tau > 0` for [`TimeDecay`].
     pub time_decay_tau: f64,
-    /// Half-life for recency decay `2^(-(t_ref - t_j) / half_life)` (`0.0` disables).
     pub recency_half_life: f64,
-    /// Source-item degree debiasing exponent `alpha >= 0` (`d_i^alpha`).
     pub alpha: f32,
-    /// Target-item degree debiasing exponent `beta >= 0` (`d_j^beta`).
     pub beta: f32,
-    /// Maximum number of neighbor entries retained per source item row.
     pub top_k_neighbors: usize,
-    /// Maximum number of newest events used per session for pair generation.
     pub max_session_len: usize,
-    /// If `true`, also accumulate `(j, i)` for undirected co-occurrence.
     pub symmetric: bool,
-    /// Optional `(src_event, dst_event, weight)` overrides (default pair weight `1.0`).
     pub event_weights: Vec<(u8, u8, f32)>,
 }
 
@@ -85,72 +60,61 @@ impl Default for CoVisitation {
 }
 
 impl CoVisitation {
-    /// Create a new [`CoVisitation`] builder with default hyperparameters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the maximum allowed time gap (`<= 0.0` disables gap filtering).
     pub fn max_time_gap(mut self, v: f64) -> Self {
         self.max_time_gap = v;
         self
     }
 
-    /// Set the pairwise [`TimeDecay`] kernel.
     pub fn time_decay(mut self, v: TimeDecay) -> Self {
         self.time_decay = v;
         self
     }
 
-    /// Set the characteristic time scale `tau` for time decay.
     pub fn time_decay_tau(mut self, v: f64) -> Self {
         self.time_decay_tau = v;
         self
     }
 
-    /// Set the recency decay half-life (`0.0` disables recency decay).
     pub fn recency_half_life(mut self, v: f64) -> Self {
         self.recency_half_life = v;
         self
     }
 
-    /// Set the source-item degree debiasing exponent `alpha`.
     pub fn alpha(mut self, v: f32) -> Self {
         self.alpha = v;
         self
     }
 
-    /// Set the target-item degree debiasing exponent `beta`.
     pub fn beta(mut self, v: f32) -> Self {
         self.beta = v;
         self
     }
 
-    /// Set the maximum number of neighbors retained per item row.
     pub fn top_k_neighbors(mut self, v: usize) -> Self {
         self.top_k_neighbors = v;
         self
     }
 
-    /// Set the maximum number of newest events considered per session.
     pub fn max_session_len(mut self, v: usize) -> Self {
         self.max_session_len = v;
         self
     }
 
-    /// Enable or disable symmetric (undirected) pair accumulation.
     pub fn symmetric(mut self, v: bool) -> Self {
         self.symmetric = v;
         self
     }
 
-    /// Set optional `(src_event, dst_event, weight)` pair weight overrides.
     pub fn event_weights(mut self, v: Vec<(u8, u8, f32)>) -> Self {
         self.event_weights = v;
         self
     }
 
-    fn validate(&self, n_items: usize) -> Result<()> {
+    fn check_config(&self, n_items: usize) -> Result<()> {
         if !self.max_time_gap.is_finite() {
             return Err(Error::InvalidParameter("max_time_gap must be finite".into()));
         }
@@ -181,7 +145,6 @@ impl CoVisitation {
         Ok(())
     }
 
-    /// Fit a sparse top-`K` [`CoVisitationModel`] from session interaction logs.
     pub fn fit(
         &self,
         session_items: &[Vec<usize>],
@@ -189,9 +152,9 @@ impl CoVisitation {
         session_events: Option<&[Vec<u8>]>,
         n_items: usize,
     ) -> Result<CoVisitationModel> {
-        self.validate(n_items)?;
-
+        self.check_config(n_items)?;
         let n_sessions = session_items.len();
+
         if let Some(times) = session_times
             && times.len() != n_sessions
         {
@@ -209,52 +172,53 @@ impl CoVisitation {
             )));
         }
 
-        let mut t_ref = f64::NEG_INFINITY;
-        let mut has_times = false;
-        let mut degrees = vec![0.0_f64; n_items];
+        let mut latest_t = f64::NEG_INFINITY;
+        let mut any_time = false;
+        let mut degrees = vec![0.0f64; n_items];
 
-        for (s_idx, items) in session_items.iter().enumerate() {
+        for (sid, items) in session_items.iter().enumerate() {
             if let Some(times) = session_times {
-                if times[s_idx].len() != items.len() {
+                let ts = &times[sid];
+                if ts.len() != items.len() {
                     return Err(Error::InvalidShape(format!(
-                        "session {s_idx}: times len {} != items len {}",
-                        times[s_idx].len(),
+                        "session {sid}: times len {} != items len {}",
+                        ts.len(),
                         items.len()
                     )));
                 }
-                for &t in &times[s_idx] {
+                for &t in ts {
                     if !t.is_finite() {
                         return Err(Error::InvalidParameter(format!(
-                            "session {s_idx}: timestamp must be finite"
+                            "session {sid}: timestamp must be finite"
                         )));
                     }
-                    t_ref = t_ref.max(t);
-                    has_times = true;
+                    latest_t = latest_t.max(t);
+                    any_time = true;
                 }
             }
             if let Some(events) = session_events
-                && events[s_idx].len() != items.len()
+                && events[sid].len() != items.len()
             {
                 return Err(Error::InvalidShape(format!(
-                    "session {s_idx}: events len {} != items len {}",
-                    events[s_idx].len(),
+                    "session {sid}: events len {} != items len {}",
+                    events[sid].len(),
                     items.len()
                 )));
             }
-            for &item in items {
-                if item >= n_items {
+            for &it in items {
+                if it >= n_items {
                     return Err(Error::InvalidIndex(format!(
-                        "session {s_idx}: item index {item} >= n_items ({n_items})"
+                        "session {sid}: item index {it} >= n_items ({n_items})"
                     )));
                 }
-                degrees[item] += 1.0;
+                degrees[it] += 1.0;
             }
         }
 
         if n_items == 0 || n_sessions == 0 || self.top_k_neighbors == 0 || self.max_session_len < 2 {
             return Ok(CoVisitationModel {
                 n_items,
-                indptr: vec![0_i64; n_items + 1],
+                indptr: vec![0i64; n_items + 1],
                 indices: Vec::new(),
                 data: Vec::new(),
                 time_decay: self.time_decay,
@@ -264,120 +228,113 @@ impl CoVisitation {
             });
         }
 
-        let mut weight_map: AHashMap<(u8, u8), f64> = AHashMap::with_capacity(self.event_weights.len());
-        for &(src, dst, w) in &self.event_weights {
-            weight_map.insert((src, dst), w as f64);
-        }
+        let pair_weights: AHashMap<(u8, u8), f64> =
+            self.event_weights.iter().map(|&(s, d, w)| ((s, d), w as f64)).collect();
+        let use_recency = any_time && self.recency_half_life > 0.0;
+        let cap_gap = self.max_time_gap > 0.0;
 
-        let use_recency = has_times && self.recency_half_life > 0.0;
-        let use_gap_limit = self.max_time_gap > 0.0;
-        let mut adj: Vec<AHashMap<usize, f64>> = vec![AHashMap::new(); n_items];
-        let mut order: Vec<usize> = Vec::new();
+        let mut graph: Vec<AHashMap<usize, f64>> = vec![AHashMap::new(); n_items];
+        let mut perm: Vec<usize> = Vec::new();
 
-        for (s_idx, items) in session_items.iter().enumerate() {
-            let len = items.len();
-            if len < 2 {
+        for (sid, items) in session_items.iter().enumerate() {
+            if items.len() < 2 {
                 continue;
             }
-            let times_opt = session_times.map(|ts| ts[s_idx].as_slice());
-            let events_opt = session_events.map(|es| es[s_idx].as_slice());
-            let start = len.saturating_sub(self.max_session_len);
+            let ts = session_times.map(|all| all[sid].as_slice());
+            let evs = session_events.map(|all| all[sid].as_slice());
 
-            order.clear();
-            order.extend(0..len);
-            if let Some(t) = times_opt
+            perm.clear();
+            perm.extend(0..items.len());
+            if let Some(t) = ts
                 && !t.windows(2).all(|w| w[0] <= w[1])
             {
-                order.sort_by(|&a, &b| t[a].total_cmp(&t[b]).then_with(|| a.cmp(&b)));
+                perm.sort_by(|&a, &b| t[a].total_cmp(&t[b]).then_with(|| a.cmp(&b)));
             }
-            let slice = &order[start..];
+            let window = &perm[items.len().saturating_sub(self.max_session_len)..];
 
-            for (pos, &a) in slice.iter().enumerate() {
-                let i = items[a];
-                for &b in &slice[(pos + 1)..] {
-                    let j = items[b];
-                    if i == j {
+            for (pos, &a) in window.iter().enumerate() {
+                let src = items[a];
+                for &b in &window[pos + 1..] {
+                    let dst = items[b];
+                    if src == dst {
                         continue;
                     }
-                    let (dt, t_b) = match times_opt {
+                    let (dt, tb) = match ts {
                         Some(t) => ((t[b] - t[a]).max(0.0), t[b]),
                         None => (0.0, 0.0),
                     };
-                    if times_opt.is_some() && use_gap_limit && dt > self.max_time_gap {
+                    if ts.is_some() && cap_gap && dt > self.max_time_gap {
                         break;
                     }
-                    let time_w = if times_opt.is_some() {
-                        self.time_decay.weight(dt, self.time_decay_tau)
+                    let tw = if ts.is_some() {
+                        self.time_decay.factor(dt, self.time_decay_tau)
                     } else {
                         1.0
                     };
-                    let recency_w = if use_recency {
-                        2.0_f64.powf(-(t_ref - t_b).max(0.0) / self.recency_half_life)
+                    let rw = if use_recency {
+                        2.0f64.powf(-(latest_t - tb).max(0.0) / self.recency_half_life)
                     } else {
                         1.0
                     };
-                    let event_w = events_opt
-                        .and_then(|ev| weight_map.get(&(ev[a], ev[b])).copied())
+                    let ew = evs
+                        .and_then(|ev| pair_weights.get(&(ev[a], ev[b])).copied())
                         .unwrap_or(1.0);
-                    let w = time_w * recency_w * event_w;
-                    if w > 0.0 && w.is_finite() {
-                        *adj[i].entry(j).or_insert(0.0) += w;
+                    let weight = tw * rw * ew;
+                    if weight > 0.0 && weight.is_finite() {
+                        *graph[src].entry(dst).or_insert(0.0) += weight;
                         if self.symmetric {
-                            *adj[j].entry(i).or_insert(0.0) += w;
+                            *graph[dst].entry(src).or_insert(0.0) += weight;
                         }
                     }
                 }
             }
         }
 
-        let alpha = self.alpha as f64;
-        let beta = self.beta as f64;
-        let top_k = self.top_k_neighbors;
-
-        let build_row = |(i, row_map): (usize, &AHashMap<usize, f64>)| -> Vec<(i32, f32)> {
-            if row_map.is_empty() {
+        let (alpha, beta, top_k) = (self.alpha as f64, self.beta as f64, self.top_k_neighbors);
+        let finalize_row = |(i, edges): (usize, &AHashMap<usize, f64>)| -> Vec<(i32, f32)> {
+            if edges.is_empty() {
                 return Vec::new();
             }
-            let src_denom = if alpha > 0.0 { degrees[i].powf(alpha) } else { 1.0 };
-            if src_denom <= 0.0 || !src_denom.is_finite() {
+            let src_norm = if alpha > 0.0 { degrees[i].powf(alpha) } else { 1.0 };
+            if src_norm <= 0.0 || !src_norm.is_finite() {
                 return Vec::new();
             }
-            let mut candidates: Vec<(i32, f32)> = Vec::with_capacity(row_map.len());
-            for (&j, &raw_w) in row_map {
+            let mut row: Vec<(i32, f32)> = Vec::with_capacity(edges.len());
+            for (&j, &raw_w) in edges {
                 if j == i {
                     continue;
                 }
-                let dst_denom = if beta > 0.0 { degrees[j].powf(beta) } else { 1.0 };
-                if dst_denom <= 0.0 || !dst_denom.is_finite() {
+                let dst_norm = if beta > 0.0 { degrees[j].powf(beta) } else { 1.0 };
+                if dst_norm <= 0.0 || !dst_norm.is_finite() {
                     continue;
                 }
-                let score = (raw_w / (src_denom * dst_denom)) as f32;
+                let score = (raw_w / (src_norm * dst_norm)) as f32;
                 if score > 0.0 && score.is_finite() {
-                    candidates.push((j as i32, score));
+                    row.push((j as i32, score));
                 }
             }
-            if candidates.len() > top_k {
-                candidates.select_nth_unstable_by(top_k - 1, cmp_score_desc);
-                candidates.truncate(top_k);
+            if row.len() > top_k {
+                row.select_nth_unstable_by(top_k - 1, cmp_score_desc);
+                row.truncate(top_k);
             }
-            candidates.sort_unstable_by(cmp_score_desc);
-            candidates
+            row.sort_unstable_by(cmp_score_desc);
+            row
         };
 
         #[cfg(feature = "parallel")]
-        let rows: Vec<Vec<(i32, f32)>> = adj.par_iter().enumerate().map(build_row).collect();
+        let rows: Vec<Vec<(i32, f32)>> = graph.par_iter().enumerate().map(finalize_row).collect();
         #[cfg(not(feature = "parallel"))]
-        let rows: Vec<Vec<(i32, f32)>> = adj.iter().enumerate().map(build_row).collect();
+        let rows: Vec<Vec<(i32, f32)>> = graph.iter().enumerate().map(finalize_row).collect();
 
-        let total_nnz: usize = rows.iter().map(Vec::len).sum();
+        let nnz: usize = rows.iter().map(Vec::len).sum();
         let mut indptr = Vec::with_capacity(n_items + 1);
-        let mut indices = Vec::with_capacity(total_nnz);
-        let mut data = Vec::with_capacity(total_nnz);
-        indptr.push(0_i64);
+        let mut indices = Vec::with_capacity(nnz);
+        let mut data = Vec::with_capacity(nnz);
+        indptr.push(0i64);
         for row in rows {
-            for (id, score) in row {
-                indices.push(id);
-                data.push(score);
+            for (col, val) in row {
+                indices.push(col);
+                data.push(val);
             }
             indptr.push(indices.len() as i64);
         }
@@ -395,10 +352,9 @@ impl CoVisitation {
     }
 }
 
-/// Fitted sparse top-`K` Co-Visitation Matrix recommender.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "CoVisitationModelRaw"))]
+#[cfg_attr(feature = "serde", serde(try_from = "CoVisitationModelWire"))]
 pub struct CoVisitationModel {
     n_items: usize,
     indptr: Vec<i64>,
@@ -406,7 +362,7 @@ pub struct CoVisitationModel {
     data: Vec<f32>,
     #[cfg_attr(feature = "serde", serde(default))]
     time_decay: TimeDecay,
-    #[cfg_attr(feature = "serde", serde(default = "default_tau"))]
+    #[cfg_attr(feature = "serde", serde(default = "default_decay_tau"))]
     time_decay_tau: f64,
     #[cfg_attr(feature = "serde", serde(default))]
     recency_half_life: f64,
@@ -416,14 +372,14 @@ pub struct CoVisitationModel {
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-struct CoVisitationModelRaw {
+struct CoVisitationModelWire {
     n_items: usize,
     indptr: Vec<i64>,
     indices: Vec<i32>,
     data: Vec<f32>,
     #[serde(default)]
     time_decay: TimeDecay,
-    #[serde(default = "default_tau")]
+    #[serde(default = "default_decay_tau")]
     time_decay_tau: f64,
     #[serde(default)]
     recency_half_life: f64,
@@ -432,19 +388,19 @@ struct CoVisitationModelRaw {
 }
 
 #[cfg(feature = "serde")]
-impl TryFrom<CoVisitationModelRaw> for CoVisitationModel {
+impl TryFrom<CoVisitationModelWire> for CoVisitationModel {
     type Error = String;
 
-    fn try_from(raw: CoVisitationModelRaw) -> std::result::Result<Self, Self::Error> {
+    fn try_from(wire: CoVisitationModelWire) -> std::result::Result<Self, Self::Error> {
         let model = Self {
-            n_items: raw.n_items,
-            indptr: raw.indptr,
-            indices: raw.indices,
-            data: raw.data,
-            time_decay: raw.time_decay,
-            time_decay_tau: raw.time_decay_tau,
-            recency_half_life: raw.recency_half_life,
-            event_weights: raw.event_weights,
+            n_items: wire.n_items,
+            indptr: wire.indptr,
+            indices: wire.indices,
+            data: wire.data,
+            time_decay: wire.time_decay,
+            time_decay_tau: wire.time_decay_tau,
+            recency_half_life: wire.recency_half_life,
+            event_weights: wire.event_weights,
         };
         model
             .validate()
@@ -454,47 +410,39 @@ impl TryFrom<CoVisitationModelRaw> for CoVisitationModel {
 }
 
 #[cfg(feature = "serde")]
-fn default_tau() -> f64 {
+fn default_decay_tau() -> f64 {
     3_600.0
 }
 
 impl CoVisitationModel {
-    /// Number of items represented by the matrix.
     pub fn n_items(&self) -> usize {
         self.n_items
     }
 
-    /// Number of stored non-zero similarity entries.
     pub fn nnz(&self) -> usize {
         self.indices.len()
     }
 
-    /// Borrow the underlying CSR arrays `(indptr, indices, data)`.
     pub fn csr(&self) -> (&[i64], &[i32], &[f32]) {
         (&self.indptr, &self.indices, &self.data)
     }
 
-    /// Configured pairwise time-decay kernel.
     pub fn time_decay(&self) -> TimeDecay {
         self.time_decay
     }
 
-    /// Configured pairwise time-decay scale parameter `tau`.
     pub fn time_decay_tau(&self) -> f64 {
         self.time_decay_tau
     }
 
-    /// Configured recency decay half-life (`0.0` disables recency decay).
     pub fn recency_half_life(&self) -> f64 {
         self.recency_half_life
     }
 
-    /// Configured `(src_event, dst_event, weight)` pair weight overrides.
     pub fn event_weights(&self) -> &[(u8, u8, f32)] {
         &self.event_weights
     }
 
-    /// Validate all CSR and metadata invariants on this model (e.g. after deserialization).
     pub fn validate(&self) -> Result<()> {
         if i32::try_from(self.n_items).is_err() {
             return Err(Error::CapacityExceeded(format!(
@@ -517,18 +465,18 @@ impl CoVisitationModel {
                 "indptr must be monotonically non-decreasing".into(),
             ));
         }
-        let expected_nnz = usize::try_from(*self.indptr.last().unwrap_or(&0))
+        let nnz = usize::try_from(*self.indptr.last().unwrap_or(&0))
             .map_err(|_| Error::InvalidSparseMatrix("indptr last entry exceeds usize".into()))?;
-        if self.indices.len() != expected_nnz || self.data.len() != expected_nnz {
+        if self.indices.len() != nnz || self.data.len() != nnz {
             return Err(Error::InvalidSparseMatrix(format!(
-                "indices len ({}) and data len ({}) must equal indptr last ({expected_nnz})",
+                "indices len ({}) and data len ({}) must equal indptr last ({nnz})",
                 self.indices.len(),
                 self.data.len()
             )));
         }
-        if let Some(&col) = self.indices.iter().find(|&&c| c < 0 || (c as usize) >= self.n_items) {
+        if let Some(&bad) = self.indices.iter().find(|&&c| c < 0 || (c as usize) >= self.n_items) {
             return Err(Error::InvalidSparseMatrix(format!(
-                "column index {col} out of bounds for n_items ({})",
+                "column index {bad} out of bounds for n_items ({})",
                 self.n_items
             )));
         }
@@ -555,7 +503,6 @@ impl CoVisitationModel {
         Ok(())
     }
 
-    /// Reconstruct a [`CoVisitationModel`] from validated CSR arrays and metadata.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         n_items: usize,
@@ -581,7 +528,6 @@ impl CoVisitationModel {
         Ok(model)
     }
 
-    /// Reconstruct a [`CoVisitationModel`] from validated CSR arrays.
     pub fn from_csr(indptr: Vec<i64>, indices: Vec<i32>, data: Vec<f32>, n_items: usize) -> Result<Self> {
         Self::from_parts(
             n_items,
@@ -595,7 +541,6 @@ impl CoVisitationModel {
         )
     }
 
-    /// Blend this co-visitation matrix with a directed [`SparsePrior`], preserving all metadata.
     pub fn blend_prior(
         &self,
         prior: &SparsePrior,
@@ -625,12 +570,10 @@ impl CoVisitationModel {
         })
     }
 
-    /// Return the top-`k` most similar neighbors for `item_id`.
     pub fn similar_items(&self, item_id: usize, k: usize) -> Result<(Vec<i32>, Vec<f32>)> {
         self.similar_items_masked(item_id, k, None)
     }
 
-    /// Return the top-`k` most similar active neighbors for `item_id`.
     pub fn similar_items_masked(
         &self,
         item_id: usize,
@@ -655,11 +598,12 @@ impl CoVisitationModel {
         if k == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let start = self.indptr[item_id] as usize;
-        let end = self.indptr[item_id + 1] as usize;
-        let mut ids = Vec::with_capacity(k.min(end - start));
-        let mut vals = Vec::with_capacity(k.min(end - start));
-        for p in start..end {
+        let lo = self.indptr[item_id] as usize;
+        let hi = self.indptr[item_id + 1] as usize;
+        let cap = k.min(hi - lo);
+        let mut ids = Vec::with_capacity(cap);
+        let mut vals = Vec::with_capacity(cap);
+        for p in lo..hi {
             let nbr = self.indices[p];
             if active_mask.is_some_and(|m| !m[nbr as usize]) {
                 continue;
@@ -673,7 +617,6 @@ impl CoVisitationModel {
         Ok((ids, vals))
     }
 
-    /// Return the top-`k` most similar active neighbors for a batch of items.
     pub fn similar_items_batch(
         &self,
         item_ids: &[usize],
@@ -689,68 +632,61 @@ impl CoVisitationModel {
                 self.n_items
             )));
         }
+        let run = |&id: &usize| self.similar_items_masked(id, k, active_mask);
         #[cfg(feature = "parallel")]
-        let out: Result<Vec<_>> = item_ids
-            .par_iter()
-            .map(|&id| self.similar_items_masked(id, k, active_mask))
-            .collect();
+        return item_ids.par_iter().map(run).collect();
         #[cfg(not(feature = "parallel"))]
-        let out: Result<Vec<_>> = item_ids
-            .iter()
-            .map(|&id| self.similar_items_masked(id, k, active_mask))
-            .collect();
-        out
+        return item_ids.iter().map(run).collect();
     }
 
-    fn history_weights(
+    fn weighted_history(
         &self,
         history_items: &[usize],
         history_times: Option<&[f64]>,
         history_events: Option<&[u8]>,
     ) -> Vec<(usize, f64)> {
-        let times_opt = history_times.filter(|t| t.len() == history_items.len());
-        let events_opt = history_events.filter(|e| e.len() == history_items.len());
-        let t_ref = times_opt.map(|ts| {
-            ts.iter()
+        let ts = history_times.filter(|t| t.len() == history_items.len());
+        let evs = history_events.filter(|e| e.len() == history_items.len());
+        let tref = ts.map(|v| {
+            v.iter()
                 .copied()
-                .filter(|v| v.is_finite())
+                .filter(|x| x.is_finite())
                 .fold(f64::NEG_INFINITY, f64::max)
         });
 
-        let mut event_scale: AHashMap<u8, f64> = AHashMap::new();
-        if events_opt.is_some() && !self.event_weights.is_empty() {
+        let mut ev_max: AHashMap<u8, f64> = AHashMap::new();
+        if evs.is_some() {
             for &(src, _dst, w) in &self.event_weights {
-                let entry = event_scale.entry(src).or_insert(0.0);
-                *entry = (*entry).max(w as f64);
+                ev_max
+                    .entry(src)
+                    .and_modify(|cur| *cur = cur.max(w as f64))
+                    .or_insert(w as f64);
             }
         }
 
-        let mut weighted = Vec::with_capacity(history_items.len());
-        for (idx, &item) in history_items.iter().enumerate() {
+        let mut out = Vec::with_capacity(history_items.len());
+        for (pos, &item) in history_items.iter().enumerate() {
             if item >= self.n_items {
                 continue;
             }
-            let recency_w = match (times_opt, t_ref) {
-                (Some(ts), Some(tref)) if self.recency_half_life > 0.0 && tref.is_finite() && ts[idx].is_finite() => {
-                    2.0_f64.powf(-(tref - ts[idx]).max(0.0) / self.recency_half_life)
+            let rw = match (ts, tref) {
+                (Some(t), Some(top)) if self.recency_half_life > 0.0 && top.is_finite() && t[pos].is_finite() => {
+                    2.0f64.powf(-(top - t[pos]).max(0.0) / self.recency_half_life)
                 }
                 _ => 1.0,
             };
-            let ev_w = events_opt
-                .filter(|_| !event_scale.is_empty())
-                .and_then(|es| event_scale.get(&es[idx]).copied())
-                .unwrap_or(1.0);
-            let h_w = recency_w * ev_w;
-            if h_w > 0.0 && h_w.is_finite() {
-                weighted.push((item, h_w));
+            let ew = match evs {
+                Some(e) if !ev_max.is_empty() => ev_max.get(&e[pos]).copied().unwrap_or(1.0),
+                _ => 1.0,
+            };
+            let w = rw * ew;
+            if w > 0.0 && w.is_finite() {
+                out.push((item, w));
             }
         }
-        weighted
+        out
     }
 
-    /// Score an explicit list of candidate item IDs using the exact same history weighting as [`Self::recommend_items`].
-    ///
-    /// Preserves candidate order and duplicates; rejects negative or out-of-bounds candidate IDs.
     pub fn score_candidates(
         &self,
         history_items: &[usize],
@@ -758,7 +694,7 @@ impl CoVisitationModel {
         history_events: Option<&[u8]>,
         candidate_ids: &[i32],
     ) -> Result<Vec<f32>> {
-        let mut cand_scores: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
+        let mut scores: AHashMap<i32, f64> = AHashMap::with_capacity(candidate_ids.len());
         for &cid in candidate_ids {
             if cid < 0 || (cid as usize) >= self.n_items {
                 return Err(Error::InvalidIndex(format!(
@@ -766,27 +702,22 @@ impl CoVisitationModel {
                     self.n_items
                 )));
             }
-            cand_scores.entry(cid).or_insert(0.0);
+            scores.entry(cid).or_insert(0.0);
         }
         if candidate_ids.is_empty() || history_items.is_empty() || self.n_items == 0 {
             return Ok(vec![0.0; candidate_ids.len()]);
         }
 
-        let weighted = self.history_weights(history_items, history_times, history_events);
-        for (item, h_w) in weighted {
-            let start = self.indptr[item] as usize;
-            let end = self.indptr[item + 1] as usize;
-            for p in start..end {
-                if let Some(acc) = cand_scores.get_mut(&self.indices[p]) {
-                    *acc += h_w * (self.data[p] as f64);
+        for (item, hw) in self.weighted_history(history_items, history_times, history_events) {
+            for p in self.indptr[item] as usize..self.indptr[item + 1] as usize {
+                if let Some(slot) = scores.get_mut(&self.indices[p]) {
+                    *slot += hw * self.data[p] as f64;
                 }
             }
         }
-
-        Ok(candidate_ids.iter().map(|cid| cand_scores[cid] as f32).collect())
+        Ok(candidate_ids.iter().map(|cid| scores[cid] as f32).collect())
     }
 
-    /// Recommend top-`k` items given a user/session interaction history.
     pub fn recommend_items(
         &self,
         history_items: &[usize],
@@ -798,7 +729,6 @@ impl CoVisitationModel {
         self.recommend_items_masked(history_items, history_times, history_events, k, exclude_seen, None)
     }
 
-    /// Recommend top-`k` active items given a user/session interaction history.
     pub fn recommend_items_masked(
         &self,
         history_items: &[usize],
@@ -812,13 +742,10 @@ impl CoVisitationModel {
             return (Vec::new(), Vec::new());
         }
         let seen: Option<AHashSet<usize>> = exclude_seen.then(|| history_items.iter().copied().collect());
-        let weighted = self.history_weights(history_items, history_times, history_events);
+        let mut acc: AHashMap<i32, f64> = AHashMap::new();
 
-        let mut scores: AHashMap<i32, f64> = AHashMap::new();
-        for (item, h_w) in weighted {
-            let start = self.indptr[item] as usize;
-            let end = self.indptr[item + 1] as usize;
-            for p in start..end {
+        for (item, hw) in self.weighted_history(history_items, history_times, history_events) {
+            for p in self.indptr[item] as usize..self.indptr[item + 1] as usize {
                 let nbr = self.indices[p];
                 if seen.as_ref().is_some_and(|s| s.contains(&(nbr as usize))) {
                     continue;
@@ -826,41 +753,31 @@ impl CoVisitationModel {
                 if active_mask.is_some_and(|m| !m.get(nbr as usize).copied().unwrap_or(false)) {
                     continue;
                 }
-                *scores.entry(nbr).or_insert(0.0) += h_w * (self.data[p] as f64);
+                *acc.entry(nbr).or_insert(0.0) += hw * self.data[p] as f64;
             }
         }
 
-        if scores.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        let mut candidates: Vec<(i32, f32)> = scores
+        let mut ranked: Vec<(i32, f32)> = acc
             .into_iter()
-            .filter_map(|(id, s)| {
-                let sf = s as f32;
-                (sf.is_finite() && sf > 0.0).then_some((id, sf))
+            .filter_map(|(id, total)| {
+                let sc = total as f32;
+                (sc.is_finite() && sc > 0.0).then_some((id, sc))
             })
             .collect();
-        if candidates.len() > k {
-            candidates.select_nth_unstable_by(k - 1, cmp_score_desc);
-            candidates.truncate(k);
+        if ranked.len() > k {
+            ranked.select_nth_unstable_by(k - 1, cmp_score_desc);
+            ranked.truncate(k);
         }
-        candidates.sort_unstable_by(cmp_score_desc);
-        candidates.into_iter().unzip()
+        ranked.sort_unstable_by(cmp_score_desc);
+        ranked.into_iter().unzip()
     }
 
-    /// Recommend top-`k` items for a batch of item histories.
     pub fn recommend_batch(&self, histories: &[Vec<usize>], k: usize, exclude_seen: bool) -> Vec<(Vec<i32>, Vec<f32>)> {
+        let run = |h: &Vec<usize>| self.recommend_items(h, None, None, k, exclude_seen);
         #[cfg(feature = "parallel")]
-        let out = histories
-            .par_iter()
-            .map(|h| self.recommend_items(h, None, None, k, exclude_seen))
-            .collect();
+        return histories.par_iter().map(run).collect();
         #[cfg(not(feature = "parallel"))]
-        let out = histories
-            .iter()
-            .map(|h| self.recommend_items(h, None, None, k, exclude_seen))
-            .collect();
-        out
+        return histories.iter().map(run).collect();
     }
 }
 

@@ -1,11 +1,5 @@
-//! PyO3 bindings for linear recommenders: `ELSA` and `SANSA`.
-
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
-};
-use pyo3::exceptions::PyValueError;
+use numpy::{IntoPyArray, PyArray1, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use rusket::data::CsrView;
 use rusket::math::scoring::checked_csr_row;
 use rusket::recommend::{
     Elsa, Sansa, elsa_recommend_batch_from_slice, elsa_recommend_from_slice, elsa_score_candidates_from_slice,
@@ -14,92 +8,58 @@ use rusket::recommend::{
     sansa_similar_items_from_slices,
 };
 
-use crate::errors::{IntoPyResult, slice1, slice2};
+use crate::common::{
+    Arr1F32, Arr2F32, Arr2I32, R1Bool, R1F32, R1I32, R1I64, R2F32, RecTuple, exclude_row, make_csr_view,
+    nonneg_ids_to_usize, opt_slice1, pack_batch_i32,
+};
+use crate::errors::{IntoPyResult, reshape2, slice1, slice2};
 
-fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+struct SansaSlices<'a> {
+    w1_ip: &'a [i64],
+    w1_ix: &'a [i32],
+    w1_dt: &'a [f32],
+    w2_ip: &'a [i64],
+    w2_ix: &'a [i32],
+    w2_dt: &'a [f32],
+    diag_inv: &'a [f32],
+    n_items: usize,
 }
 
-fn mat2_i32<'py>(py: Python<'py>, data: Vec<i32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<i32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-fn pack_batch<'py>(
-    py: Python<'py>,
-    batch: Vec<(Vec<i32>, Vec<f32>)>,
-    n: usize,
-) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-    let n_rows = batch.len();
-    let total = n_rows
-        .checked_mul(n)
-        .ok_or_else(|| PyValueError::new_err("batch output size overflow"))?;
-    let mut ids_flat = vec![-1i32; total];
-    let mut scores_flat = vec![f32::NEG_INFINITY; total];
-    for (r, (ids, scores)) in batch.into_iter().enumerate() {
-        let len = ids.len().min(n);
-        for k in 0..len {
-            ids_flat[r * n + k] = ids[k];
-            scores_flat[r * n + k] = scores[k];
-        }
-    }
-    Ok((mat2_i32(py, ids_flat, n_rows, n)?, mat2(py, scores_flat, n_rows, n)?))
-}
-
-fn ids_to_usize(ids: &[i64], name: &str) -> PyResult<Vec<usize>> {
-    ids.iter()
-        .map(|&v| usize::try_from(v).map_err(|_| PyValueError::new_err(format!("{name} must be non-negative"))))
-        .collect()
-}
-
-fn exclude_row_opt<'a>(
-    exc_indptr: Option<&'a [i64]>,
-    exc_indices: Option<&'a [i32]>,
-    user_id: usize,
-) -> PyResult<Option<&'a [i32]>> {
-    match (exc_indptr, exc_indices) {
-        (None, None) => Ok(None),
-        (Some(indptr), Some(indices)) => {
-            if user_id.checked_add(1).is_none_or(|next| next >= indptr.len()) {
-                return Ok(None);
-            }
-            let start =
-                usize::try_from(indptr[user_id]).map_err(|_| PyValueError::new_err("negative exc_indptr entry"))?;
-            let end =
-                usize::try_from(indptr[user_id + 1]).map_err(|_| PyValueError::new_err("negative exc_indptr entry"))?;
-            if start >= end {
-                return Ok(None);
-            }
-            if end > indices.len() {
-                return Err(PyValueError::new_err("exc_indptr range exceeds exc_indices length"));
-            }
-            Ok(Some(&indices[start..end]))
-        }
-        _ => Err(PyValueError::new_err(
-            "exc_indptr and exc_indices must either both be provided or both be None",
-        )),
+impl<'a> SansaSlices<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn borrow(
+        w1_ip: &'a R1I64<'a>,
+        w1_ix: &'a R1I32<'a>,
+        w1_dt: &'a R1F32<'a>,
+        w2_ip: &'a R1I64<'a>,
+        w2_ix: &'a R1I32<'a>,
+        w2_dt: &'a R1F32<'a>,
+        diag_inv: &'a R1F32<'a>,
+    ) -> PyResult<Self> {
+        let d_inv = slice1(diag_inv, "diag_inv")?;
+        Ok(Self {
+            w1_ip: slice1(w1_ip, "w1_indptr")?,
+            w1_ix: slice1(w1_ix, "w1_indices")?,
+            w1_dt: slice1(w1_dt, "w1_data")?,
+            w2_ip: slice1(w2_ip, "w2_indptr")?,
+            w2_ix: slice1(w2_ix, "w2_indices")?,
+            w2_dt: slice1(w2_dt, "w2_data")?,
+            diag_inv: d_inv,
+            n_items: d_inv.len(),
+        })
     }
 }
 
-fn mask_slice<'py>(mask: &'py Option<PyReadonlyArray1<'py, bool>>) -> PyResult<Option<&'py [bool]>> {
-    mask.as_ref().map(|m| slice1(m, "active_mask")).transpose()
-}
-
-// ---------------------------------------------------------------------------
-// ELSA
-// ---------------------------------------------------------------------------
+// --- ELSA ---
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, data, n_users, n_items, factors, iterations, learning_rate, batch_size, seed))]
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_fit<'py>(
     py: Python<'py>,
-    indptr: PyReadonlyArray1<'py, i64>,
-    indices: PyReadonlyArray1<'py, i32>,
-    data: PyReadonlyArray1<'py, f32>,
+    indptr: R1I64<'py>,
+    indices: R1I32<'py>,
+    data: R1F32<'py>,
     n_users: usize,
     n_items: usize,
     factors: usize,
@@ -107,16 +67,9 @@ pub fn elsa_fit<'py>(
     learning_rate: f32,
     batch_size: usize,
     seed: u64,
-) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    let view = CsrView::new(
-        slice1(&indptr, "indptr")?,
-        slice1(&indices, "indices")?,
-        slice1(&data, "data")?,
-        n_users,
-        n_items,
-    )
-    .into_py_result()?;
-    let model = py
+) -> PyResult<Arr2F32<'py>> {
+    let view = make_csr_view(&indptr, &indices, &data, n_users, n_items)?;
+    let m = py
         .detach(|| {
             Elsa::new()
                 .factors(factors)
@@ -127,7 +80,7 @@ pub fn elsa_fit<'py>(
                 .fit(&view)
         })
         .into_py_result()?;
-    mat2(py, model.factors, model.n_items, model.n_factors)
+    reshape2(py, m.factors, m.n_items, m.n_factors)
 }
 
 #[pyfunction]
@@ -135,28 +88,34 @@ pub fn elsa_fit<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_recommend_items<'py>(
     py: Python<'py>,
-    item_weights: PyReadonlyArray2<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
+    item_weights: R2F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
     user_id: usize,
     n: usize,
-    exc_indptr: Option<PyReadonlyArray1<'py, i64>>,
-    exc_indices: Option<PyReadonlyArray1<'py, i32>>,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
+    exc_indptr: Option<R1I64<'py>>,
+    exc_indices: Option<R1I32<'py>>,
+    active_mask: Option<R1Bool<'py>>,
+) -> RecTuple<'py> {
     let (n_items, n_factors) = (item_weights.shape()[0], item_weights.shape()[1]);
     let factors = slice2(&item_weights, "item_weights")?;
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
-    let (u_idx, u_val) = checked_csr_row(fit_ip, fit_ix, fit_dt, user_id, n_items).into_py_result()?;
-    let exc_ip = exc_indptr.as_ref().map(|a| slice1(a, "exc_indptr")).transpose()?;
-    let exc_ix = exc_indices.as_ref().map(|a| slice1(a, "exc_indices")).transpose()?;
-    let exc = exclude_row_opt(exc_ip, exc_ix, user_id)?;
-    let mask = mask_slice(&active_mask)?;
+    let (u_ix, u_dt) = checked_csr_row(
+        slice1(&fit_indptr, "fit_indptr")?,
+        slice1(&fit_indices, "fit_indices")?,
+        slice1(&fit_data, "fit_data")?,
+        user_id,
+        n_items,
+    )
+    .into_py_result()?;
+    let excl = exclude_row(
+        opt_slice1(exc_indptr.as_ref(), "exc_indptr")?,
+        opt_slice1(exc_indices.as_ref(), "exc_indices")?,
+        user_id,
+    )?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
     let (ids, scores) = py
-        .detach(|| elsa_recommend_from_slice(factors, n_items, n_factors, u_idx, u_val, n, exc, mask))
+        .detach(|| elsa_recommend_from_slice(factors, n_items, n_factors, u_ix, u_dt, n, excl, mask))
         .into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))
 }
@@ -166,31 +125,31 @@ pub fn elsa_recommend_items<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_recommend_batch<'py>(
     py: Python<'py>,
-    item_weights: PyReadonlyArray2<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
-    user_ids: PyReadonlyArray1<'py, i64>,
+    item_weights: R2F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
+    user_ids: R1I64<'py>,
     n: usize,
     exclude_seen: bool,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
+    active_mask: Option<R1Bool<'py>>,
+) -> PyResult<(Arr2I32<'py>, Arr2F32<'py>)> {
     let (n_items, n_factors) = (item_weights.shape()[0], item_weights.shape()[1]);
     let factors = slice2(&item_weights, "item_weights")?;
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
-    let uids = ids_to_usize(slice1(&user_ids, "user_ids")?, "user_id")?;
-    let mask = mask_slice(&active_mask)?;
-    let batch = py
+    let f_ip = slice1(&fit_indptr, "fit_indptr")?;
+    let f_ix = slice1(&fit_indices, "fit_indices")?;
+    let f_dt = slice1(&fit_data, "fit_data")?;
+    let uids = nonneg_ids_to_usize(slice1(&user_ids, "user_ids")?, "user_id", None)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    let rows = py
         .detach(|| {
             elsa_recommend_batch_from_slice(
                 factors,
                 n_items,
                 n_factors,
-                fit_ip,
-                fit_ix,
-                fit_dt,
+                f_ip,
+                f_ix,
+                f_dt,
                 &uids,
                 n,
                 exclude_seen,
@@ -198,21 +157,21 @@ pub fn elsa_recommend_batch<'py>(
             )
         })
         .into_py_result()?;
-    pack_batch(py, batch, n)
+    pack_batch_i32(py, rows, n)
 }
 
 #[pyfunction]
 #[pyo3(signature = (item_weights, item_id, n, active_mask = None))]
 pub fn elsa_similar_items<'py>(
     py: Python<'py>,
-    item_weights: PyReadonlyArray2<'py, f32>,
+    item_weights: R2F32<'py>,
     item_id: usize,
     n: usize,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
+    active_mask: Option<R1Bool<'py>>,
+) -> RecTuple<'py> {
     let (n_items, n_factors) = (item_weights.shape()[0], item_weights.shape()[1]);
     let factors = slice2(&item_weights, "item_weights")?;
-    let mask = mask_slice(&active_mask)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
     let (ids, scores) = py
         .detach(|| elsa_similar_items_from_slice(factors, n_items, n_factors, item_id, n, mask))
         .into_py_result()?;
@@ -223,19 +182,19 @@ pub fn elsa_similar_items<'py>(
 #[pyo3(signature = (item_weights, item_ids, n, active_mask = None))]
 pub fn elsa_similar_items_batch<'py>(
     py: Python<'py>,
-    item_weights: PyReadonlyArray2<'py, f32>,
-    item_ids: PyReadonlyArray1<'py, i64>,
+    item_weights: R2F32<'py>,
+    item_ids: R1I64<'py>,
     n: usize,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
+    active_mask: Option<R1Bool<'py>>,
+) -> PyResult<(Arr2I32<'py>, Arr2F32<'py>)> {
     let (n_items, n_factors) = (item_weights.shape()[0], item_weights.shape()[1]);
     let factors = slice2(&item_weights, "item_weights")?;
-    let iids = ids_to_usize(slice1(&item_ids, "item_ids")?, "item_id")?;
-    let mask = mask_slice(&active_mask)?;
-    let batch = py
+    let iids = nonneg_ids_to_usize(slice1(&item_ids, "item_ids")?, "item_id", None)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    let rows = py
         .detach(|| elsa_similar_items_batch_from_slice(factors, n_items, n_factors, &iids, n, mask))
         .into_py_result()?;
-    pack_batch(py, batch, n)
+    pack_batch_i32(py, rows, n)
 }
 
 #[pyfunction]
@@ -243,38 +202,40 @@ pub fn elsa_similar_items_batch<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn elsa_score_candidates<'py>(
     py: Python<'py>,
-    item_weights: PyReadonlyArray2<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
+    item_weights: R2F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
     user_id: usize,
-    candidate_ids: PyReadonlyArray1<'py, i32>,
-) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    candidate_ids: R1I32<'py>,
+) -> PyResult<Arr1F32<'py>> {
     let (n_items, n_factors) = (item_weights.shape()[0], item_weights.shape()[1]);
     let factors = slice2(&item_weights, "item_weights")?;
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
+    let (u_ix, u_dt) = checked_csr_row(
+        slice1(&fit_indptr, "fit_indptr")?,
+        slice1(&fit_indices, "fit_indices")?,
+        slice1(&fit_data, "fit_data")?,
+        user_id,
+        n_items,
+    )
+    .into_py_result()?;
     let cands = slice1(&candidate_ids, "candidate_ids")?;
-    let (u_idx, u_val) = checked_csr_row(fit_ip, fit_ix, fit_dt, user_id, n_items).into_py_result()?;
     let scores = py
-        .detach(|| elsa_score_candidates_from_slice(factors, n_items, n_factors, u_idx, u_val, cands))
+        .detach(|| elsa_score_candidates_from_slice(factors, n_items, n_factors, u_ix, u_dt, cands))
         .into_py_result()?;
     Ok(scores.into_pyarray(py))
 }
 
-// ---------------------------------------------------------------------------
-// SANSA
-// ---------------------------------------------------------------------------
+// --- SANSA ---
 
 #[pyfunction]
 #[pyo3(signature = (indptr, indices, data, n_users, n_items, l2, density, target_nnz_per_row, refinement_steps))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sansa_fit<'py>(
     py: Python<'py>,
-    indptr: PyReadonlyArray1<'py, i64>,
-    indices: PyReadonlyArray1<'py, i32>,
-    data: PyReadonlyArray1<'py, f32>,
+    indptr: R1I64<'py>,
+    indices: R1I32<'py>,
+    data: R1F32<'py>,
     n_users: usize,
     n_items: usize,
     l2: f32,
@@ -284,21 +245,14 @@ pub fn sansa_fit<'py>(
 ) -> PyResult<(
     Bound<'py, PyArray1<i64>>,
     Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<f32>>,
+    Arr1F32<'py>,
     Bound<'py, PyArray1<i64>>,
     Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray1<f32>>,
+    Arr1F32<'py>,
+    Arr1F32<'py>,
 )> {
-    let view = CsrView::new(
-        slice1(&indptr, "indptr")?,
-        slice1(&indices, "indices")?,
-        slice1(&data, "data")?,
-        n_users,
-        n_items,
-    )
-    .into_py_result()?;
-    let model = py
+    let view = make_csr_view(&indptr, &indices, &data, n_users, n_items)?;
+    let m = py
         .detach(|| {
             Sansa::new()
                 .l2(l2)
@@ -309,13 +263,13 @@ pub fn sansa_fit<'py>(
         })
         .into_py_result()?;
     Ok((
-        PyArray1::from_slice(py, model.w1.indptr()),
-        PyArray1::from_slice(py, model.w1.indices()),
-        PyArray1::from_slice(py, model.w1.data()),
-        PyArray1::from_slice(py, model.w2.indptr()),
-        PyArray1::from_slice(py, model.w2.indices()),
-        PyArray1::from_slice(py, model.w2.data()),
-        model.diag_inv.into_pyarray(py),
+        PyArray1::from_slice(py, m.w1.indptr()),
+        PyArray1::from_slice(py, m.w1.indices()),
+        PyArray1::from_slice(py, m.w1.data()),
+        PyArray1::from_slice(py, m.w2.indptr()),
+        PyArray1::from_slice(py, m.w2.indices()),
+        PyArray1::from_slice(py, m.w2.data()),
+        m.diag_inv.into_pyarray(py),
     ))
 }
 
@@ -324,42 +278,49 @@ pub fn sansa_fit<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn sansa_recommend_items<'py>(
     py: Python<'py>,
-    w1_indptr: PyReadonlyArray1<'py, i64>,
-    w1_indices: PyReadonlyArray1<'py, i32>,
-    w1_data: PyReadonlyArray1<'py, f32>,
-    w2_indptr: PyReadonlyArray1<'py, i64>,
-    w2_indices: PyReadonlyArray1<'py, i32>,
-    w2_data: PyReadonlyArray1<'py, f32>,
-    diag_inv: PyReadonlyArray1<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
+    w1_indptr: R1I64<'py>,
+    w1_indices: R1I32<'py>,
+    w1_data: R1F32<'py>,
+    w2_indptr: R1I64<'py>,
+    w2_indices: R1I32<'py>,
+    w2_data: R1F32<'py>,
+    diag_inv: R1F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
     user_id: usize,
     n: usize,
-    exc_indptr: Option<PyReadonlyArray1<'py, i64>>,
-    exc_indices: Option<PyReadonlyArray1<'py, i32>>,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
-    let w1_ip = slice1(&w1_indptr, "w1_indptr")?;
-    let w1_ix = slice1(&w1_indices, "w1_indices")?;
-    let w1_dt = slice1(&w1_data, "w1_data")?;
-    let w2_ip = slice1(&w2_indptr, "w2_indptr")?;
-    let w2_ix = slice1(&w2_indices, "w2_indices")?;
-    let w2_dt = slice1(&w2_data, "w2_data")?;
-    let d_inv = slice1(&diag_inv, "diag_inv")?;
-    let n_items = d_inv.len();
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
-    let (u_idx, u_val) = checked_csr_row(fit_ip, fit_ix, fit_dt, user_id, n_items).into_py_result()?;
-    let exc_ip = exc_indptr.as_ref().map(|a| slice1(a, "exc_indptr")).transpose()?;
-    let exc_ix = exc_indices.as_ref().map(|a| slice1(a, "exc_indices")).transpose()?;
-    let exc = exclude_row_opt(exc_ip, exc_ix, user_id)?;
-    let mask = mask_slice(&active_mask)?;
+    exc_indptr: Option<R1I64<'py>>,
+    exc_indices: Option<R1I32<'py>>,
+    active_mask: Option<R1Bool<'py>>,
+) -> RecTuple<'py> {
+    let s = SansaSlices::borrow(
+        &w1_indptr,
+        &w1_indices,
+        &w1_data,
+        &w2_indptr,
+        &w2_indices,
+        &w2_data,
+        &diag_inv,
+    )?;
+    let (u_ix, u_dt) = checked_csr_row(
+        slice1(&fit_indptr, "fit_indptr")?,
+        slice1(&fit_indices, "fit_indices")?,
+        slice1(&fit_data, "fit_data")?,
+        user_id,
+        s.n_items,
+    )
+    .into_py_result()?;
+    let excl = exclude_row(
+        opt_slice1(exc_indptr.as_ref(), "exc_indptr")?,
+        opt_slice1(exc_indices.as_ref(), "exc_indices")?,
+        user_id,
+    )?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
     let (ids, scores) = py
         .detach(|| {
             sansa_recommend_from_slices(
-                w1_ip, w1_ix, w1_dt, w2_ip, w2_ix, w2_dt, d_inv, n_items, u_idx, u_val, n, exc, mask,
+                s.w1_ip, s.w1_ix, s.w1_dt, s.w2_ip, s.w2_ix, s.w2_dt, s.diag_inv, s.n_items, u_ix, u_dt, n, excl, mask,
             )
         })
         .into_py_result()?;
@@ -371,48 +332,49 @@ pub fn sansa_recommend_items<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn sansa_recommend_batch<'py>(
     py: Python<'py>,
-    w1_indptr: PyReadonlyArray1<'py, i64>,
-    w1_indices: PyReadonlyArray1<'py, i32>,
-    w1_data: PyReadonlyArray1<'py, f32>,
-    w2_indptr: PyReadonlyArray1<'py, i64>,
-    w2_indices: PyReadonlyArray1<'py, i32>,
-    w2_data: PyReadonlyArray1<'py, f32>,
-    diag_inv: PyReadonlyArray1<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
-    user_ids: PyReadonlyArray1<'py, i64>,
+    w1_indptr: R1I64<'py>,
+    w1_indices: R1I32<'py>,
+    w1_data: R1F32<'py>,
+    w2_indptr: R1I64<'py>,
+    w2_indices: R1I32<'py>,
+    w2_data: R1F32<'py>,
+    diag_inv: R1F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
+    user_ids: R1I64<'py>,
     n: usize,
     exclude_seen: bool,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-    let w1_ip = slice1(&w1_indptr, "w1_indptr")?;
-    let w1_ix = slice1(&w1_indices, "w1_indices")?;
-    let w1_dt = slice1(&w1_data, "w1_data")?;
-    let w2_ip = slice1(&w2_indptr, "w2_indptr")?;
-    let w2_ix = slice1(&w2_indices, "w2_indices")?;
-    let w2_dt = slice1(&w2_data, "w2_data")?;
-    let d_inv = slice1(&diag_inv, "diag_inv")?;
-    let n_items = d_inv.len();
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
-    let uids = ids_to_usize(slice1(&user_ids, "user_ids")?, "user_id")?;
-    let mask = mask_slice(&active_mask)?;
-    let batch = py
+    active_mask: Option<R1Bool<'py>>,
+) -> PyResult<(Arr2I32<'py>, Arr2F32<'py>)> {
+    let s = SansaSlices::borrow(
+        &w1_indptr,
+        &w1_indices,
+        &w1_data,
+        &w2_indptr,
+        &w2_indices,
+        &w2_data,
+        &diag_inv,
+    )?;
+    let f_ip = slice1(&fit_indptr, "fit_indptr")?;
+    let f_ix = slice1(&fit_indices, "fit_indices")?;
+    let f_dt = slice1(&fit_data, "fit_data")?;
+    let uids = nonneg_ids_to_usize(slice1(&user_ids, "user_ids")?, "user_id", None)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    let rows = py
         .detach(|| {
             sansa_recommend_batch_from_slices(
-                w1_ip,
-                w1_ix,
-                w1_dt,
-                w2_ip,
-                w2_ix,
-                w2_dt,
-                d_inv,
-                n_items,
-                fit_ip,
-                fit_ix,
-                fit_dt,
+                s.w1_ip,
+                s.w1_ix,
+                s.w1_dt,
+                s.w2_ip,
+                s.w2_ix,
+                s.w2_dt,
+                s.diag_inv,
+                s.n_items,
+                f_ip,
+                f_ix,
+                f_dt,
                 &uids,
                 n,
                 exclude_seen,
@@ -420,7 +382,7 @@ pub fn sansa_recommend_batch<'py>(
             )
         })
         .into_py_result()?;
-    pack_batch(py, batch, n)
+    pack_batch_i32(py, rows, n)
 }
 
 #[pyfunction]
@@ -428,30 +390,31 @@ pub fn sansa_recommend_batch<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn sansa_similar_items<'py>(
     py: Python<'py>,
-    w1_indptr: PyReadonlyArray1<'py, i64>,
-    w1_indices: PyReadonlyArray1<'py, i32>,
-    w1_data: PyReadonlyArray1<'py, f32>,
-    w2_indptr: PyReadonlyArray1<'py, i64>,
-    w2_indices: PyReadonlyArray1<'py, i32>,
-    w2_data: PyReadonlyArray1<'py, f32>,
-    diag_inv: PyReadonlyArray1<'py, f32>,
+    w1_indptr: R1I64<'py>,
+    w1_indices: R1I32<'py>,
+    w1_data: R1F32<'py>,
+    w2_indptr: R1I64<'py>,
+    w2_indices: R1I32<'py>,
+    w2_data: R1F32<'py>,
+    diag_inv: R1F32<'py>,
     item_id: usize,
     n: usize,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
-    let w1_ip = slice1(&w1_indptr, "w1_indptr")?;
-    let w1_ix = slice1(&w1_indices, "w1_indices")?;
-    let w1_dt = slice1(&w1_data, "w1_data")?;
-    let w2_ip = slice1(&w2_indptr, "w2_indptr")?;
-    let w2_ix = slice1(&w2_indices, "w2_indices")?;
-    let w2_dt = slice1(&w2_data, "w2_data")?;
-    let d_inv = slice1(&diag_inv, "diag_inv")?;
-    let n_items = d_inv.len();
-    let mask = mask_slice(&active_mask)?;
+    active_mask: Option<R1Bool<'py>>,
+) -> RecTuple<'py> {
+    let s = SansaSlices::borrow(
+        &w1_indptr,
+        &w1_indices,
+        &w1_data,
+        &w2_indptr,
+        &w2_indices,
+        &w2_data,
+        &diag_inv,
+    )?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
     let (ids, scores) = py
         .detach(|| {
             sansa_similar_items_from_slices(
-                w1_ip, w1_ix, w1_dt, w2_ip, w2_ix, w2_dt, d_inv, n_items, item_id, n, mask,
+                s.w1_ip, s.w1_ix, s.w1_dt, s.w2_ip, s.w2_ix, s.w2_dt, s.diag_inv, s.n_items, item_id, n, mask,
             )
         })
         .into_py_result()?;
@@ -463,35 +426,36 @@ pub fn sansa_similar_items<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn sansa_similar_items_batch<'py>(
     py: Python<'py>,
-    w1_indptr: PyReadonlyArray1<'py, i64>,
-    w1_indices: PyReadonlyArray1<'py, i32>,
-    w1_data: PyReadonlyArray1<'py, f32>,
-    w2_indptr: PyReadonlyArray1<'py, i64>,
-    w2_indices: PyReadonlyArray1<'py, i32>,
-    w2_data: PyReadonlyArray1<'py, f32>,
-    diag_inv: PyReadonlyArray1<'py, f32>,
-    item_ids: PyReadonlyArray1<'py, i64>,
+    w1_indptr: R1I64<'py>,
+    w1_indices: R1I32<'py>,
+    w1_data: R1F32<'py>,
+    w2_indptr: R1I64<'py>,
+    w2_indices: R1I32<'py>,
+    w2_data: R1F32<'py>,
+    diag_inv: R1F32<'py>,
+    item_ids: R1I64<'py>,
     n: usize,
-    active_mask: Option<PyReadonlyArray1<'py, bool>>,
-) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<f32>>)> {
-    let w1_ip = slice1(&w1_indptr, "w1_indptr")?;
-    let w1_ix = slice1(&w1_indices, "w1_indices")?;
-    let w1_dt = slice1(&w1_data, "w1_data")?;
-    let w2_ip = slice1(&w2_indptr, "w2_indptr")?;
-    let w2_ix = slice1(&w2_indices, "w2_indices")?;
-    let w2_dt = slice1(&w2_data, "w2_data")?;
-    let d_inv = slice1(&diag_inv, "diag_inv")?;
-    let n_items = d_inv.len();
-    let iids = ids_to_usize(slice1(&item_ids, "item_ids")?, "item_id")?;
-    let mask = mask_slice(&active_mask)?;
-    let batch = py
+    active_mask: Option<R1Bool<'py>>,
+) -> PyResult<(Arr2I32<'py>, Arr2F32<'py>)> {
+    let s = SansaSlices::borrow(
+        &w1_indptr,
+        &w1_indices,
+        &w1_data,
+        &w2_indptr,
+        &w2_indices,
+        &w2_data,
+        &diag_inv,
+    )?;
+    let iids = nonneg_ids_to_usize(slice1(&item_ids, "item_ids")?, "item_id", None)?;
+    let mask = opt_slice1(active_mask.as_ref(), "active_mask")?;
+    let rows = py
         .detach(|| {
             sansa_similar_items_batch_from_slices(
-                w1_ip, w1_ix, w1_dt, w2_ip, w2_ix, w2_dt, d_inv, n_items, &iids, n, mask,
+                s.w1_ip, s.w1_ix, s.w1_dt, s.w2_ip, s.w2_ix, s.w2_dt, s.diag_inv, s.n_items, &iids, n, mask,
             )
         })
         .into_py_result()?;
-    pack_batch(py, batch, n)
+    pack_batch_i32(py, rows, n)
 }
 
 #[pyfunction]
@@ -499,36 +463,41 @@ pub fn sansa_similar_items_batch<'py>(
 #[allow(clippy::too_many_arguments)]
 pub fn sansa_score_candidates<'py>(
     py: Python<'py>,
-    w1_indptr: PyReadonlyArray1<'py, i64>,
-    w1_indices: PyReadonlyArray1<'py, i32>,
-    w1_data: PyReadonlyArray1<'py, f32>,
-    w2_indptr: PyReadonlyArray1<'py, i64>,
-    w2_indices: PyReadonlyArray1<'py, i32>,
-    w2_data: PyReadonlyArray1<'py, f32>,
-    diag_inv: PyReadonlyArray1<'py, f32>,
-    fit_indptr: PyReadonlyArray1<'py, i64>,
-    fit_indices: PyReadonlyArray1<'py, i32>,
-    fit_data: PyReadonlyArray1<'py, f32>,
+    w1_indptr: R1I64<'py>,
+    w1_indices: R1I32<'py>,
+    w1_data: R1F32<'py>,
+    w2_indptr: R1I64<'py>,
+    w2_indices: R1I32<'py>,
+    w2_data: R1F32<'py>,
+    diag_inv: R1F32<'py>,
+    fit_indptr: R1I64<'py>,
+    fit_indices: R1I32<'py>,
+    fit_data: R1F32<'py>,
     user_id: usize,
-    candidate_ids: PyReadonlyArray1<'py, i32>,
-) -> PyResult<Bound<'py, PyArray1<f32>>> {
-    let w1_ip = slice1(&w1_indptr, "w1_indptr")?;
-    let w1_ix = slice1(&w1_indices, "w1_indices")?;
-    let w1_dt = slice1(&w1_data, "w1_data")?;
-    let w2_ip = slice1(&w2_indptr, "w2_indptr")?;
-    let w2_ix = slice1(&w2_indices, "w2_indices")?;
-    let w2_dt = slice1(&w2_data, "w2_data")?;
-    let d_inv = slice1(&diag_inv, "diag_inv")?;
-    let n_items = d_inv.len();
-    let fit_ip = slice1(&fit_indptr, "fit_indptr")?;
-    let fit_ix = slice1(&fit_indices, "fit_indices")?;
-    let fit_dt = slice1(&fit_data, "fit_data")?;
+    candidate_ids: R1I32<'py>,
+) -> PyResult<Arr1F32<'py>> {
+    let s = SansaSlices::borrow(
+        &w1_indptr,
+        &w1_indices,
+        &w1_data,
+        &w2_indptr,
+        &w2_indices,
+        &w2_data,
+        &diag_inv,
+    )?;
+    let (u_ix, u_dt) = checked_csr_row(
+        slice1(&fit_indptr, "fit_indptr")?,
+        slice1(&fit_indices, "fit_indices")?,
+        slice1(&fit_data, "fit_data")?,
+        user_id,
+        s.n_items,
+    )
+    .into_py_result()?;
     let cands = slice1(&candidate_ids, "candidate_ids")?;
-    let (u_idx, u_val) = checked_csr_row(fit_ip, fit_ix, fit_dt, user_id, n_items).into_py_result()?;
     let scores = py
         .detach(|| {
             sansa_score_candidates_from_slices(
-                w1_ip, w1_ix, w1_dt, w2_ip, w2_ix, w2_dt, d_inv, n_items, u_idx, u_val, cands,
+                s.w1_ip, s.w1_ix, s.w1_dt, s.w2_ip, s.w2_ix, s.w2_dt, s.diag_inv, s.n_items, u_ix, u_dt, cands,
             )
         })
         .into_py_result()?;

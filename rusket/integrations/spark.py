@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from rusket._internal._dependencies import import_optional_dependency
@@ -9,6 +10,21 @@ if TYPE_CHECKING:
     import pandas as pd
 
 from ..miners.mine import mine
+
+_ALL_RULE_METRICS = [
+    "antecedent support",
+    "consequent support",
+    "support",
+    "confidence",
+    "lift",
+    "representativity",
+    "leverage",
+    "conviction",
+    "zhangs_metric",
+    "jaccard",
+    "certainty",
+    "kulczynski",
+]
 
 
 def to_spark(spark_session: Any, df: Any) -> Any:
@@ -28,9 +44,46 @@ def to_spark(spark_session: Any, df: Any) -> Any:
     """
     mod = getattr(df, "__module__", "") or ""
     if mod.startswith("polars"):
-        df = df.to_pandas()  # PySpark does not natively accept Polars yet
-
+        df = df.to_pandas()
     return spark_session.createDataFrame(df)
+
+
+def _apply_grouped_udf(
+    df: Any,
+    group_col: str,
+    spark_schema: Any,
+    arrow_fields: list[tuple[str, Any]],
+    pandas_worker: Callable[[str, pd.DataFrame], pd.DataFrame],
+    drop_group_col_in_arrow: bool = False,
+) -> Any:
+    pa = import_optional_dependency("pyarrow")
+    grouped = df.groupby(group_col)
+
+    if hasattr(grouped, "applyInArrow"):
+
+        def _arrow_udf(table: Any) -> Any:
+            expected_schema = pa.schema(arrow_fields)
+            if table.num_rows == 0:
+                return pa.Table.from_batches([], schema=expected_schema)
+            group_id = str(table.column(group_col)[0].as_py())
+            if drop_group_col_in_arrow:
+                col_idx = table.schema.get_field_index(group_col)
+                pdf = table.remove_column(col_idx).to_pandas()
+            else:
+                pdf = table.to_pandas()
+            out_pd = pandas_worker(group_id, pdf)
+            if len(out_pd) == 0:
+                return pa.Table.from_batches([], schema=expected_schema)
+            return pa.Table.from_pandas(out_pd).cast(expected_schema)
+
+        return grouped.applyInArrow(_arrow_udf, schema=spark_schema)
+
+    def _pandas_udf(pdf: pd.DataFrame) -> pd.DataFrame:
+        group_id = str(pdf[group_col].iloc[0])
+        inp = pdf.drop(columns=[group_col]) if drop_group_col_in_arrow else pdf
+        return pandas_worker(group_id, inp)
+
+    return grouped.applyInPandas(_pandas_udf, schema=spark_schema)
 
 
 def mine_grouped(
@@ -76,12 +129,9 @@ def mine_grouped(
     if not use_colnames:
         raise ValueError("mine_grouped requires use_colnames=True to safely manage PySpark schemas across partitions.")
 
-    # Defer optional deps until execution so importing rusket never requires pyspark
     pa = import_optional_dependency("pyarrow")
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
-    # 1. Define the output schema for the Spark UDF
-    # PySpark Grouped Map UDF requires an exact schema
     schema = T.StructType(
         [
             T.StructField(group_col, T.StringType(), True),
@@ -89,65 +139,14 @@ def mine_grouped(
             T.StructField("itemsets", T.ArrayType(T.StringType()), True),
         ]
     )
+    arrow_fields = [(group_col, pa.string()), ("support", pa.float64()), ("itemsets", pa.list_(pa.string()))]
 
-    # 2. Define the grouped arrow execution function
-    def _mine_group(table: Any) -> Any:
-        """Runs within each Spark Task (Node) on an Arrow Table."""
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("support", pa.float64()),
-                ("itemsets", pa.list_(pa.string())),
-            ]
-        )
-        if table.num_rows == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
+    def _worker(group_id: str, matrix_pd: pd.DataFrame) -> pd.DataFrame:
+        res = mine(matrix_pd, min_support=min_support, max_len=max_len, method=method, use_colnames=True)
+        res.insert(0, group_col, group_id)
+        return res
 
-        group_id = str(table.column(group_col)[0].as_py())
-
-        # Drop the group column using native PyArrow — input is Arrow, stay in Arrow
-        col_idx = table.schema.get_field_index(group_col)
-        matrix_pd = table.remove_column(col_idx).to_pandas()
-
-        # Call Rusket C-Extensions via the pandas matrix
-        result_pd = mine(
-            matrix_pd,
-            min_support=min_support,
-            max_len=max_len,
-            method=method,
-            use_colnames=True,
-        )
-
-        # If no itemsets were found
-        if len(result_pd) == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        # Re-attach the group identifier for PySpark tracking
-        result_pd.insert(0, group_col, group_id)
-
-        # Yield back as pyarrow table, casting to the exact expected schema
-        # (PySpark expects `string`, not `large_string`).
-        return pa.Table.from_pandas(result_pd).cast(expected_schema)
-
-    # 3. Apply the grouped Native Arrow UDF across the PySpark Cluster
-    if hasattr(df.groupby(group_col), "applyInArrow"):
-        return df.groupby(group_col).applyInArrow(_mine_group, schema=schema)
-    else:
-        # Fallback for PySpark < 3.4
-        def _mine_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            group_id = str(pdf[group_col].iloc[0])
-            drop_df = pdf.drop(columns=[group_col])
-            res = mine(
-                drop_df,
-                min_support=min_support,
-                max_len=max_len,
-                method=method,
-                use_colnames=True,
-            )
-            res.insert(0, group_col, group_id)
-            return res
-
-        return df.groupby(group_col).applyInPandas(_mine_group_pd, schema=schema)
+    return _apply_grouped_udf(df, group_col, schema, arrow_fields, _worker, drop_group_col_in_arrow=True)
 
 
 def prefixspan_grouped(
@@ -199,70 +198,25 @@ def prefixspan_grouped(
             T.StructField("sequence", T.ArrayType(T.StringType()), True),
         ]
     )
+    arrow_fields = [(group_col, pa.string()), ("support", pa.int64()), ("sequence", pa.list_(pa.string()))]
 
-    def _prefixspan_group(table: Any) -> Any:
+    def _worker(group_id: str, pdf: pd.DataFrame) -> pd.DataFrame:
         from rusket.miners.prefixspan import PrefixSpan
 
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("support", pa.int64()),
-                ("sequence", pa.list_(pa.string())),
-            ]
-        )
-        if table.num_rows == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        group_id = str(table.column(group_col)[0].as_py())
-
-        # Stay in PyArrow for manipulation — input is Arrow, convert to pandas for the algorithm
-        input_pd = table.to_pandas()
-
-        model = PrefixSpan.from_transactions(
-            data=input_pd,
+        res = PrefixSpan.from_transactions(
+            data=pdf,
             user_col=user_col,
             time_col=time_col,
             item_col=item_col,
             min_support=min_support,
             max_len=max_len,
-        )
-        result_pd = model.mine()
+        ).mine()
+        if not res.empty:
+            res["sequence"] = res["sequence"].apply(lambda seq: [str(x) for x in seq])
+        res.insert(0, group_col, group_id)
+        return res
 
-        # Ensure items in the sequences are cast to string for the array<string> schema
-        if not result_pd.empty:
-            result_pd["sequence"] = result_pd["sequence"].apply(lambda seq: [str(x) for x in seq])
-
-        if len(result_pd) == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        result_pd.insert(0, group_col, group_id)
-        return pa.Table.from_pandas(result_pd).cast(expected_schema)
-
-    if hasattr(df.groupby(group_col), "applyInArrow"):
-        return df.groupby(group_col).applyInArrow(_prefixspan_group, schema=schema)
-    else:
-
-        def _prefixspan_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.miners.prefixspan import PrefixSpan
-
-            group_id = str(pdf[group_col].iloc[0])
-
-            model = PrefixSpan.from_transactions(
-                data=pdf,
-                user_col=user_col,
-                time_col=time_col,
-                item_col=item_col,
-                min_support=min_support,
-                max_len=max_len,
-            )
-            res = model.mine()
-            if not res.empty:
-                res["sequence"] = res["sequence"].apply(lambda seq: [str(x) for x in seq])
-
-            res.insert(0, group_col, group_id)
-            return res
-
-        return df.groupby(group_col).applyInPandas(_prefixspan_group_pd, schema=schema)
+    return _apply_grouped_udf(df, group_col, schema, arrow_fields, _worker)
 
 
 def hupm_grouped(
@@ -314,70 +268,25 @@ def hupm_grouped(
             T.StructField("itemset", T.ArrayType(T.LongType()), True),
         ]
     )
+    arrow_fields = [(group_col, pa.string()), ("utility", pa.float64()), ("itemset", pa.list_(pa.int64()))]
 
-    def _hupm_group(table: Any) -> Any:
+    def _worker(group_id: str, pdf: pd.DataFrame) -> pd.DataFrame:
         from rusket.miners.hupm import HUPM
 
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                ("utility", pa.float64()),
-                ("itemset", pa.list_(pa.int64())),
-            ]
-        )
-        if table.num_rows == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        group_id = str(table.column(group_col)[0].as_py())
-
-        # Stay in PyArrow for manipulation — input is Arrow, convert to pandas for the algorithm
-        input_pd = table.to_pandas()
-
-        model = HUPM.from_transactions(
-            data=input_pd,
+        res = HUPM.from_transactions(
+            data=pdf,
             transaction_col=transaction_col,
             item_col=item_col,
             utility_col=utility_col,
             min_utility=min_utility,
             max_len=max_len,
-        )
-        result_pd = model.mine()
+        ).mine()
+        if not res.empty:
+            res["itemset"] = res["itemset"].apply(lambda seq: [int(x) for x in seq])
+        res.insert(0, group_col, group_id)
+        return res
 
-        # Ensure items in the sequences are cast to int64 for the array<long> schema
-        if not result_pd.empty:
-            result_pd["itemset"] = result_pd["itemset"].apply(lambda seq: [int(x) for x in seq])
-
-        if len(result_pd) == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        result_pd.insert(0, group_col, group_id)
-        return pa.Table.from_pandas(result_pd).cast(expected_schema)
-
-    if hasattr(df.groupby(group_col), "applyInArrow"):
-        return df.groupby(group_col).applyInArrow(_hupm_group, schema=schema)
-    else:
-
-        def _hupm_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.miners.hupm import HUPM
-
-            group_id = str(pdf[group_col].iloc[0])
-
-            model = HUPM.from_transactions(
-                data=pdf,
-                transaction_col=transaction_col,
-                item_col=item_col,
-                utility_col=utility_col,
-                min_utility=min_utility,
-                max_len=max_len,
-            )
-            res = model.mine()
-            if not res.empty:
-                res["itemset"] = res["itemset"].apply(lambda seq: [int(x) for x in seq])
-
-            res.insert(0, group_col, group_id)
-            return res
-
-        return df.groupby(group_col).applyInPandas(_hupm_group_pd, schema=schema)
+    return _apply_grouped_udf(df, group_col, schema, arrow_fields, _worker)
 
 
 def rules_grouped(
@@ -412,116 +321,50 @@ def rules_grouped(
         A DataFrame containing antecedents, consequents, and all rule metrics,
         prepended with the `group_col`.
     """
-    pd = import_optional_dependency("pandas")
+    pd_mod = import_optional_dependency("pandas")
     pa = import_optional_dependency("pyarrow")
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
-    all_metrics = [
-        "antecedent support",
-        "consequent support",
-        "support",
-        "confidence",
-        "lift",
-        "representativity",
-        "leverage",
-        "conviction",
-        "zhangs_metric",
-        "jaccard",
-        "certainty",
-        "kulczynski",
-    ]
-
-    schema_fields = [
-        T.StructField(group_col, T.StringType(), True),
-        T.StructField("antecedents", T.ArrayType(T.StringType()), True),
-        T.StructField("consequents", T.ArrayType(T.StringType()), True),
-    ]
-    for m in all_metrics:
-        schema_fields.append(T.StructField(m, T.DoubleType(), True))
-
-    schema = T.StructType(schema_fields)
-
-    def _rules_group(table: Any) -> Any:
-        from rusket.miners.association_rules import association_rules
-
-        schema_pa = [
-            (group_col, pa.string()),
-            ("antecedents", pa.list_(pa.string())),
-            ("consequents", pa.list_(pa.string())),
+    schema = T.StructType(
+        [
+            T.StructField(group_col, T.StringType(), True),
+            T.StructField("antecedents", T.ArrayType(T.StringType()), True),
+            T.StructField("consequents", T.ArrayType(T.StringType()), True),
+            *(T.StructField(m, T.DoubleType(), True) for m in _ALL_RULE_METRICS),
         ]
-        for m in all_metrics:
-            schema_pa.append((m, pa.float64()))
-        expected_schema = pa.schema(schema_pa)
+    )
+    arrow_fields = [
+        (group_col, pa.string()),
+        ("antecedents", pa.list_(pa.string())),
+        ("consequents", pa.list_(pa.string())),
+        *((m, pa.float64()) for m in _ALL_RULE_METRICS),
+    ]
 
-        if table.num_rows == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        group_id = str(table.column(group_col)[0].as_py())
+    def _worker(group_id: str, pdf: pd.DataFrame) -> pd.DataFrame:
+        from rusket.miners.association_rules import association_rules
 
         if isinstance(num_itemsets, dict):
             key_int = int(group_id) if group_id.isdigit() else group_id
             num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))
         else:
-            num_tx = int(num_itemsets)
+            num_tx = int(num_itemsets) if num_itemsets is not None else 0
 
-        if num_tx is None:
-            num_tx = 0
-
-        pdf = table.to_pandas()
-
-        res_df = association_rules(
+        res = association_rules(
             df=pdf,
             num_itemsets=num_tx,
             metric=metric,
             min_threshold=min_threshold,
-            return_metrics=all_metrics,
+            return_metrics=_ALL_RULE_METRICS,
         )
-
-        if not res_df.empty:
-            res_df["antecedents"] = res_df["antecedents"].apply(list)
-            res_df["consequents"] = res_df["consequents"].apply(list)
+        if not res.empty:
+            res["antecedents"] = res["antecedents"].apply(list)
+            res["consequents"] = res["consequents"].apply(list)
         else:
-            res_df = pd.DataFrame(columns=["antecedents", "consequents"] + all_metrics)  # type: ignore[reportArgumentType]
+            res = pd_mod.DataFrame(columns=["antecedents", "consequents", *_ALL_RULE_METRICS])
+        res.insert(0, group_col, group_id)
+        return res
 
-        res_df.insert(0, group_col, group_id)
-        return pa.Table.from_pandas(res_df).cast(expected_schema)
-
-    if hasattr(df.groupby(group_col), "applyInArrow"):
-        return df.groupby(group_col).applyInArrow(_rules_group, schema=schema)
-    else:
-
-        def _rules_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.miners.association_rules import association_rules
-
-            group_id = str(pdf[group_col].iloc[0])
-
-            if isinstance(num_itemsets, dict):
-                # Try string key, then fallback to int key
-                key_int = int(group_id) if group_id.isdigit() else group_id
-                num_tx = int(num_itemsets.get(group_id, num_itemsets.get(key_int, 0)))
-            else:
-                num_tx = int(num_itemsets)
-
-            if num_tx is None:
-                num_tx = 0
-
-            res_df = association_rules(
-                df=pdf,
-                num_itemsets=num_tx,
-                metric=metric,
-                min_threshold=min_threshold,
-                return_metrics=all_metrics,
-            )
-            if not res_df.empty:
-                res_df["antecedents"] = res_df["antecedents"].apply(list)
-                res_df["consequents"] = res_df["consequents"].apply(list)
-            else:
-                res_df = pd.DataFrame(columns=["antecedents", "consequents"] + all_metrics)  # type: ignore[reportArgumentType]
-
-            res_df.insert(0, group_col, group_id)
-            return res_df
-
-        return df.groupby(group_col).applyInPandas(_rules_group_pd, schema=schema)
+    return _apply_grouped_udf(df, group_col, schema, arrow_fields, _worker)
 
 
 def recommend_batches(
@@ -553,16 +396,15 @@ def recommend_batches(
         - `user_col`
         - `recommended_items` (array of longs/int64)
     """
-    pd = import_optional_dependency("pandas")
+    pd_mod = import_optional_dependency("pandas")
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
-    # If it's a raw ALS model, wrap it
     try:
         from rusket.recommenders.recommend import Recommender
 
-        recommender = model if isinstance(model, Recommender) else Recommender(model=model)
+        rec = model if isinstance(model, Recommender) else Recommender(model=model)
     except Exception:
-        recommender = model  # Trust the duck-typing
+        rec = model
 
     schema = T.StructType(
         [
@@ -571,34 +413,22 @@ def recommend_batches(
         ]
     )
 
-    # Broadcast the recommender instead of relying on RDD closure serialization
-    sc = df.sparkSession.sparkContext
-    b_recommender = sc.broadcast(recommender)
+    b_rec = df.sparkSession.sparkContext.broadcast(rec)
 
-    def _recommend_row(row):
+    def _score_row(row: Any) -> tuple[str, list[int]]:
         import numpy as np
 
-        df_single = pd.DataFrame([row.asDict()])
-        rec = b_recommender.value
-        res = rec.predict_next_chunk(df_single, user_col=user_col, k=k)
-        u_id = str(res.iloc[0][user_col])
+        out = b_rec.value.predict_next_chunk(pd_mod.DataFrame([row.asDict()]), user_col=user_col, k=k)
+        uid = str(out.iloc[0][user_col])
+        seq = out.iloc[0]["recommended_items"]
+        items = [int(x) for x in (seq if isinstance(seq, np.ndarray) else list(seq))]
+        return (uid, items)
 
-        seq = res.iloc[0]["recommended_items"]
-        if isinstance(seq, np.ndarray):
-            items = [int(x) for x in seq]
-        else:
-            items = [int(x) for x in list(seq)]
-
-        return (u_id, items)
-
-    # Using RDD map avoids the PyArrow ListType serialization bugs entirely.
-    # Unpersist broadcast after materializing results in a finally block.
     try:
-        rdd = df.rdd.map(_recommend_row)
-        result_df = df.sparkSession.createDataFrame(rdd, schema=schema)
+        result_df = df.sparkSession.createDataFrame(df.rdd.map(_score_row), schema=schema)
         return result_df.localCheckpoint(eager=True)
     finally:
-        b_recommender.unpersist()
+        b_rec.unpersist()
 
 
 def als_grouped(
@@ -656,7 +486,7 @@ def als_grouped(
           those labels may be non-numeric or wider than int32, so they are carried
           as strings rather than truncated/cast to an integer type)
     """
-    pd = import_optional_dependency("pandas")
+    pd_mod = import_optional_dependency("pandas")
     pa = import_optional_dependency("pyarrow")
     T = import_optional_dependency("pyspark.sql.types", "pyspark")
 
@@ -667,22 +497,14 @@ def als_grouped(
             T.StructField("recommended_items", T.ArrayType(T.StringType()), True),
         ]
     )
+    arrow_fields = [
+        (group_col, pa.string()),
+        (user_col, pa.string()),
+        ("recommended_items", pa.list_(pa.string())),
+    ]
 
-    def _als_group(table: Any) -> Any:
+    def _worker(group_id: str, pdf: pd.DataFrame) -> pd.DataFrame:
         from rusket.recommenders.als import ALS
-
-        expected_schema = pa.schema(
-            [
-                (group_col, pa.string()),
-                (user_col, pa.string()),
-                ("recommended_items", pa.list_(pa.string())),
-            ]
-        )
-        if table.num_rows == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        group_id = str(table.column(group_col)[0].as_py())
-        input_pd = table.to_pandas()
 
         try:
             with warnings.catch_warnings():
@@ -694,90 +516,28 @@ def als_grouped(
                     iterations=iterations,
                     **kwargs,
                 )
-                model.fit_transactions(
-                    data=input_pd,
-                    user_col=user_col,
-                    item_col=item_col,
-                    rating_col=rating_col,
-                )
+                model.fit_transactions(data=pdf, user_col=user_col, item_col=item_col, rating_col=rating_col)
 
-            user_labels = model._user_labels or list(range(model._n_users))
-            all_user_ids = [str(u) for u in user_labels]
-
+            u_labels = model._user_labels or list(range(model._n_users))
+            all_uids = [str(u) for u in u_labels]
             bdf = model.batch_recommend(n=k, format="pandas")
             if bdf.empty:
-                recommended_by_user: dict[str, list[str]] = {}
+                by_user: dict[str, list[str]] = {}
             else:
-                recommended_by_user = {
+                by_user = {
                     str(uid): [str(x) for x in items]
                     for uid, items in bdf.groupby("user_id", sort=False)["item_id"].apply(list).items()
                 }
-
-            res_df = pd.DataFrame(
+            res = pd_mod.DataFrame(
                 {
-                    user_col: all_user_ids,
-                    "recommended_items": [recommended_by_user.get(uid, []) for uid in all_user_ids],
+                    user_col: all_uids,
+                    "recommended_items": [by_user.get(uid, []) for uid in all_uids],
                 }
-            )  # type: ignore[reportArgumentType]
+            )
+        except Exception as err:
+            raise RuntimeError(f"als_grouped worker failed for group {group_id!r}: {err}") from err
 
-        except Exception as e:
-            raise RuntimeError(f"als_grouped worker failed for group {group_id!r}: {e}") from e
+        res.insert(0, group_col, group_id)
+        return res
 
-        if len(res_df) == 0:
-            return pa.Table.from_batches([], schema=expected_schema)
-
-        res_df.insert(0, group_col, group_id)
-        return pa.Table.from_pandas(res_df).cast(expected_schema)
-
-    if hasattr(df.groupby(group_col), "applyInArrow"):
-        return df.groupby(group_col).applyInArrow(_als_group, schema=schema)
-    else:
-
-        def _als_group_pd(pdf: pd.DataFrame) -> pd.DataFrame:
-            from rusket.recommenders.als import ALS
-
-            group_id = str(pdf[group_col].iloc[0])
-
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    model = ALS(
-                        factors=factors,
-                        regularization=regularization,
-                        alpha=alpha,
-                        iterations=iterations,
-                        **kwargs,
-                    )
-                    model.fit_transactions(
-                        data=pdf,
-                        user_col=user_col,
-                        item_col=item_col,
-                        rating_col=rating_col,
-                    )
-
-                user_labels = model._user_labels or list(range(model._n_users))
-                all_user_ids = [str(u) for u in user_labels]
-
-                bdf = model.batch_recommend(n=k, format="pandas")
-                if bdf.empty:
-                    recommended_by_user: dict[str, list[str]] = {}
-                else:
-                    recommended_by_user = {
-                        str(uid): [str(x) for x in items]
-                        for uid, items in bdf.groupby("user_id", sort=False)["item_id"].apply(list).items()
-                    }
-
-                res_df = pd.DataFrame(
-                    {
-                        user_col: all_user_ids,
-                        "recommended_items": [recommended_by_user.get(uid, []) for uid in all_user_ids],
-                    }
-                )  # type: ignore[reportArgumentType]
-
-            except Exception as e:
-                raise RuntimeError(f"als_grouped worker failed for group {group_id!r}: {e}") from e
-
-            res_df.insert(0, group_col, group_id)
-            return res_df
-
-        return df.groupby(group_col).applyInPandas(_als_group_pd, schema=schema)
+    return _apply_grouped_udf(df, group_col, schema, arrow_fields, _worker)

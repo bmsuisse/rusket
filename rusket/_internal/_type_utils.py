@@ -45,9 +45,7 @@ def to_list_if_collection(x: Any) -> Any:
     Used when building DataFrames for Arrow or Polars which do not
     natively support ``frozenset`` / ``tuple`` values.
     """
-    if isinstance(x, (tuple, set, frozenset)):
-        return list(x)
-    return x
+    return list(x) if isinstance(x, (tuple, set, frozenset)) else x
 
 
 def detect_dataframe_type(data: Any) -> str:
@@ -63,15 +61,14 @@ def detect_dataframe_type(data: Any) -> str:
     str
         One of ``"pyarrow"``, ``"spark"``, ``"polars"``, or ``"pandas"`` (the default).
     """
-    _type = type(data)
-    _name = _type.__name__
-    _module = getattr(_type, "__module__", "")
-    if _name == "Table" and _module.startswith("pyarrow"):
+    cls = type(data)
+    mod = getattr(cls, "__module__", "") or ""
+    if cls.__name__ == "Table" and mod.startswith("pyarrow"):
         return "pyarrow"
-    if _name == "DataFrame":
-        if _module.startswith("pyspark"):
+    if cls.__name__ == "DataFrame":
+        if mod.startswith("pyspark"):
             return "spark"
-        if _module.startswith("polars"):
+        if mod.startswith("polars"):
             return "polars"
     return "pandas"
 
@@ -84,11 +81,10 @@ def try_import_polars() -> tuple[Any, bool]:
     tuple[Any, bool]
         ``(polars_module, True)`` if available, else ``(None, False)``.
     """
-    try:
-        from ._dependencies import import_optional_dependency
+    from ._dependencies import import_optional_dependency
 
-        pl = import_optional_dependency("polars")
-        return pl, True
+    try:
+        return import_optional_dependency("polars"), True
     except ImportError:
         return None, False
 
@@ -119,8 +115,6 @@ def series_to_epoch_seconds(series: Any) -> Any:
     if pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype):
         return np.asarray(series.to_numpy(dtype=np.float64, na_value=0.0), dtype=np.int64)
 
-    dt_utc = pd.to_datetime(series, utc=True)
-    # Normalize any pandas 2/3 resolution (s, ms, us, ns) to nanoseconds before dividing.
-    ns_utc = dt_utc.astype("datetime64[ns, UTC]")
-    epoch_ns = ns_utc.astype("int64")
-    return np.asarray(epoch_ns // 10**9, dtype=np.int64)
+    # Normalize any pandas 2/3 datetime resolution (s, ms, us, ns) to ns before converting to seconds.
+    ns = pd.to_datetime(series, utc=True).astype("datetime64[ns, UTC]").astype("int64")
+    return np.asarray(ns // 1_000_000_000, dtype=np.int64)

@@ -1,15 +1,11 @@
-//! PyO3 bindings for `rusket::embed`.
-
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
-};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rusket::embed::{
     AnnIndex as CoreAnnIndex, DistanceMetric, EmbeddingAligner, EmbeddingAlignerModel,
-    IncrementalPca as CoreIncrementalPca, PacmapConfig, Pca, PcaSolver, blend_embeddings as core_blend_embeddings,
-    nn_descent_build as core_nn_descent, pacmap_fit as core_pacmap_fit,
+    IncrementalPca as CoreIncrementalPca, PacmapConfig, Pca, PcaResult, PcaSolver,
+    blend_embeddings as core_blend_embeddings, nn_descent_build as core_nn_descent, pacmap_fit as core_pacmap_fit,
 };
 use rusket::math::fusion::rrf_fuse as core_rrf_fuse;
 use rusket::math::mips::{
@@ -17,16 +13,11 @@ use rusket::math::mips::{
     mips_to_cosine_queries as core_mips_to_cosine_queries,
 };
 
-use crate::errors::{IntoPyResult, slice1, slice2};
-
-fn mat2<'py>(py: Python<'py>, data: Vec<f32>, rows: usize, cols: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    data.into_pyarray(py)
-        .reshape([rows, cols])
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
+use crate::errors::{IntoPyResult, reshape2, slice1, slice2};
 
 #[pyfunction]
 #[pyo3(signature = (data, n_components, svd_solver="auto", n_iter=4, seed=42))]
+#[allow(clippy::type_complexity)]
 pub fn pca_fit<'py>(
     py: Python<'py>,
     data: PyReadonlyArray2<'py, f32>,
@@ -41,32 +32,31 @@ pub fn pca_fit<'py>(
     Bound<'py, PyArray1<f32>>,
     Bound<'py, PyArray1<f32>>,
 )> {
-    let shape = data.shape();
-    let (n_samples, n_features) = (shape[0], shape[1]);
-    let s = slice2(&data, "data")?;
-    let sol = match svd_solver {
+    let [n_samples, n_features] = [data.shape()[0], data.shape()[1]];
+    let raw = slice2(&data, "data")?;
+    let solver = match svd_solver {
         "auto" => PcaSolver::Auto,
         "exact" | "full" => PcaSolver::Exact,
         "randomized" => PcaSolver::Randomized,
         "covariance" => PcaSolver::Covariance,
         other => return Err(PyValueError::new_err(format!("unknown PCA solver '{other}'"))),
     };
-    let res = py
+    let fitted = py
         .detach(|| {
             Pca::new(n_components)
-                .solver(sol)
+                .solver(solver)
                 .n_iter(n_iter)
                 .seed(seed)
-                .fit(s, n_samples, n_features)
+                .fit(raw, n_samples, n_features)
         })
         .into_py_result()?;
-    let k = res.singular_values.len();
+    let k = fitted.singular_values.len();
     Ok((
-        mat2(py, res.components, k, n_features)?,
-        res.explained_variance.into_pyarray(py),
-        res.explained_variance_ratio.into_pyarray(py),
-        res.singular_values.into_pyarray(py),
-        res.mean.into_pyarray(py),
+        reshape2(py, fitted.components, k, n_features)?,
+        fitted.explained_variance.into_pyarray(py),
+        fitted.explained_variance_ratio.into_pyarray(py),
+        fitted.singular_values.into_pyarray(py),
+        fitted.mean.into_pyarray(py),
     ))
 }
 
@@ -74,7 +64,7 @@ pub fn pca_fit<'py>(
 pub fn pca_transform<'py>(
     py: Python<'py>,
     data: PyReadonlyArray2<'py, f32>,
-    mean: numpy::PyReadonlyArray1<'py, f32>,
+    mean: PyReadonlyArray1<'py, f32>,
     components: PyReadonlyArray2<'py, f32>,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let (n_samples, n_features) = (data.shape()[0], data.shape()[1]);
@@ -91,24 +81,24 @@ pub fn pca_transform<'py>(
             mean.shape()[0]
         )));
     }
-    let ds = slice2(&data, "data")?;
-    let cs = slice2(&components, "components")?;
-    let ms = crate::errors::slice1(&mean, "mean")?;
-    let res = rusket::embed::PcaResult {
-        components: cs.to_vec(),
+    let x = slice2(&data, "data")?;
+    let c = slice2(&components, "components")?;
+    let m = slice1(&mean, "mean")?;
+    let state = PcaResult {
+        components: c.to_vec(),
         explained_variance: vec![0.0; k],
         explained_variance_ratio: vec![0.0; k],
         singular_values: vec![0.0; k],
-        mean: ms.to_vec(),
+        mean: m.to_vec(),
         n_samples,
         n_components: k,
         n_features,
         total_variance: 0.0,
     };
-    let out = py
-        .detach(|| Pca::transform(ds, n_samples, n_features, &res))
+    let projected = py
+        .detach(|| Pca::transform(x, n_samples, n_features, &state))
         .into_py_result()?;
-    mat2(py, out, n_samples, k)
+    reshape2(py, projected, n_samples, k)
 }
 
 #[pyfunction]
@@ -123,17 +113,11 @@ pub fn nn_descent_build<'py>(
     n_candidates: usize,
 ) -> PyResult<(Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>)> {
     let (n, d) = (data.shape()[0], data.shape()[1]);
-    let s = slice2(&data, "data")?;
-    let res = py
-        .detach(|| core_nn_descent(s, n, d, k, max_iters, delta, n_candidates, seed))
+    let raw = slice2(&data, "data")?;
+    let graph = py
+        .detach(|| core_nn_descent(raw, n, d, k, max_iters, delta, n_candidates, seed))
         .into_py_result()?;
-    let idx = res
-        .indices
-        .into_pyarray(py)
-        .reshape([n, k])
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let dist = mat2(py, res.distances, n, k)?;
-    Ok((idx, dist))
+    Ok((reshape2(py, graph.indices, n, k)?, reshape2(py, graph.distances, n, k)?))
 }
 
 #[pyfunction]
@@ -151,7 +135,7 @@ pub fn pacmap_fit<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let (n, d) = (data.shape()[0], data.shape()[1]);
-    let s = slice2(&data, "data")?;
+    let raw = slice2(&data, "data")?;
     let cfg = PacmapConfig {
         n_components,
         n_neighbors,
@@ -161,9 +145,9 @@ pub fn pacmap_fit<'py>(
         lr,
         seed,
     };
-    let out = py.detach(|| core_pacmap_fit(s, n, d, &cfg, None)).into_py_result()?;
-    let out_d = out.len() / n.max(1);
-    mat2(py, out, n, out_d)
+    let coords = py.detach(|| core_pacmap_fit(raw, n, d, &cfg, None)).into_py_result()?;
+    let out_d = coords.len() / n.max(1);
+    reshape2(py, coords, n, out_d)
 }
 
 #[pyclass]
@@ -184,17 +168,15 @@ impl AnnIndex {
         metric: &str,
     ) -> PyResult<Self> {
         let (n, d) = (data.shape()[0], data.shape()[1]);
-        let s = slice2(&data, "data")?;
-        let m = match metric {
+        let raw = slice2(&data, "data")?;
+        let dist_metric = match metric {
             "euclidean" | "l2" => DistanceMetric::Euclidean,
             "cosine" => DistanceMetric::Cosine,
             "ip" | "inner_product" | "dot" => DistanceMetric::InnerProduct,
-            other => {
-                return Err(PyValueError::new_err(format!("unknown distance metric '{other}'")));
-            }
+            other => return Err(PyValueError::new_err(format!("unknown distance metric '{other}'"))),
         };
         let inner = py
-            .detach(|| CoreAnnIndex::build(s, n, d, n_trees, leaf_size, m, seed))
+            .detach(|| CoreAnnIndex::build(raw, n, d, n_trees, leaf_size, dist_metric, seed))
             .into_py_result()?;
         Ok(Self { inner })
     }
@@ -207,17 +189,15 @@ impl AnnIndex {
         n_neighbors: usize,
         search_k: Option<usize>,
     ) -> PyResult<(Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>)> {
-        let (n_q, _d) = (queries.shape()[0], queries.shape()[1]);
+        let n_q = queries.shape()[0];
         let q = slice2(&queries, "queries")?;
         let (ids, dists) = py
             .detach(|| self.inner.kneighbors(q, n_q, n_neighbors, search_k))
             .into_py_result()?;
-        let ids_arr = ids
-            .into_pyarray(py)
-            .reshape([n_q, n_neighbors])
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let dists_arr = mat2(py, dists, n_q, n_neighbors)?;
-        Ok((ids_arr, dists_arr))
+        Ok((
+            reshape2(py, ids, n_q, n_neighbors)?,
+            reshape2(py, dists, n_q, n_neighbors)?,
+        ))
     }
 }
 
@@ -230,15 +210,15 @@ pub struct RustIncrementalPCA {
 impl RustIncrementalPCA {
     #[new]
     pub fn new(n_components: usize, n_features: usize) -> PyResult<Self> {
-        let inner = CoreIncrementalPca::new(n_components, n_features).into_py_result()?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: CoreIncrementalPca::new(n_components, n_features).into_py_result()?,
+        })
     }
 
     pub fn partial_fit(&mut self, py: Python<'_>, data: PyReadonlyArray2<'_, f32>) -> PyResult<()> {
-        let (n_samples, n_features) = (data.shape()[0], data.shape()[1]);
-        let s = slice2(&data, "data")?;
-        py.detach(|| self.inner.partial_fit(s, n_samples, n_features))
-            .into_py_result()
+        let (n, d) = (data.shape()[0], data.shape()[1]);
+        let raw = slice2(&data, "data")?;
+        py.detach(|| self.inner.partial_fit(raw, n, d)).into_py_result()
     }
 
     pub fn transform<'py>(
@@ -246,17 +226,15 @@ impl RustIncrementalPCA {
         py: Python<'py>,
         data: PyReadonlyArray2<'py, f32>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let (n_samples, n_features) = (data.shape()[0], data.shape()[1]);
-        let s = slice2(&data, "data")?;
-        let out = py
-            .detach(|| self.inner.transform(s, n_samples, n_features))
-            .into_py_result()?;
-        mat2(py, out, n_samples, self.inner.n_components())
+        let (n, d) = (data.shape()[0], data.shape()[1]);
+        let raw = slice2(&data, "data")?;
+        let out = py.detach(|| self.inner.transform(raw, n, d)).into_py_result()?;
+        reshape2(py, out, n, self.inner.n_components())
     }
 
     #[getter]
     pub fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        mat2(
+        reshape2(
             py,
             self.inner.components().to_vec(),
             self.inner.n_components(),
@@ -290,7 +268,6 @@ impl RustIncrementalPCA {
     }
 }
 
-/// Fitted closed-form weighted ridge embedding alignment model kept resident in Rust.
 #[pyclass(name = "EmbeddingAlignerModel", module = "rusket._rusket")]
 pub struct PyEmbeddingAlignerModel {
     inner: EmbeddingAlignerModel,
@@ -298,7 +275,6 @@ pub struct PyEmbeddingAlignerModel {
 
 #[pymethods]
 impl PyEmbeddingAlignerModel {
-    /// Project `semantic_embeddings` `(n_samples, semantic_dim)` into CF space `(n_samples, cf_dim)`.
     pub fn transform<'py>(
         &self,
         py: Python<'py>,
@@ -307,16 +283,15 @@ impl PyEmbeddingAlignerModel {
         let (n_samples, d_in) = (semantic_embeddings.shape()[0], semantic_embeddings.shape()[1]);
         if d_in != self.inner.d_in() {
             return Err(PyValueError::new_err(format!(
-                "semantic_embeddings dim ({d_in}) must match model semantic_dim ({})",
+                "semantic_embeddings dim ({d_in}) != model semantic_dim ({})",
                 self.inner.d_in()
             )));
         }
-        let data = slice2(&semantic_embeddings, "semantic_embeddings")?;
-        let out = py.detach(|| self.inner.transform(data, n_samples)).into_py_result()?;
-        mat2(py, out, n_samples, self.inner.d_out())
+        let sem = slice2(&semantic_embeddings, "semantic_embeddings")?;
+        let projected = py.detach(|| self.inner.transform(sem, n_samples)).into_py_result()?;
+        reshape2(py, projected, n_samples, self.inner.d_out())
     }
 
-    /// Project `semantic_embeddings` and blend with `observed_factors` using empirical-Bayes shrinkage.
     #[pyo3(signature = (observed_factors, semantic_embeddings, interaction_counts, prior_strength=10.0))]
     pub fn blend<'py>(
         &self,
@@ -328,39 +303,39 @@ impl PyEmbeddingAlignerModel {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let (n_items, cf_dim) = (observed_factors.shape()[0], observed_factors.shape()[1]);
         let (n_sem, sem_dim) = (semantic_embeddings.shape()[0], semantic_embeddings.shape()[1]);
-        let n_counts = interaction_counts.shape()[0];
         if n_items != n_sem {
             return Err(PyValueError::new_err(format!(
-                "observed_factors rows ({n_items}) must match semantic_embeddings rows ({n_sem})"
+                "observed_factors rows ({n_items}) != semantic_embeddings rows ({n_sem})"
             )));
         }
-        if n_counts != n_items {
+        if interaction_counts.shape()[0] != n_items {
             return Err(PyValueError::new_err(format!(
-                "interaction_counts length ({n_counts}) must match observed_factors rows ({n_items})"
+                "interaction_counts length ({}) != observed_factors rows ({n_items})",
+                interaction_counts.shape()[0]
             )));
         }
         if sem_dim != self.inner.d_in() {
             return Err(PyValueError::new_err(format!(
-                "semantic_embeddings dim ({sem_dim}) must match model semantic_dim ({})",
+                "semantic_embeddings dim ({sem_dim}) != model semantic_dim ({})",
                 self.inner.d_in()
             )));
         }
         if cf_dim != self.inner.d_out() {
             return Err(PyValueError::new_err(format!(
-                "observed_factors dim ({cf_dim}) must match model cf_dim ({})",
+                "observed_factors dim ({cf_dim}) != model cf_dim ({})",
                 self.inner.d_out()
             )));
         }
         let obs = slice2(&observed_factors, "observed_factors")?;
         let sem = slice2(&semantic_embeddings, "semantic_embeddings")?;
         let counts = slice1(&interaction_counts, "interaction_counts")?;
-        let out = py
+        let blended = py
             .detach(|| {
-                let projected = self.inner.transform(sem, n_items)?;
-                core_blend_embeddings(&projected, obs, n_items, cf_dim, counts, prior_strength)
+                let proj = self.inner.transform(sem, n_items)?;
+                core_blend_embeddings(&proj, obs, n_items, cf_dim, counts, prior_strength)
             })
             .into_py_result()?;
-        mat2(py, out, n_items, cf_dim)
+        reshape2(py, blended, n_items, cf_dim)
     }
 
     #[getter]
@@ -390,7 +365,7 @@ impl PyEmbeddingAlignerModel {
 
     #[getter]
     pub fn weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        mat2(py, self.inner.weights().to_vec(), self.inner.d_in(), self.inner.d_out())
+        reshape2(py, self.inner.weights().to_vec(), self.inner.d_in(), self.inner.d_out())
     }
 
     #[getter]
@@ -398,52 +373,43 @@ impl PyEmbeddingAlignerModel {
         self.inner.bias().to_vec().into_pyarray(py)
     }
 
-    /// Serialize model state to a UTF-8 JSON string.
     pub fn to_json_str(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize EmbeddingAlignerModel: {e}")))
+            .map_err(|e| PyValueError::new_err(format!("failed to encode EmbeddingAlignerModel: {e}")))
     }
 
-    /// Deserialize model state from a JSON string.
     #[staticmethod]
     pub fn from_json_str(s: &str) -> PyResult<Self> {
-        let inner: EmbeddingAlignerModel = serde_json::from_str(s)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize EmbeddingAlignerModel: {e}")))?;
+        let inner = serde_json::from_str(s)
+            .map_err(|e| PyValueError::new_err(format!("failed to decode EmbeddingAlignerModel: {e}")))?;
         Ok(Self { inner })
     }
 
-    /// Pickle state getter.
     pub fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = serde_json::to_vec(&self.inner)
-            .map_err(|e| PyValueError::new_err(format!("failed to serialize EmbeddingAlignerModel: {e}")))?;
-        Ok(PyBytes::new(py, &bytes))
+        let raw = serde_json::to_vec(&self.inner)
+            .map_err(|e| PyValueError::new_err(format!("failed to encode EmbeddingAlignerModel: {e}")))?;
+        Ok(PyBytes::new(py, &raw))
     }
 
-    /// Pickle state setter.
     pub fn __setstate__(&mut self, state: &[u8]) -> PyResult<()> {
         self.inner = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize EmbeddingAlignerModel: {e}")))?;
+            .map_err(|e| PyValueError::new_err(format!("failed to decode EmbeddingAlignerModel: {e}")))?;
         Ok(())
     }
 
-    /// Pickle reconstruction helper.
     #[staticmethod]
     pub fn _from_bytes(state: &[u8]) -> PyResult<Self> {
-        let inner: EmbeddingAlignerModel = serde_json::from_slice(state)
-            .map_err(|e| PyValueError::new_err(format!("failed to deserialize EmbeddingAlignerModel: {e}")))?;
+        let inner = serde_json::from_slice(state)
+            .map_err(|e| PyValueError::new_err(format!("failed to decode EmbeddingAlignerModel: {e}")))?;
         Ok(Self { inner })
     }
 
-    /// Pickle reduction hook.
     pub fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyAny>, (Bound<'py, PyBytes>,))> {
-        let cls = py.get_type::<Self>();
-        let loader = cls.getattr("_from_bytes")?.unbind();
-        let state = self.__getstate__(py)?;
-        Ok((loader, (state,)))
+        let loader = py.get_type::<Self>().getattr("_from_bytes")?.unbind();
+        Ok((loader, (self.__getstate__(py)?,)))
     }
 }
 
-/// Fit a closed-form weighted ridge projection from `semantic_embeddings` to `cf_factors`.
 #[pyfunction]
 #[pyo3(signature = (
     semantic_embeddings,
@@ -466,28 +432,24 @@ pub fn align_embeddings_fit(
     let (n_cf, d_out) = (cf_factors.shape()[0], cf_factors.shape()[1]);
     if n_samples != n_cf {
         return Err(PyValueError::new_err(format!(
-            "semantic_embeddings rows ({n_samples}) must match cf_factors rows ({n_cf})"
+            "semantic_embeddings rows ({n_samples}) != cf_factors rows ({n_cf})"
         )));
     }
     let sem = slice2(&semantic_embeddings, "semantic_embeddings")?;
     let cf = slice2(&cf_factors, "cf_factors")?;
-    let w_slice = weights.as_ref().map(|w| slice1(w, "weights")).transpose()?;
+    let w = weights.as_ref().map(|a| slice1(a, "weights")).transpose()?;
     let inner = py
         .detach(|| {
             EmbeddingAligner::new()
                 .regularization(regularization)
                 .fit_intercept(fit_intercept)
                 .normalize_weights(normalize_weights)
-                .fit(sem, cf, n_samples, d_in, d_out, w_slice)
+                .fit(sem, cf, n_samples, d_in, d_out, w)
         })
         .into_py_result()?;
     Ok(PyEmbeddingAlignerModel { inner })
 }
 
-/// Blend `observed_factors` with pre-aligned `aligned_factors` via empirical-Bayes shrinkage.
-///
-/// Zero-count rows copy `aligned_factors` directly without reading `observed_factors`
-/// (safe when missing observed rows contain `NaN`/`Inf`).
 #[pyfunction]
 #[pyo3(signature = (observed_factors, aligned_factors, interaction_counts, prior_strength=10.0))]
 pub fn blend_embeddings<'py>(
@@ -500,26 +462,25 @@ pub fn blend_embeddings<'py>(
     let (n_items, dim) = (observed_factors.shape()[0], observed_factors.shape()[1]);
     if aligned_factors.shape() != [n_items, dim] {
         return Err(PyValueError::new_err(format!(
-            "aligned_factors shape {:?} must match observed_factors shape [{n_items}, {dim}]",
+            "aligned_factors shape {:?} != observed_factors shape [{n_items}, {dim}]",
             aligned_factors.shape()
         )));
     }
     if interaction_counts.shape()[0] != n_items {
         return Err(PyValueError::new_err(format!(
-            "interaction_counts length ({}) must match observed_factors rows ({n_items})",
+            "interaction_counts length ({}) != observed_factors rows ({n_items})",
             interaction_counts.shape()[0]
         )));
     }
     let obs = slice2(&observed_factors, "observed_factors")?;
     let aligned = slice2(&aligned_factors, "aligned_factors")?;
     let counts = slice1(&interaction_counts, "interaction_counts")?;
-    let out = py
+    let blended = py
         .detach(|| core_blend_embeddings(aligned, obs, n_items, dim, counts, prior_strength))
         .into_py_result()?;
-    mat2(py, out, n_items, dim)
+    reshape2(py, blended, n_items, dim)
 }
 
-/// Transform item factor vectors `(n_items, dim)` into MIPS-to-Cosine space.
 #[pyfunction]
 #[pyo3(signature = (item_factors, item_biases=None, max_norm=None, headroom=1.05))]
 pub fn mips_to_cosine_items<'py>(
@@ -530,15 +491,14 @@ pub fn mips_to_cosine_items<'py>(
     headroom: f32,
 ) -> PyResult<(Bound<'py, PyArray2<f32>>, f32)> {
     let (n_items, dim) = (item_factors.shape()[0], item_factors.shape()[1]);
-    let factors = slice2(&item_factors, "item_factors")?;
+    let fac = slice2(&item_factors, "item_factors")?;
     let biases = item_biases.as_ref().map(|b| slice1(b, "item_biases")).transpose()?;
-    let (out, m_norm, out_dim) = py
-        .detach(|| core_mips_to_cosine_items(factors, n_items, dim, biases, max_norm, headroom))
+    let (out, max_n, out_dim) = py
+        .detach(|| core_mips_to_cosine_items(fac, n_items, dim, biases, max_norm, headroom))
         .into_py_result()?;
-    Ok((mat2(py, out, n_items, out_dim)?, m_norm))
+    Ok((reshape2(py, out, n_items, out_dim)?, max_n))
 }
 
-/// Transform user factor vectors `(n_users, dim)` into MIPS-to-Cosine query space.
 #[pyfunction]
 #[pyo3(signature = (user_factors, has_bias=false))]
 pub fn mips_to_cosine_queries<'py>(
@@ -551,24 +511,22 @@ pub fn mips_to_cosine_queries<'py>(
     let (out, out_dim) = py
         .detach(|| core_mips_to_cosine_queries(users, n_users, dim, has_bias))
         .into_py_result()?;
-    mat2(py, out, n_users, out_dim)
+    reshape2(py, out, n_users, out_dim)
 }
 
-/// L2-normalize each row of a 2-D float32 matrix (zero rows remain zero).
 #[pyfunction]
 pub fn l2_normalize_rows<'py>(
     py: Python<'py>,
     matrix: PyReadonlyArray2<'py, f32>,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let (n_rows, dim) = (matrix.shape()[0], matrix.shape()[1]);
-    let data = slice2(&matrix, "matrix")?;
+    let raw = slice2(&matrix, "matrix")?;
     let out = py
-        .detach(|| core_l2_normalize_rows(data, n_rows, dim))
+        .detach(|| core_l2_normalize_rows(raw, n_rows, dim))
         .into_py_result()?;
-    mat2(py, out, n_rows, dim)
+    reshape2(py, out, n_rows, dim)
 }
 
-/// Combine multiple ranked item lists via weighted Reciprocal Rank Fusion (RRF).
 #[pyfunction]
 #[pyo3(signature = (rankings, weights=None, rrf_k=60.0, top_n=10))]
 pub fn rrf_fuse<'py>(
@@ -580,8 +538,8 @@ pub fn rrf_fuse<'py>(
 ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f32>>)> {
     let (ids, scores) = py
         .detach(|| {
-            let refs: Vec<&[i32]> = rankings.iter().map(Vec::as_slice).collect();
-            core_rrf_fuse(&refs, weights.as_deref(), rrf_k, top_n)
+            let slices: Vec<&[i32]> = rankings.iter().map(Vec::as_slice).collect();
+            core_rrf_fuse(&slices, weights.as_deref(), rrf_k, top_n)
         })
         .into_py_result()?;
     Ok((ids.into_pyarray(py), scores.into_pyarray(py)))

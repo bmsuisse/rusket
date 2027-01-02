@@ -1,53 +1,50 @@
-//! Central mapping from `rusket::Error` to Python exceptions.
-
-use pyo3::PyErr;
+use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyArithmeticError, PyIndexError, PyMemoryError, PyOSError, PyValueError};
+use pyo3::prelude::*;
 use rusket::Error;
 
-/// Convert a native [`rusket::Error`] into the appropriate Python exception.
 pub fn to_py_err(err: Error) -> PyErr {
     match err {
-        Error::InvalidParameter(msg)
-        | Error::InvalidShape(msg)
-        | Error::InvalidSparseMatrix(msg)
-        | Error::InvalidModel(msg) => PyValueError::new_err(msg),
-        Error::InvalidIndex(msg) => PyIndexError::new_err(msg),
-        Error::NumericalFailure(msg) => PyArithmeticError::new_err(msg),
-        Error::CapacityExceeded(msg) => PyMemoryError::new_err(msg),
-        Error::Io(e) => PyOSError::new_err(e.to_string()),
-        _ => PyValueError::new_err(err.to_string()),
+        Error::InvalidParameter(m)
+        | Error::InvalidShape(m)
+        | Error::InvalidSparseMatrix(m)
+        | Error::InvalidModel(m) => PyValueError::new_err(m),
+        Error::InvalidIndex(m) => PyIndexError::new_err(m),
+        Error::NumericalFailure(m) => PyArithmeticError::new_err(m),
+        Error::CapacityExceeded(m) => PyMemoryError::new_err(m),
+        Error::Io(io_err) => PyOSError::new_err(io_err.to_string()),
+        other => PyValueError::new_err(other.to_string()),
     }
 }
 
-/// Extension trait for converting `rusket::Result<T>` to `PyResult<T>`.
 pub trait IntoPyResult<T> {
-    /// Map the error variant using [`to_py_err`].
-    fn into_py_result(self) -> pyo3::PyResult<T>;
+    fn into_py_result(self) -> PyResult<T>;
 }
 
 impl<T> IntoPyResult<T> for rusket::Result<T> {
     #[inline]
-    fn into_py_result(self) -> pyo3::PyResult<T> {
+    fn into_py_result(self) -> PyResult<T> {
         self.map_err(to_py_err)
     }
 }
 
-/// Helper to borrow a contiguous slice from a `PyReadonlyArray1`, returning a clean `PyValueError`
-/// instead of panicking on non-contiguous / Fortran-order arrays.
-pub fn slice1<'py, T: numpy::Element>(
-    arr: &'py numpy::PyReadonlyArray1<'py, T>,
-    name: &str,
-) -> pyo3::PyResult<&'py [T]> {
+pub fn slice1<'py, T: numpy::Element>(arr: &'py PyReadonlyArray1<'py, T>, name: &str) -> PyResult<&'py [T]> {
     arr.as_slice()
-        .map_err(|_| PyValueError::new_err(format!("array '{name}' must be contiguous (C-order) in memory")))
+        .map_err(|_| PyValueError::new_err(format!("'{name}' must be a C-contiguous 1-D array")))
 }
 
-/// Helper to borrow a contiguous slice from a `PyReadonlyArray2`, returning a clean `PyValueError`
-/// instead of panicking on non-contiguous / Fortran-order arrays.
-pub fn slice2<'py, T: numpy::Element>(
-    arr: &'py numpy::PyReadonlyArray2<'py, T>,
-    name: &str,
-) -> pyo3::PyResult<&'py [T]> {
+pub fn slice2<'py, T: numpy::Element>(arr: &'py PyReadonlyArray2<'py, T>, name: &str) -> PyResult<&'py [T]> {
     arr.as_slice()
-        .map_err(|_| PyValueError::new_err(format!("array '{name}' must be contiguous (C-order) in memory")))
+        .map_err(|_| PyValueError::new_err(format!("'{name}' must be a C-contiguous 2-D array")))
+}
+
+pub(crate) fn reshape2<'py, T: numpy::Element>(
+    py: Python<'py>,
+    buf: Vec<T>,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
+    buf.into_pyarray(py)
+        .reshape([rows, cols])
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }

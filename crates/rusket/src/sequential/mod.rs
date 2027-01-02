@@ -1,9 +1,3 @@
-//! Sequential recommender algorithms (FPMC, SASRec, BERT4Rec, GRU4Rec, NextItemTransition).
-//!
-//! All implementations operate on validated [`crate::data::Sequences`] or raw sequences
-//! with zero `unsafe` code, deterministic seeded training, and optional
-//! [`crate::ProgressObserver`] callbacks.
-
 pub mod bert4rec;
 pub mod fpmc;
 pub mod gru4rec;

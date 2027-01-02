@@ -46,6 +46,12 @@ def _validate_max_len(max_len: Any) -> int | None:
     return max_len
 
 
+def _normalize_list_cols(df: Any) -> None:
+    for col in ("antecedents", "consequents", "itemsets"):
+        if col in df.columns:
+            df[col] = df[col].apply(to_list_if_collection)
+
+
 class Miner(BaseModel):
     """Base class for all pattern mining algorithms.
 
@@ -67,29 +73,25 @@ class Miner(BaseModel):
         """
         _reject_unknown_kwargs(f"{type(self).__name__}.__init__", kwargs)
         self.data = data
-        self.item_names = (
-            item_names
-            if item_names is not None
-            else (
-                list(data.column_names)
-                if hasattr(data, "column_names")
-                else (list(data.columns) if hasattr(data, "columns") else None)
-            )
-        )
+        if item_names is not None:
+            self.item_names: list[str] | None = item_names
+        elif hasattr(data, "column_names"):
+            self.item_names = list(data.column_names)
+        elif hasattr(data, "columns"):
+            self.item_names = list(data.columns)
+        else:
+            self.item_names = None
         self.kwargs: dict[str, Any] = {}
 
-        # Keep track of the number of transactions for metric calculations later
         if hasattr(self.data, "shape") and len(self.data.shape) > 0:
             self._num_itemsets = self.data.shape[0]
         else:
             try:
                 self._num_itemsets = len(self.data)
             except TypeError:
-                self._num_itemsets = 0  # Fallback for unknown iterables
+                self._num_itemsets = 0
 
-        # Store the original dataframe type to convert outputs back
         self._orig_df_type: str = detect_dataframe_type(self.data)
-
         self._result: Any = None
         self._grouped_result: Any = None
         self.fitted: bool = False
@@ -99,39 +101,22 @@ class Miner(BaseModel):
         from .._internal._dependencies import import_optional_dependency
 
         pd = import_optional_dependency("pandas")
-
         if df is None or not isinstance(df, pd.DataFrame):
             return df
 
         if self._orig_df_type == "pyarrow":
             pa = import_optional_dependency("pyarrow")
-
-            # Convert tuples to lists for Arrow compatibility
-            for col in ["antecedents", "consequents", "itemsets"]:
-                if col in df.columns:
-                    df[col] = df[col].apply(to_list_if_collection)
+            _normalize_list_cols(df)
             return pa.Table.from_pandas(df)
-        elif self._orig_df_type == "polars":
+        if self._orig_df_type == "polars":
             pl = import_optional_dependency("polars")
-
-            # Convert tuples to lists for pyarrow compatibility
-            for col in ["antecedents", "consequents", "itemsets"]:
-                if col in df.columns:
-                    df[col] = df[col].apply(to_list_if_collection)
-
+            _normalize_list_cols(df)
             return pl.from_pandas(df)
-        elif self._orig_df_type == "spark":
-            # Best-effort conversion to Spark
+        if self._orig_df_type == "spark":
             try:
-                pyspark_sql = import_optional_dependency("pyspark.sql", "pyspark")
-                SparkSession = pyspark_sql.SparkSession
-
-                # Convert tuples to lists for Spark schema compatibility
-                for col in ["antecedents", "consequents", "itemsets"]:
-                    if col in df.columns:
-                        df[col] = df[col].apply(to_list_if_collection)
-
-                spark = SparkSession.getActiveSession()
+                spark_mod = import_optional_dependency("pyspark.sql", "pyspark")
+                _normalize_list_cols(df)
+                spark = spark_mod.SparkSession.getActiveSession()
                 if spark is not None:
                     return spark.createDataFrame(df)
             except ImportError:
@@ -175,40 +160,29 @@ class Miner(BaseModel):
             Configured miner instance, ready to call ``.mine()``.
         """
         from .._internal._compat import to_dataframe
+        from .._internal._dependencies import import_optional_dependency
         from ..miners.transactions import _from_dataframe, _from_list
 
-        _orig_type = detect_dataframe_type(data)
-
+        orig_type = detect_dataframe_type(data)
         min_item_count = kwargs.pop("min_item_count", 1)
         data = to_dataframe(data)
 
         if isinstance(data, (list, tuple)):
-            sparse_df = _from_list(data, min_item_count=min_item_count, verbose=verbose)
-            miner = cls(sparse_df, verbose=verbose, **kwargs)
+            encoded = _from_list(data, min_item_count=min_item_count, verbose=verbose)
+            miner = cls(encoded, verbose=verbose, **kwargs)
             miner._orig_df_type = "pandas"
             return miner
 
-        from .._internal._dependencies import import_optional_dependency
-
-        _pd = import_optional_dependency("pandas")
-        _pl, _has_polars = try_import_polars()
-
-        is_polars_df = _has_polars and _pl is not None and isinstance(data, _pl.DataFrame)
-        if not (isinstance(data, _pd.DataFrame) or is_polars_df):
+        pd = import_optional_dependency("pandas")
+        pl, has_polars = try_import_polars()
+        is_pl = has_polars and pl is not None and isinstance(data, pl.DataFrame)
+        if not (isinstance(data, pd.DataFrame) or is_pl):
             raise TypeError(f"Expected a Pandas/Polars/Spark DataFrame or list of lists, got {type(data)}")
 
-        if is_polars_df:
-            data = data.to_pandas()  # type: ignore[union-attr]
-
-        sparse_df = _from_dataframe(
-            data,  # type: ignore[arg-type]
-            transaction_col,
-            item_col,
-            min_item_count=min_item_count,
-            verbose=verbose,
-        )
-        miner = cls(sparse_df, verbose=verbose, **kwargs)
-        miner._orig_df_type = _orig_type
+        pdf = data.to_pandas() if is_pl else data
+        encoded = _from_dataframe(pdf, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose)
+        miner = cls(encoded, verbose=verbose, **kwargs)
+        miner._orig_df_type = orig_type
         return miner
 
     @abstractmethod
@@ -217,7 +191,7 @@ class Miner(BaseModel):
 
         Must be implemented by subclasses.
         """
-        pass
+        raise NotImplementedError
 
     def fit(self, **kwargs: Any) -> Self:
         """Sklearn-compatible alias for ``mine()``. Runs the mining algorithm.
@@ -266,8 +240,7 @@ class Miner(BaseModel):
         """
         from .._internal._dependencies import import_optional_dependency
 
-        _pd = import_optional_dependency("pandas")
-
+        pd = import_optional_dependency("pandas")
         min_support = _validate_min_support(kwargs.pop("min_support", getattr(self, "min_support", 0.5)))
         max_len = _validate_max_len(kwargs.pop("max_len", getattr(self, "max_len", None)))
         use_colnames = kwargs.pop("use_colnames", getattr(self, "use_colnames", True))
@@ -276,10 +249,8 @@ class Miner(BaseModel):
         _reject_unknown_kwargs(f"{type(self).__name__}.mine_grouped", kwargs)
 
         method = _GROUPED_MINER_METHODS.get(type(self).__name__, "fpgrowth")
-
         df = self.data
 
-        # ── Spark path ────────────────────────────────────────────────────────
         if getattr(type(df), "__module__", "").startswith("pyspark"):
             from ..integrations.spark import mine_grouped as _spark_mine_grouped
 
@@ -294,17 +265,13 @@ class Miner(BaseModel):
 
         from ..miners.mine import mine as _mine
 
-        # ── Polars path ───────────────────────────────────────────────────────
-        _pl, is_polars_available = try_import_polars()
-        is_polars = is_polars_available and isinstance(df, _pl.DataFrame)
-
-        if is_polars and _pl is not None:
-            frames: list[Any] = []
+        pl, has_polars = try_import_polars()
+        if has_polars and pl is not None and isinstance(df, pl.DataFrame):
+            parts: list[Any] = []
             for g in list(df[group_col].unique()):
-                g_filter = _pl.col(group_col).is_null() if g is None else (_pl.col(group_col) == g)
-                sub_pd = df.filter(g_filter).drop(group_col).to_pandas()
-                res_pd = _mine(
-                    sub_pd,
+                pred = pl.col(group_col).is_null() if g is None else (pl.col(group_col) == g)
+                res = _mine(
+                    df.filter(pred).drop(group_col).to_pandas(),
                     min_support=min_support,
                     null_values=null_values,
                     max_len=max_len,
@@ -312,28 +279,24 @@ class Miner(BaseModel):
                     use_colnames=use_colnames,
                     verbose=verbose,
                 )
-                if len(res_pd) == 0:
-                    continue
-                res_pd["itemsets"] = res_pd["itemsets"].apply(to_list_if_collection)
-                res_pd.insert(0, group_col, g)
-                frames.append(res_pd)
-
-            if not frames:
-                return _pl.DataFrame(
+                if len(res) > 0:
+                    res["itemsets"] = res["itemsets"].apply(to_list_if_collection)
+                    res.insert(0, group_col, g)
+                    parts.append(res)
+            if not parts:
+                return pl.DataFrame(
                     {
-                        group_col: _pl.Series([], dtype=_pl.Utf8),
-                        "support": _pl.Series([], dtype=_pl.Float64),
-                        "itemsets": _pl.Series([], dtype=_pl.List(_pl.Utf8)),
+                        group_col: pl.Series([], dtype=pl.Utf8),
+                        "support": pl.Series([], dtype=pl.Float64),
+                        "itemsets": pl.Series([], dtype=pl.List(pl.Utf8)),
                     }
                 )
+            return pl.from_pandas(pd.concat(parts, ignore_index=True)[[group_col, "support", "itemsets"]])
 
-            return _pl.from_pandas(_pd.concat(frames, ignore_index=True)[[group_col, "support", "itemsets"]])
-
-        # ── Pandas path ───────────────────────────────────────────────────────
-        if not isinstance(df, _pd.DataFrame):
+        if not isinstance(df, pd.DataFrame):
             raise TypeError(f"mine_grouped requires a Pandas, Polars, or PySpark DataFrame; got {type(df)}")
 
-        frames_pd: list[Any] = []
+        parts_pd: list[Any] = []
         for g, sub in df.groupby(group_col, sort=False):
             res = _mine(
                 sub.drop(columns=[group_col]),
@@ -344,15 +307,12 @@ class Miner(BaseModel):
                 use_colnames=use_colnames,
                 verbose=verbose,
             )
-            if len(res) == 0:
-                continue
-            res.insert(0, group_col, g)  # type: ignore[arg-type]
-            frames_pd.append(res)
-
-        if not frames_pd:
-            return _pd.DataFrame(columns=[group_col, "support", "itemsets"])
-
-        return _pd.concat(frames_pd, ignore_index=True)
+            if len(res) > 0:
+                res.insert(0, group_col, g)
+                parts_pd.append(res)
+        if not parts_pd:
+            return pd.DataFrame(columns=[group_col, "support", "itemsets"])
+        return pd.concat(parts_pd, ignore_index=True)
 
     def fit_grouped(self, group_col: str, **kwargs: Any) -> Any:
         """Sklearn-style alias for :meth:`mine_grouped`. Caches the result.

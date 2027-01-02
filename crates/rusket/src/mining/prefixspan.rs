@@ -1,100 +1,103 @@
-//! Pure-Rust PrefixSpan sequential pattern mining with dense remapping and single-pass projection.
-
 use ahash::AHashMap;
-
-use crate::error::{Error, Result};
-use crate::mining::common::validate_max_len;
-use crate::mining::result::FrequentItemsets;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-/// Single-pass projected database count and next-offset collector.
-fn count_and_project(
-    sequences: &[&[u32]],
-    pdb: &[(usize, usize)],
-    item_counts: &mut [usize],
-    last_seen: &mut [usize],
-    next_pdbs: &mut [Vec<(usize, usize)>],
-    active: &mut Vec<u32>,
-) {
-    active.clear();
-    for &(seq_id, start_idx) in pdb {
-        let seq = sequences[seq_id];
-        for (offset, &item) in seq[start_idx..].iter().enumerate() {
-            let idx = item as usize;
-            if last_seen[idx] != seq_id {
-                last_seen[idx] = seq_id;
-                if item_counts[idx] == 0 {
-                    active.push(item);
+use crate::error::{Error, Result};
+use crate::mining::check_max_len;
+use crate::mining::result::FrequentItemsets;
+
+type SeqPosting = (usize, usize);
+type SeqChild = (u32, usize, Vec<SeqPosting>);
+
+/// Reusable per-worker scratch buffers avoiding O(n_dense) allocations at each recursion level.
+struct WorkerScratch {
+    counts: Vec<usize>,
+    seen_seq: Vec<usize>,
+    slot_of: Vec<usize>,
+    touched: Vec<u32>,
+}
+
+impl WorkerScratch {
+    fn new(n_dense: usize) -> Self {
+        Self {
+            counts: vec![0; n_dense],
+            seen_seq: vec![usize::MAX; n_dense],
+            slot_of: vec![usize::MAX; n_dense],
+            touched: Vec::new(),
+        }
+    }
+
+    fn project(&mut self, seqs: &[&[u32]], pdb: &[SeqPosting], min_count: usize) -> Vec<SeqChild> {
+        self.touched.clear();
+        let mut child_pdbs: Vec<Vec<SeqPosting>> = Vec::new();
+
+        for &(sid, start) in pdb {
+            let seq = seqs[sid];
+            for (rel, &item) in seq[start..].iter().enumerate() {
+                let idx = item as usize;
+                if self.seen_seq[idx] == sid {
+                    continue;
                 }
-                item_counts[idx] += 1;
-                let next_pos = start_idx + offset + 1;
+                self.seen_seq[idx] = sid;
+                let slot = if self.slot_of[idx] == usize::MAX {
+                    let s = child_pdbs.len();
+                    self.slot_of[idx] = s;
+                    self.touched.push(item);
+                    child_pdbs.push(Vec::new());
+                    s
+                } else {
+                    self.slot_of[idx]
+                };
+                self.counts[idx] += 1;
+                let next_pos = start + rel + 1;
                 if next_pos < seq.len() {
-                    next_pdbs[idx].push((seq_id, next_pos));
+                    child_pdbs[slot].push((sid, next_pos));
                 }
             }
         }
+
+        let mut freq = Vec::new();
+        for &item in &self.touched {
+            let idx = item as usize;
+            let cnt = self.counts[idx];
+            let slot = self.slot_of[idx];
+            self.counts[idx] = 0;
+            self.seen_seq[idx] = usize::MAX;
+            self.slot_of[idx] = usize::MAX;
+            if cnt >= min_count {
+                let c_pdb = std::mem::take(&mut child_pdbs[slot]);
+                freq.push((item, cnt, c_pdb));
+            }
+        }
+        freq.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        freq
     }
 }
 
-fn prefixspan_dfs(
-    sequences: &[&[u32]],
+fn expand_prefix(
+    seqs: &[&[u32]],
     pdb: &[(usize, usize)],
     min_count: usize,
     max_len: Option<usize>,
-    n_dense: usize,
-    current_pattern: &mut Vec<u32>,
-    results: &mut Vec<(u64, Vec<u32>)>,
+    scratch: &mut WorkerScratch,
+    pattern: &mut Vec<u32>,
+    out: &mut Vec<(u64, Vec<u32>)>,
 ) {
-    if max_len.is_some_and(|ml| current_pattern.len() >= ml) {
+    if max_len.is_some_and(|ml| pattern.len() >= ml) {
         return;
     }
-
-    let mut item_counts = vec![0usize; n_dense];
-    let mut last_seen = vec![usize::MAX; n_dense];
-    let mut next_pdbs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_dense];
-    let mut active = Vec::new();
-
-    count_and_project(
-        sequences,
-        pdb,
-        &mut item_counts,
-        &mut last_seen,
-        &mut next_pdbs,
-        &mut active,
-    );
-
-    let mut frequent: Vec<(u32, usize)> = active
-        .iter()
-        .copied()
-        .filter_map(|item| {
-            let c = item_counts[item as usize];
-            (c >= min_count).then_some((item, c))
-        })
-        .collect();
-    frequent.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    for (item, support) in frequent {
-        current_pattern.push(item);
-        results.push((support as u64, current_pattern.clone()));
-        let child_pdb = &next_pdbs[item as usize];
-        if !child_pdb.is_empty() && max_len.is_none_or(|ml| current_pattern.len() < ml) {
-            prefixspan_dfs(
-                sequences,
-                child_pdb,
-                min_count,
-                max_len,
-                n_dense,
-                current_pattern,
-                results,
-            );
+    let extensions = scratch.project(seqs, pdb, min_count);
+    for (item, sup, child_pdb) in extensions {
+        pattern.push(item);
+        out.push((sup as u64, pattern.clone()));
+        if !child_pdb.is_empty() && max_len.is_none_or(|ml| pattern.len() < ml) {
+            expand_prefix(seqs, &child_pdb, min_count, max_len, scratch, pattern, out);
         }
-        current_pattern.pop();
+        pattern.pop();
     }
 }
 
-/// PrefixSpan sequential pattern miner.
 #[derive(Debug, Clone)]
 pub struct PrefixSpan {
     min_count: usize,
@@ -108,7 +111,6 @@ impl Default for PrefixSpan {
 }
 
 impl PrefixSpan {
-    /// Create a new [`PrefixSpan`] miner requiring patterns to appear in at least `min_count` sequences.
     pub fn new(min_count: usize) -> Self {
         Self {
             min_count,
@@ -116,97 +118,72 @@ impl PrefixSpan {
         }
     }
 
-    /// Set the minimum absolute sequence count (`>= 1`).
     pub fn min_count(mut self, min_count: usize) -> Self {
         self.min_count = min_count;
         self
     }
 
-    /// Limit the maximum pattern length.
     pub fn max_len(mut self, max_len: Option<usize>) -> Self {
         self.max_len = max_len;
         self
     }
 
-    /// Mine frequent sequential patterns from borrowed sequence slices.
     pub fn mine_slices(&self, sequences: &[&[u32]]) -> Result<FrequentItemsets> {
         if self.min_count == 0 {
             return Err(Error::InvalidParameter("min_count must be at least 1".into()));
         }
-        validate_max_len(self.max_len)?;
+        check_max_len(self.max_len)?;
 
         let n_seqs = sequences.len();
         if n_seqs == 0 {
             return Ok(FrequentItemsets::empty(0));
         }
 
-        // Dense item-ID remapping prevents OOM on sparse external item IDs.
-        let mut dense_of_id: AHashMap<u32, u32> = AHashMap::new();
-        let mut id_of_dense: Vec<u32> = Vec::new();
-        let mut flat_items: Vec<u32> = Vec::new();
-        let mut offsets: Vec<usize> = Vec::with_capacity(n_seqs + 1);
-        offsets.push(0);
+        // Remap arbitrary item IDs to compact 0..n_dense indices.
+        let mut to_dense = AHashMap::new();
+        let mut to_orig = Vec::new();
+        let mut flat = Vec::new();
+        let mut offsets = Vec::with_capacity(n_seqs + 1);
+        offsets.push(0usize);
 
-        for seq in sequences {
-            for &raw in *seq {
-                let next_id = id_of_dense.len() as u32;
-                let dense = *dense_of_id.entry(raw).or_insert_with(|| {
-                    id_of_dense.push(raw);
-                    next_id
+        for &seq in sequences {
+            for &raw in seq {
+                let id = *to_dense.entry(raw).or_insert_with(|| {
+                    let next = to_orig.len() as u32;
+                    to_orig.push(raw);
+                    next
                 });
-                flat_items.push(dense);
+                flat.push(id);
             }
-            offsets.push(flat_items.len());
+            offsets.push(flat.len());
         }
 
-        let n_dense = id_of_dense.len();
+        let n_dense = to_orig.len();
         if n_dense == 0 {
             return Ok(FrequentItemsets::empty(n_seqs as u64));
         }
 
-        let remapped: Vec<&[u32]> = offsets.windows(2).map(|w| &flat_items[w[0]..w[1]]).collect();
-
-        // Single-pass root projection.
-        let mut root_counts = vec![0usize; n_dense];
-        let mut last_seen = vec![usize::MAX; n_dense];
-        let mut root_pdbs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_dense];
-        let mut active = Vec::new();
+        let remapped: Vec<&[u32]> = offsets.windows(2).map(|w| &flat[w[0]..w[1]]).collect();
         let root_pdb: Vec<(usize, usize)> = (0..n_seqs)
             .filter(|&i| !remapped[i].is_empty())
             .map(|i| (i, 0))
             .collect();
 
-        count_and_project(
-            &remapped,
-            &root_pdb,
-            &mut root_counts,
-            &mut last_seen,
-            &mut root_pdbs,
-            &mut active,
-        );
+        let mut root_scratch = WorkerScratch::new(n_dense);
+        let root_exts = root_scratch.project(&remapped, &root_pdb, self.min_count);
 
-        let mut frequent_roots: Vec<(u32, usize)> = active
-            .iter()
-            .copied()
-            .filter_map(|item| {
-                let c = root_counts[item as usize];
-                (c >= self.min_count).then_some((item, c))
-            })
-            .collect();
-        frequent_roots.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let mine_root = |&(item, support): &(u32, usize)| {
+        let mine_root = |(item, sup, child_pdb): &(u32, usize, Vec<(usize, usize)>)| {
             let mut sub = Vec::new();
-            let mut pat = vec![item];
-            sub.push((support as u64, pat.clone()));
-            let child_pdb = &root_pdbs[item as usize];
+            let mut pat = vec![*item];
+            sub.push((*sup as u64, pat.clone()));
             if !child_pdb.is_empty() && self.max_len.is_none_or(|ml| ml > 1) {
-                prefixspan_dfs(
+                let mut scratch = WorkerScratch::new(n_dense);
+                expand_prefix(
                     &remapped,
                     child_pdb,
                     self.min_count,
                     self.max_len,
-                    n_dense,
+                    &mut scratch,
                     &mut pat,
                     &mut sub,
                 );
@@ -215,17 +192,16 @@ impl PrefixSpan {
         };
 
         #[cfg(feature = "parallel")]
-        let pairs: Vec<(u64, Vec<u32>)> = frequent_roots.par_iter().flat_map_iter(mine_root).collect();
+        let pairs: Vec<(u64, Vec<u32>)> = root_exts.par_iter().flat_map_iter(mine_root).collect();
 
         #[cfg(not(feature = "parallel"))]
-        let pairs: Vec<(u64, Vec<u32>)> = frequent_roots.iter().flat_map(mine_root).collect();
+        let pairs: Vec<(u64, Vec<u32>)> = root_exts.iter().flat_map(mine_root).collect();
 
         let mut result = FrequentItemsets::from_pairs(n_seqs as u64, pairs);
-        result.remap_items(&id_of_dense);
+        result.remap_items(&to_orig);
         Ok(result)
     }
 
-    /// Mine frequent sequential patterns from flat CSR slices (`indptr`, `indices`).
     pub fn mine_csr(&self, indptr: &[usize], indices: &[u32]) -> Result<FrequentItemsets> {
         if indptr.is_empty() {
             return Err(Error::InvalidSparseMatrix("indptr must not be empty".into()));
@@ -245,7 +221,7 @@ impl PrefixSpan {
                 )));
             }
         }
-        let sequences: Vec<&[u32]> = indptr.windows(2).map(|w| &indices[w[0]..w[1]]).collect();
-        self.mine_slices(&sequences)
+        let slices: Vec<&[u32]> = indptr.windows(2).map(|w| &indices[w[0]..w[1]]).collect();
+        self.mine_slices(&slices)
     }
 }

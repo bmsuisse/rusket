@@ -364,7 +364,7 @@ def test_lightgcn_external_vs_internal_id_alignment() -> None:
     assert {int(i) for i in ext_ids}.issubset({100, 101, 102, 103, 104})
     assert len(ext_ids) == 5
 
-    user_map: dict[Any, int] = cast(dict[Any, int], model._user_map)
+    user_map: dict[Any, int] = model._user_map
     internal_u = user_map["u10"]
     internal_cands = [model._item_map[int(it)] for it in ext_ids]
     cand_scores = model.score_candidates(internal_u, internal_cands)

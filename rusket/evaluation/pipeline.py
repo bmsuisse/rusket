@@ -35,35 +35,35 @@ if TYPE_CHECKING:
     import numpy as np
     import pandas as pd
 
+_MERGE_CODES = {"max": 0, "sum": 1, "mean": 2, "rrf": 3}
+_RULE_BOOST = 1_000_000.0
 
-def _safe_getattr(obj: Any, name: str, default: Any = None) -> Any:
-    """Return ``getattr(obj, name, default)``, catching property errors."""
+
+def _try_getattr(obj: Any, attr: str, default: Any = None) -> Any:
     try:
-        return getattr(obj, name, default)
+        return getattr(obj, attr, default)
     except (AttributeError, NotImplementedError, ValueError, RuntimeError):
         return default
 
 
-def _as_valid_int(val: Any, upper: int | None = None) -> int | None:
-    """Convert a non-bool integer-valued scalar to ``int`` within ``[0, upper)``."""
+def _parse_nonneg_int(val: Any, upper: int | None = None) -> int | None:
     import numpy as np
 
     if isinstance(val, bool):
         return None
     if isinstance(val, (int, np.integer)):
-        ival = int(val)
+        iv = int(val)
     elif isinstance(val, (float, np.floating)):
-        fval = float(val)
-        if not math.isfinite(fval) or fval != int(fval):
+        fv = float(val)
+        if not math.isfinite(fv) or fv != int(fv):
             return None
-        ival = int(fval)
+        iv = int(fv)
     else:
         return None
-    return ival if (ival >= 0 and (upper is None or ival < upper)) else None
+    return iv if (iv >= 0 and (upper is None or iv < upper)) else None
 
 
-def _get_factor_arrays(model: Any) -> tuple[np.ndarray, np.ndarray] | None:
-    """Safely extract 2D ``(user_factors, item_factors)`` numpy arrays if available."""
+def _extract_factors(model: Any) -> tuple[np.ndarray, np.ndarray] | None:
     import numpy as np
 
     try:
@@ -72,77 +72,82 @@ def _get_factor_arrays(model: Any) -> tuple[np.ndarray, np.ndarray] | None:
         return None
     if not (isinstance(uf, np.ndarray) and isinstance(itf, np.ndarray)):
         return None
-    return (uf, itf) if (uf.ndim == 2 and itf.ndim == 2 and uf.shape[1] == itf.shape[1]) else None
+    if uf.ndim != 2 or itf.ndim != 2 or uf.shape[1] != itf.shape[1]:
+        return None
+    return uf, itf
 
 
-def _extract_biases(model: Any, n_users: int, n_items: int) -> tuple[float, np.ndarray | None, np.ndarray | None]:
-    """Extract ``(global_bias, user_biases, item_biases)`` from a model."""
+def _extract_model_biases(
+    model: Any,
+    n_users: int,
+    n_items: int,
+) -> tuple[float, np.ndarray | None, np.ndarray | None]:
     import numpy as np
 
-    gb_raw = None
+    gb = 0.0
     for attr in ("global_bias", "global_mean", "_global_bias", "_global_mean"):
-        gb_raw = _safe_getattr(model, attr, None)
-        if gb_raw is not None:
+        raw = _try_getattr(model, attr)
+        if raw is not None:
+            gb = float(raw)
             break
-    vecs: list[np.ndarray | None] = []
-    for pub, priv, expected in (("user_biases", "_user_biases", n_users), ("item_biases", "_item_biases", n_items)):
-        raw = _safe_getattr(model, pub, None)
+
+    def _bias_vec(pub: str, priv: str, expected: int) -> np.ndarray | None:
+        raw = _try_getattr(model, pub)
         if raw is None:
-            raw = _safe_getattr(model, priv, None)
+            raw = _try_getattr(model, priv)
         if raw is None:
-            vecs.append(None)
-            continue
+            return None
         arr = np.asarray(raw, dtype=np.float64)
         if arr.ndim != 1 or arr.shape[0] != expected:
             raise ValueError(f"{type(model).__name__} {pub} shape {arr.shape} != expected ({expected},).")
-        vecs.append(arr)
-    return (float(gb_raw) if gb_raw is not None else 0.0), vecs[0], vecs[1]
+        return arr
+
+    return gb, _bias_vec("user_biases", "_user_biases", n_users), _bias_vec("item_biases", "_item_biases", n_items)
 
 
-def _score_from_factors(
+def _dot_score_candidates(
     model: Any,
-    user_id: int | Any,
+    user_id: Any,
     cids: np.ndarray,
     fill_value: float,
 ) -> np.ndarray | None:
-    """Score ``cids`` using factor arrays and biases; ``None`` if unavailable."""
     import numpy as np
 
-    factors = _get_factor_arrays(model)
+    factors = _extract_factors(model)
     if factors is None:
         return None
-    user_factors, item_factors = factors
-    n_users, n_items = int(user_factors.shape[0]), int(item_factors.shape[0])
-    uid = _as_valid_int(user_id, n_users)
+    uf, itf = factors
+    n_users, n_items = int(uf.shape[0]), int(itf.shape[0])
+    uid = _parse_nonneg_int(user_id, n_users)
     if uid is None:
         return None
-    out = np.full(len(cids), fill_value, dtype=np.float64)
-    valid_mask = (cids >= 0) & (cids < n_items)
-    valid_ids = cids[valid_mask]
-    if len(valid_ids) == 0:
-        return out
-    global_bias, user_biases, item_biases = _extract_biases(model, n_users, n_items)
-    scored = np.asarray(item_factors[valid_ids], dtype=np.float64) @ np.asarray(user_factors[uid], dtype=np.float64)
-    scored = scored + global_bias
-    if user_biases is not None:
-        scored = scored + float(user_biases[uid])
-    if item_biases is not None:
-        scored = scored + np.asarray(item_biases[valid_ids], dtype=np.float64)
-    out[valid_mask] = scored
-    return out
+
+    scores = np.full(len(cids), fill_value, dtype=np.float64)
+    in_bounds = (cids >= 0) & (cids < n_items)
+    valid = cids[in_bounds]
+    if len(valid) == 0:
+        return scores
+
+    gb, ub, ib = _extract_model_biases(model, n_users, n_items)
+    vals = np.asarray(itf[valid], dtype=np.float64) @ np.asarray(uf[uid], dtype=np.float64) + gb
+    if ub is not None:
+        vals = vals + float(ub[uid])
+    if ib is not None:
+        vals = vals + ib[valid]
+    scores[in_bounds] = vals
+    return scores
 
 
-def _get_model_n_items(model: Any) -> int | None:
-    """Return a model's item count when available, without raising on properties."""
-    fitted = bool(_safe_getattr(model, "fitted", False))
+def _model_item_count(model: Any) -> int | None:
+    fitted = bool(_try_getattr(model, "fitted", False))
     for attr in ("_n_items", "n_items"):
-        n = _as_valid_int(_safe_getattr(model, attr, None))
+        n = _parse_nonneg_int(_try_getattr(model, attr))
         if n is not None and (n > 0 or fitted):
             return n
-    factors = _get_factor_arrays(model)
+    factors = _extract_factors(model)
     if factors is not None:
         return int(factors[1].shape[0])
-    labels = _safe_getattr(model, "_item_labels", None)
+    labels = _try_getattr(model, "_item_labels")
     if labels is not None:
         try:
             length = len(labels)
@@ -153,36 +158,30 @@ def _get_model_n_items(model: Any) -> int | None:
     return None
 
 
-def _get_model_item_labels(model: Any) -> list[Any] | None:
-    """Return a model's ``_item_labels`` as a list when available."""
-    labels = _safe_getattr(model, "_item_labels", None)
-    return None if labels is None else list(labels)
-
-
-def _top_n_deterministic(ids: np.ndarray, scores: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
-    """Filter non-finite scores and select top-``n`` by score desc, item ID asc."""
+def _select_top_n(ids: np.ndarray, scores: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     import numpy as np
 
-    id_arr, sc_arr = np.asarray(ids, dtype=np.int64), np.asarray(scores, dtype=np.float64)
+    id_arr = np.asarray(ids, dtype=np.int64)
+    sc_arr = np.asarray(scores, dtype=np.float64)
     if n <= 0 or len(id_arr) == 0:
         return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
-    mask = np.isfinite(sc_arr)
-    if not np.all(mask):
-        id_arr, sc_arr = id_arr[mask], sc_arr[mask]
+    finite = np.isfinite(sc_arr)
+    if not np.all(finite):
+        id_arr, sc_arr = id_arr[finite], sc_arr[finite]
     if len(id_arr) == 0:
         return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
     order = np.lexsort((id_arr, -sc_arr))[:n]
     return id_arr[order], sc_arr[order]
 
 
-def _normalize_retrievers(
+def _parse_retrievers(
     retrieve: Any | Mapping[str, Any] | Sequence[tuple[str, Any]] | Sequence[Any] | None,
 ) -> tuple[tuple[str, ...], list[Any]]:
-    """Normalize retriever input into unique ``(names, models)``."""
     if retrieve is None:
         raise ValueError("At least one retriever model is required.")
     if isinstance(retrieve, (str, bytes)):
         raise TypeError("retrieve must be a model, mapping, or sequence of models, not str/bytes.")
+
     if isinstance(retrieve, Mapping):
         if not retrieve:
             raise ValueError("At least one retriever model is required.")
@@ -190,11 +189,12 @@ def _normalize_retrievers(
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"Retriever name must be a non-empty string, got {name!r}.")
         return tuple(retrieve.keys()), list(retrieve.values())
+
     if isinstance(retrieve, Sequence):
         if not retrieve:
             raise ValueError("At least one retriever model is required.")
-        is_pair = [isinstance(el, tuple) and len(el) == 2 and isinstance(el[0], str) for el in retrieve]
-        if all(is_pair):
+        pair_flags = [isinstance(el, tuple) and len(el) == 2 and isinstance(el[0], str) for el in retrieve]
+        if all(pair_flags):
             names: list[str] = []
             models: list[Any] = []
             seen: set[str] = set()
@@ -207,145 +207,144 @@ def _normalize_retrievers(
                 names.append(name)
                 models.append(model)
             return tuple(names), models
-        if any(is_pair):
+        if any(pair_flags):
             raise ValueError("Mixed named (str, model) pairs and unnamed retrievers are not supported.")
+
         models = list(retrieve)
         bases = [type(m).__name__.lower() or "retriever" for m in models]
-        counts, next_idx, used, names = Counter(bases), defaultdict(int), set(), []
+        freq = Counter(bases)
+        next_num: dict[str, int] = defaultdict(int)
+        used: set[str] = set()
+        out_names: list[str] = []
         for base in bases:
-            if counts[base] == 1 and base not in used:
-                candidate = base
+            if freq[base] == 1 and base not in used:
+                label = base
             else:
-                idx = next_idx[base]
-                while (candidate := f"{base}_{idx}") in used:
+                idx = next_num[base]
+                while (label := f"{base}_{idx}") in used:
                     idx += 1
-                next_idx[base] = idx + 1
-            used.add(candidate)
-            names.append(candidate)
-        return tuple(names), models
+                next_num[base] = idx + 1
+            used.add(label)
+            out_names.append(label)
+        return tuple(out_names), models
+
     return (type(retrieve).__name__.lower() or "retriever",), [retrieve]
 
 
-def _validate_item_id_array(values: Any, name: str, n_items: int | None) -> np.ndarray:
-    """Validate a 1D collection of non-negative integer item IDs."""
+def _validate_id_list(values: Any, label: str, n_items: int | None) -> np.ndarray:
     import numpy as np
 
     if isinstance(values, (str, bytes)):
-        raise ValueError(f"{name} must be a 1D sequence of non-negative integers, not str/bytes.")
+        raise ValueError(f"{label} must be a 1D sequence of non-negative integers, not str/bytes.")
     arr = np.asarray(values, dtype=object)
     if arr.ndim != 1:
-        raise ValueError(f"{name} must be 1D, got shape {arr.shape}.")
+        raise ValueError(f"{label} must be 1D, got shape {arr.shape}.")
+    checked: list[int] = []
+    bound_text = f" and < {n_items}" if n_items is not None else ""
+    for item in arr.tolist():
+        parsed = _parse_nonneg_int(item, n_items)
+        if parsed is None:
+            raise ValueError(f"Invalid item ID {item!r} in {label}; expected integer >= 0{bound_text}.")
+        checked.append(parsed)
+    return np.asarray(checked, dtype=np.int64)
 
-    validated: list[int] = []
-    for raw in arr.tolist():
-        item_id = _as_valid_int(raw, n_items)
-        if item_id is None:
-            bound_msg = f" and < {n_items}" if n_items is not None else ""
-            raise ValueError(f"Invalid item ID {raw!r} in {name}; expected integer >= 0{bound_msg}.")
-        validated.append(item_id)
-    return np.asarray(validated, dtype=np.int64)
 
-
-def _get_seen_items(model: Any, user_id: Any) -> set[int]:
-    """Return seen item indices from CSR fit arrays when available."""
-    indptr, indices = _safe_getattr(model, "_fit_indptr", None), _safe_getattr(model, "_fit_indices", None)
+def _user_seen_items(model: Any, user_id: Any) -> set[int]:
+    indptr = _try_getattr(model, "_fit_indptr")
+    indices = _try_getattr(model, "_fit_indices")
     if indptr is None or indices is None:
         return set()
     try:
-        uid = _as_valid_int(user_id, len(indptr) - 1)
+        uid = _parse_nonneg_int(user_id, len(indptr) - 1)
     except TypeError:
         return set()
     if uid is None:
         return set()
-    start, end = int(indptr[uid]), int(indptr[uid + 1])
-    return set() if (start < 0 or end < start) else {int(i) for i in indices[start:end]}
+    lo, hi = int(indptr[uid]), int(indptr[uid + 1])
+    return set() if (lo < 0 or hi < lo) else {int(i) for i in indices[lo:hi]}
 
 
-def _score_candidates_for_model(model: Any, user_id: int | Any, candidate_ids: np.ndarray) -> np.ndarray:
-    """Score explicit ``candidate_ids`` with ``model``, preferring ``score_candidates``."""
+def _score_model_candidates(model: Any, user_id: Any, cids: np.ndarray) -> np.ndarray:
     import numpy as np
 
-    cids = np.asarray(candidate_ids, dtype=np.int64)
-    if len(cids) == 0:
+    ids = np.asarray(cids, dtype=np.int64)
+    if len(ids) == 0:
         return np.array([], dtype=np.float64)
 
-    score_fn = _safe_getattr(model, "score_candidates", None)
-    if callable(score_fn):
-        scores = np.asarray(score_fn(user_id, cids), dtype=np.float64)
-        if scores.shape != (len(cids),):
+    scorer = _try_getattr(model, "score_candidates")
+    if callable(scorer):
+        out = np.asarray(scorer(user_id, ids), dtype=np.float64)
+        if out.shape != (len(ids),):
             raise ValueError(
-                f"{type(model).__name__}.score_candidates returned shape {scores.shape}, expected ({len(cids)},)."
+                f"{type(model).__name__}.score_candidates returned shape {out.shape}, expected ({len(ids)},)."
             )
-        return scores
+        return out
 
-    scored = _score_from_factors(model, user_id, cids, fill_value=float("nan"))
-    if scored is not None:
-        return scored
+    dot_scores = _dot_score_candidates(model, user_id, ids, fill_value=float("nan"))
+    if dot_scores is not None:
+        return dot_scores
 
-    n_all = _get_model_n_items(model)
+    n_all = _model_item_count(model)
     if n_all is not None and n_all > 0:
         try:
-            ids, sc = model.recommend_items(user_id=user_id, n=n_all, exclude_seen=False)
-            score_map = {int(i): float(s) for i, s in zip(ids, sc, strict=False)}
-            return np.asarray([score_map.get(int(cid), np.nan) for cid in cids], dtype=np.float64)
+            rec_ids, rec_scores = model.recommend_items(user_id=user_id, n=n_all, exclude_seen=False)
+            lookup = {int(i): float(s) for i, s in zip(rec_ids, rec_scores, strict=False)}
+            return np.asarray([lookup.get(int(cid), np.nan) for cid in ids], dtype=np.float64)
         except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
             pass
 
-    return np.full(len(cids), np.nan, dtype=np.float64)
+    return np.full(len(ids), np.nan, dtype=np.float64)
 
 
-def _retrieve_candidates(
+def _fetch_retriever_candidates(
     model: Any,
-    user_id: int | Any,
+    user_id: Any,
     n_candidates: int,
     exclude_seen: bool,
     active_ids: np.ndarray | None,
 ) -> tuple[list[int], list[float]]:
-    """Retrieve top-``n_candidates`` from one model, honoring ``active_items``."""
     import numpy as np
 
     if n_candidates <= 0:
         return [], []
-
     if active_ids is None:
-        ids, scores = model.recommend_items(user_id=user_id, n=n_candidates, exclude_seen=exclude_seen)
-        return [int(i) for i in ids], [float(s) for s in scores]
-
+        ids, sc = model.recommend_items(user_id=user_id, n=n_candidates, exclude_seen=exclude_seen)
+        return [int(i) for i in ids], [float(s) for s in sc]
     if len(active_ids) == 0:
         return [], []
 
     active_list = active_ids.tolist()
     try:
-        ids, scores = model.recommend_items(
+        ids, sc = model.recommend_items(
             user_id=user_id,
             n=n_candidates,
             exclude_seen=exclude_seen,
             active_items=active_list,
         )
-        return [int(i) for i in ids], [float(s) for s in scores]
+        return [int(i) for i in ids], [float(s) for s in sc]
     except TypeError:
         pass
 
     eligible = active_ids
     if exclude_seen:
-        seen = _get_seen_items(model, user_id)
+        seen = _user_seen_items(model, user_id)
         if seen:
             eligible = np.asarray([int(i) for i in eligible if int(i) not in seen], dtype=np.int64)
     if len(eligible) == 0:
         return [], []
 
-    scored = _score_candidates_for_model(model, user_id, eligible)
+    scored = _score_model_candidates(model, user_id, eligible)
     if np.all(np.isnan(scored)):
-        active_set = set(active_list)
-        n_all = _get_model_n_items(model)
-        ask_n = max(n_candidates, n_all) if n_all is not None else n_candidates
-        ids, scores = model.recommend_items(user_id=user_id, n=ask_n, exclude_seen=exclude_seen)
-        f_ids = [int(i) for i in ids if int(i) in active_set]
-        f_scores = [float(s) for i, s in zip(ids, scores, strict=False) if int(i) in active_set]
-        top_i, top_s = _top_n_deterministic(np.asarray(f_ids), np.asarray(f_scores), n_candidates)
+        allowed = set(active_list)
+        n_all = _model_item_count(model)
+        req_n = max(n_candidates, n_all) if n_all is not None else n_candidates
+        ids, sc = model.recommend_items(user_id=user_id, n=req_n, exclude_seen=exclude_seen)
+        kept_ids = [int(i) for i in ids if int(i) in allowed]
+        kept_sc = [float(s) for i, s in zip(ids, sc, strict=False) if int(i) in allowed]
+        top_i, top_s = _select_top_n(np.asarray(kept_ids), np.asarray(kept_sc), n_candidates)
         return top_i.tolist(), top_s.tolist()
 
-    top_i, top_s = _top_n_deterministic(eligible, scored, n_candidates)
+    top_i, top_s = _select_top_n(eligible, scored, n_candidates)
     return top_i.tolist(), top_s.tolist()
 
 
@@ -402,56 +401,51 @@ class Pipeline:
         filter: Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None = None,
         merge_strategy: Literal["max", "mean", "sum", "rrf"] = "max",
     ) -> None:
-        self.retriever_names: tuple[str, ...]
-        self.retrievers: list[Any]
-        self.retriever_names, self.retrievers = _normalize_retrievers(retrieve)
+        self.retriever_names, self.retrievers = _parse_retrievers(retrieve)
         self.reranker: Any | None = rerank
         self.rules: list[Any] = (
             list(rules) if isinstance(rules, (list, tuple)) else ([rules] if rules is not None else [])
         )
-        self.filter_fn: Callable[[list[Any], list[float]], tuple[list[Any], list[float]]] | None = filter
+        self.filter_fn = filter
         self.merge_strategy: str = merge_strategy
-        self._validate_item_alignment()
+        self._check_stage_alignment()
 
-    def _validate_item_alignment(self) -> None:
-        """Validate matching ``n_items`` and ``_item_labels`` across all stages."""
-        models = list(zip(self.retriever_names, self.retrievers, strict=True))
+    def _check_stage_alignment(self) -> None:
+        stages = list(zip(self.retriever_names, self.retrievers, strict=True))
         if self.reranker is not None:
-            models.append(("reranker", self.reranker))
-        ref_n_name = ref_lbl_name = None
-        ref_n_items: int | None = None
-        ref_labels: list[Any] | None = None
-        for label, model in models:
-            n_items = _get_model_n_items(model)
+            stages.append(("reranker", self.reranker))
+
+        ref_n: tuple[str, int] | None = None
+        ref_lbl: tuple[str, list[Any]] | None = None
+        for name, model in stages:
+            n_items = _model_item_count(model)
             if n_items is not None:
-                if ref_n_items is None:
-                    ref_n_name, ref_n_items = label, n_items
-                elif n_items != ref_n_items:
+                if ref_n is None:
+                    ref_n = (name, n_items)
+                elif n_items != ref_n[1]:
                     raise ValueError(
-                        f"Item ID alignment mismatch: '{label}' has n_items={n_items}, "
-                        f"expected {ref_n_items} (from '{ref_n_name}')."
+                        f"Item ID alignment mismatch: '{name}' has n_items={n_items}, "
+                        f"expected {ref_n[1]} (from '{ref_n[0]}')."
                     )
-            item_labels = _get_model_item_labels(model)
-            if item_labels is not None:
-                if ref_labels is None:
-                    ref_lbl_name, ref_labels = label, item_labels
-                elif len(item_labels) != len(ref_labels) or item_labels != ref_labels:
+            raw_labels = _try_getattr(model, "_item_labels")
+            if raw_labels is not None:
+                labels = list(raw_labels)
+                if ref_lbl is None:
+                    ref_lbl = (name, labels)
+                elif labels != ref_lbl[1]:
                     raise ValueError(
-                        f"Item ID alignment mismatch: '{label}' _item_labels do not match "
-                        f"'{ref_lbl_name}' _item_labels order/contents."
+                        f"Item ID alignment mismatch: '{name}' _item_labels do not match "
+                        f"'{ref_lbl[0]}' _item_labels order/contents."
                     )
 
     def __repr__(self) -> str:
-        retriever_desc = [
-            f"{name}:{type(r).__name__}" for name, r in zip(self.retriever_names, self.retrievers, strict=True)
-        ]
-        reranker_name = type(self.reranker).__name__ if self.reranker else "None"
-        rules_name = [type(r).__name__ for r in self.rules] if self.rules else "None"
-        filter_name = "custom" if self.filter_fn else "None"
+        ret_str = [f"{name}:{type(m).__name__}" for name, m in zip(self.retriever_names, self.retrievers, strict=True)]
+        rr_str = type(self.reranker).__name__ if self.reranker else "None"
+        rules_str = [type(r).__name__ for r in self.rules] if self.rules else "None"
+        filt_str = "custom" if self.filter_fn else "None"
         return (
-            f"Pipeline(retrieve={retriever_desc}, "
-            f"rerank={reranker_name}, rules={rules_name}, filter={filter_name}, "
-            f"merge={self.merge_strategy})"
+            f"Pipeline(retrieve={ret_str}, rerank={rr_str}, rules={rules_str}, "
+            f"filter={filt_str}, merge={self.merge_strategy})"
         )
 
     def recommend(
@@ -482,35 +476,25 @@ class Pipeline:
         """
         import numpy as np
 
-        k = retrieve_k or n * 10
-
-        # ── Stage 1: Retrieve ──────────────────────────────────────────────
-        merged = self._retrieve(user_id, k, exclude_seen)
-
-        if not merged:
+        pool = self._retrieve_user(user_id, retrieve_k or n * 10, exclude_seen)
+        if not pool:
             return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
 
-        candidate_ids = np.array(list(merged.keys()), dtype=np.int64)
-        candidate_scores = np.array(list(merged.values()), dtype=np.float64)
+        cand_ids = np.array(list(pool.keys()), dtype=np.int64)
+        cand_scores = np.array(list(pool.values()), dtype=np.float64)
 
-        # ── Stage 2: Rerank ────────────────────────────────────────────────
         if self.reranker is not None:
-            candidate_scores = self._rerank_for_user(user_id, candidate_ids, candidate_scores)
-
-        # ── Stage 3: Rules ─────────────────────────────────────────────────
+            cand_scores = self._rerank_user(user_id, cand_ids, cand_scores)
         if self.rules:
-            candidate_ids, candidate_scores = self._inject_rules(
-                user_id, candidate_ids, candidate_scores, n, exclude_seen
-            )
-
-        # ── Stage 4: Filter ────────────────────────────────────────────────
+            cand_ids, cand_scores = self._apply_rules(user_id, cand_ids, cand_scores, n, exclude_seen)
         if self.filter_fn is not None:
-            candidate_ids, candidate_scores = self._filter(candidate_ids, candidate_scores)
-            if len(candidate_ids) == 0:
+            f_ids, f_sc = self.filter_fn(cand_ids.tolist(), [float(s) for s in cand_scores])
+            cand_ids = np.array(f_ids, dtype=np.int64)
+            cand_scores = np.array(f_sc, dtype=np.float64)
+            if len(cand_ids) == 0:
                 return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
 
-        # ── Final: deterministic finite-filtered sort and top-N ───────────
-        return _top_n_deterministic(candidate_ids, candidate_scores, n)
+        return _select_top_n(cand_ids, cand_scores, n)
 
     def candidate_features(
         self,
@@ -562,13 +546,13 @@ class Pipeline:
 
         from .._internal._dependencies import import_optional_dependency
 
-        pd = import_optional_dependency("pandas")
+        pd_mod = import_optional_dependency("pandas")
 
         if isinstance(rrf_k, bool) or not math.isfinite(float(rrf_k)) or float(rrf_k) < 0.0:
             raise ValueError(f"rrf_k must be finite and >= 0.0, got {rrf_k!r}.")
-        rrf_k_f = float(rrf_k)
+        rrf_k_val = float(rrf_k)
 
-        n_cands = _as_valid_int(n_candidates)
+        n_cands = _parse_nonneg_int(n_candidates)
         if n_cands is None:
             raise ValueError(f"n_candidates must be a non-negative integer, got {n_candidates!r}.")
 
@@ -576,76 +560,68 @@ class Pipeline:
             if name == "rrf" or (self.reranker is not None and name == "reranker"):
                 raise ValueError(f"Retriever name {name!r} collides with a reserved candidate_features column.")
 
-        n_items: int | None = None
-        for model in (*self.retrievers, *((self.reranker,) if self.reranker is not None else ())):
-            n_items = _get_model_n_items(model)
-            if n_items is not None:
-                break
+        all_stages = (*self.retrievers, *((self.reranker,) if self.reranker is not None else ()))
+        n_items = next((n for m in all_stages if (n := _model_item_count(m)) is not None), None)
 
-        active_ids: np.ndarray | None = None
-        if active_items is not None:
-            active_ids = np.unique(_validate_item_id_array(active_items, "active_items", n_items))
+        active_arr = (
+            None if active_items is None else np.unique(_validate_id_list(active_items, "active_items", n_items))
+        )
 
-        # Gather per-retriever ranked lists for rank/RRF features (and union when needed).
-        per_ret_ranks: list[dict[int, int]] = []
+        rank_maps: list[dict[int, int]] = []
         union_ids: set[int] = set()
         for model in self.retrievers:
-            ret_ids, _ret_scores = _retrieve_candidates(model, user_id, n_cands, exclude_seen, active_ids)
-            rank_map: dict[int, int] = {}
+            ret_ids, _ = _fetch_retriever_candidates(model, user_id, n_cands, exclude_seen, active_arr)
+            rmap: dict[int, int] = {}
             for rank, item_id in enumerate(ret_ids, start=1):
-                if item_id not in rank_map:
-                    rank_map[item_id] = rank
-            per_ret_ranks.append(rank_map)
+                rmap.setdefault(item_id, rank)
+            rank_maps.append(rmap)
             if candidate_ids is None:
-                union_ids.update(rank_map.keys())
+                union_ids.update(rmap.keys())
 
-        if candidate_ids is None:
-            cids = np.asarray(sorted(union_ids), dtype=np.int64)
-        else:
-            cids = np.unique(_validate_item_id_array(candidate_ids, "candidate_ids", n_items))
+        cids = (
+            np.asarray(sorted(union_ids), dtype=np.int64)
+            if candidate_ids is None
+            else np.unique(_validate_id_list(candidate_ids, "candidate_ids", n_items))
+        )
 
-        columns: list[str] = ["item_id"]
+        cols = ["item_id"]
         for name in self.retriever_names:
-            columns.extend((f"{name}_score", f"{name}_rank", f"{name}_rrf"))
-        columns.append("rrf_score")
+            cols.extend((f"{name}_score", f"{name}_rank", f"{name}_rrf"))
+        cols.append("rrf_score")
         if self.reranker is not None:
-            columns.append("reranker_score")
+            cols.append("reranker_score")
 
         if len(cids) == 0:
-            empty_data: dict[str, Any] = {
-                col: pd.Series([], dtype="int64" if col == "item_id" else "float64") for col in columns
-            }
-            return pd.DataFrame(empty_data, columns=columns)
-
-        data: dict[str, np.ndarray] = {"item_id": cids}
-        rrf_total = np.zeros(len(cids), dtype=np.float64)
-        cids_list = cids.tolist()
-
-        for name, model, rank_map in zip(self.retriever_names, self.retrievers, per_ret_ranks, strict=True):
-            scores = _score_candidates_for_model(model, user_id, cids)
-            ranks = np.asarray(
-                [float(rank_map[cid]) if cid in rank_map else np.nan for cid in cids_list], dtype=np.float64
+            return pd_mod.DataFrame(
+                {c: pd_mod.Series([], dtype="int64" if c == "item_id" else "float64") for c in cols},
+                columns=cols,
             )
-            rrfs = np.asarray(
-                [1.0 / (rrf_k_f + rank_map[cid]) if cid in rank_map else 0.0 for cid in cids_list],
-                dtype=np.float64,
-            )
-            data[f"{name}_score"] = scores
-            data[f"{name}_rank"] = ranks
-            data[f"{name}_rrf"] = rrfs
-            rrf_total = rrf_total + rrfs
 
-        data["rrf_score"] = rrf_total
-        sort_col = "rrf_score"
+        table: dict[str, np.ndarray] = {"item_id": cids}
+        rrf_sum = np.zeros(len(cids), dtype=np.float64)
+        cid_list = cids.tolist()
+
+        for name, model, rmap in zip(self.retriever_names, self.retrievers, rank_maps, strict=True):
+            table[f"{name}_score"] = _score_model_candidates(model, user_id, cids)
+            table[f"{name}_rank"] = np.asarray(
+                [float(rmap[c]) if c in rmap else np.nan for c in cid_list], dtype=np.float64
+            )
+            rrf_col = np.asarray(
+                [1.0 / (rrf_k_val + rmap[c]) if c in rmap else 0.0 for c in cid_list], dtype=np.float64
+            )
+            table[f"{name}_rrf"] = rrf_col
+            rrf_sum = rrf_sum + rrf_col
+
+        table["rrf_score"] = rrf_sum
+        primary = "rrf_score"
         if self.reranker is not None:
-            data["reranker_score"] = _score_candidates_for_model(self.reranker, user_id, cids)
-            sort_col = "reranker_score"
+            table["reranker_score"] = _score_model_candidates(self.reranker, user_id, cids)
+            primary = "reranker_score"
 
-        sort_vals = data[sort_col]
-        sort_key = np.where(np.isfinite(sort_vals), -sort_vals, np.inf)
+        key_vals = table[primary]
+        sort_key = np.where(np.isfinite(key_vals), -key_vals, np.inf)
         order = np.lexsort((cids, sort_key))
-        sorted_data = {col: data[col][order] for col in columns}
-        return pd.DataFrame(sorted_data, columns=columns)
+        return pd_mod.DataFrame({c: table[c][order] for c in cols}, columns=cols)
 
     def recommend_batch(
         self,
@@ -681,35 +657,27 @@ class Pipeline:
         """
         if user_ids is None:
             first = self.retrievers[0]
-            n_users = _safe_getattr(first, "_n_users", None)
+            n_users = _try_getattr(first, "_n_users")
             if n_users is None:
-                uf = _safe_getattr(first, "user_factors", None)
+                uf = _try_getattr(first, "user_factors")
                 if uf is not None:
-                    n_users = uf.shape[0]  # type: ignore[union-attr]
+                    n_users = uf.shape[0]
             if n_users is None:
                 raise ValueError("Cannot infer user_ids — pass them explicitly.")
-            user_ids = list(range(n_users))
+            uid_list: list[Any] = list(range(n_users))
+        else:
+            uid_list = list(user_ids)
 
         k = retrieve_k or n * 10
+        fast = self._try_rust_batch(uid_list, n, k, exclude_seen)
+        if fast is not None:
+            return self._format_batch(fast, format)
 
-        # ── Try Rust fast path ─────────────────────────────────────────────
-        result = self._try_rust_batch(list(user_ids), n, k, exclude_seen)
-        if result is not None:
-            return self._format_batch_result(result, format)
-
-        # ── Python fallback ────────────────────────────────────────────────
-        records: list[dict[str, Any]] = []
-        for uid in user_ids:
-            ids, scores = self.recommend(uid, n=n, exclude_seen=exclude_seen, retrieve_k=retrieve_k)
-            records.append(
-                {
-                    "user_id": uid,
-                    "item_ids": ids.tolist(),
-                    "scores": scores.tolist(),
-                }
-            )
-
-        return self._format_batch_result(records, format)
+        rows: list[dict[str, Any]] = []
+        for uid in uid_list:
+            ids, sc = self.recommend(uid, n=n, exclude_seen=exclude_seen, retrieve_k=retrieve_k)
+            rows.append({"user_id": uid, "item_ids": ids.tolist(), "scores": sc.tolist()})
+        return self._format_batch(rows, format)
 
     def _try_rust_batch(
         self,
@@ -724,13 +692,20 @@ class Pipeline:
         """
         import numpy as np
 
-        # All models must expose user_factors/item_factors numpy arrays
+        if self.merge_strategy not in _MERGE_CODES:
+            return None
         try:
-            retriever_uf, retriever_if, n_items_list, k_factors_list = [], [], [], []
-            retriever_gb, retriever_ub, retriever_ib = [], [], []
+            ret_uf: list[np.ndarray] = []
+            ret_if: list[np.ndarray] = []
+            ret_n_items: list[int] = []
+            ret_k: list[int] = []
+            ret_gb: list[float] = []
+            ret_ub: list[np.ndarray | None] = []
+            ret_ib: list[np.ndarray | None] = []
             n_users: int | None = None
+
             for model in self.retrievers:
-                factors = _get_factor_arrays(model)
+                factors = _extract_factors(model)
                 if factors is None:
                     return None
                 uf, itf = factors
@@ -738,245 +713,210 @@ class Pipeline:
                     n_users = int(uf.shape[0])
                 elif uf.shape[0] != n_users:
                     return None
-                n_items_i, k_i = int(itf.shape[0]), int(itf.shape[1])
-                gb, ub, ib = _extract_biases(model, n_users, n_items_i)
-                retriever_uf.append(np.ascontiguousarray(uf, dtype=np.float32))
-                retriever_if.append(np.ascontiguousarray(itf, dtype=np.float32))
-                n_items_list.append(n_items_i)
-                k_factors_list.append(k_i)
-                retriever_gb.append(float(gb))
-                retriever_ub.append(None if ub is None else np.ascontiguousarray(ub, dtype=np.float32))
-                retriever_ib.append(None if ib is None else np.ascontiguousarray(ib, dtype=np.float32))
+                ni, kf = int(itf.shape[0]), int(itf.shape[1])
+                gb, ub, ib = _extract_model_biases(model, n_users, ni)
+                ret_uf.append(np.ascontiguousarray(uf, dtype=np.float32))
+                ret_if.append(np.ascontiguousarray(itf, dtype=np.float32))
+                ret_n_items.append(ni)
+                ret_k.append(kf)
+                ret_gb.append(gb)
+                ret_ub.append(None if ub is None else np.ascontiguousarray(ub, dtype=np.float32))
+                ret_ib.append(None if ib is None else np.ascontiguousarray(ib, dtype=np.float32))
             if n_users is None:
                 return None
 
-            indptr_raw = _safe_getattr(self.retrievers[0], "_fit_indptr", None)
-            indices_raw = _safe_getattr(self.retrievers[0], "_fit_indices", None)
-            if exclude_seen and indptr_raw is not None and indices_raw is not None:
-                indptr, indices = np.asarray(indptr_raw, dtype=np.int64), np.asarray(indices_raw, dtype=np.int32)
+            raw_ip = _try_getattr(self.retrievers[0], "_fit_indptr")
+            raw_ix = _try_getattr(self.retrievers[0], "_fit_indices")
+            if exclude_seen and raw_ip is not None and raw_ix is not None:
+                indptr = np.asarray(raw_ip, dtype=np.int64)
+                indices = np.asarray(raw_ix, dtype=np.int32)
             else:
-                indptr, indices = np.zeros(n_users + 1, dtype=np.int64), np.array([], dtype=np.int32)
+                indptr = np.zeros(n_users + 1, dtype=np.int64)
+                indices = np.array([], dtype=np.int32)
 
-            reranker_uf = reranker_if = reranker_ub = reranker_ib = None
-            n_reranker_items = k_rerank = 0
-            reranker_gb = 0.0
+            rr_uf = rr_if = rr_ub = rr_ib = None
+            rr_ni = rr_k = 0
+            rr_gb = 0.0
             if self.reranker is not None:
-                rr_factors = _get_factor_arrays(self.reranker)
+                rr_factors = _extract_factors(self.reranker)
                 if rr_factors is None or rr_factors[0].shape[0] != n_users:
                     return None
                 ruf, rif = rr_factors
-                reranker_uf = np.ascontiguousarray(ruf, dtype=np.float32)
-                reranker_if = np.ascontiguousarray(rif, dtype=np.float32)
-                n_reranker_items, k_rerank = int(rif.shape[0]), int(rif.shape[1])
-                rgb, rub, rib = _extract_biases(self.reranker, n_users, n_reranker_items)
-                reranker_gb = float(rgb)
-                reranker_ub = None if rub is None else np.ascontiguousarray(rub, dtype=np.float32)
-                reranker_ib = None if rib is None else np.ascontiguousarray(rib, dtype=np.float32)
+                rr_uf = np.ascontiguousarray(ruf, dtype=np.float32)
+                rr_if = np.ascontiguousarray(rif, dtype=np.float32)
+                rr_ni, rr_k = int(rif.shape[0]), int(rif.shape[1])
+                rr_gb, rub, rib = _extract_model_biases(self.reranker, n_users, rr_ni)
+                rr_ub = None if rub is None else np.ascontiguousarray(rub, dtype=np.float32)
+                rr_ib = None if rib is None else np.ascontiguousarray(rib, dtype=np.float32)
 
-            merge_map = {"max": 0, "sum": 1, "mean": 2, "rrf": 3}
-            if self.merge_strategy not in merge_map:
-                return None
             if n <= 0 or retrieve_k <= 0:
-                return [{"user_id": uid, "item_ids": [], "scores": []} for uid in user_ids]
-            rust_top_k = max(n, retrieve_k) if (self.filter_fn is not None or self.rules) else n
+                return [{"user_id": u, "item_ids": [], "scores": []} for u in user_ids]
 
             unique_uids: list[int] = []
             seen_uids: set[int] = set()
             for uid in user_ids:
-                u_int = _as_valid_int(uid, n_users)
-                if u_int is None:
+                iv = _parse_nonneg_int(uid, n_users)
+                if iv is None:
                     return None
-                if u_int not in seen_uids:
-                    seen_uids.add(u_int)
-                    unique_uids.append(u_int)
+                if iv not in seen_uids:
+                    seen_uids.add(iv)
+                    unique_uids.append(iv)
 
-            from .. import _rusket as _rust  # type: ignore[attr-defined]
+            from .. import _rusket as _rust
 
-            all_uids, all_iids, all_scores = _rust.pipeline_batch_recommend(
-                retriever_uf,
-                retriever_if,
+            rust_top_k = max(n, retrieve_k) if (self.filter_fn is not None or self.rules) else n
+            out_u, out_i, out_s = _rust.pipeline_batch_recommend(
+                ret_uf,
+                ret_if,
                 n_users,
-                n_items_list,
-                k_factors_list,
+                ret_n_items,
+                ret_k,
                 rust_top_k,
                 retrieve_k,
-                merge_map[self.merge_strategy],
+                _MERGE_CODES[self.merge_strategy],
                 indptr,
                 indices,
-                reranker_uf,
-                reranker_if,
-                n_reranker_items,
-                k_rerank,
+                rr_uf,
+                rr_if,
+                rr_ni,
+                rr_k,
                 np.asarray(unique_uids, dtype=np.uintp),
                 budget_bytes=67_108_864,
-                retriever_global_biases=retriever_gb,
-                retriever_user_biases_list=retriever_ub,
-                retriever_item_biases_list=retriever_ib,
-                reranker_global_bias=reranker_gb,
-                reranker_user_biases=reranker_ub,
-                reranker_item_biases=reranker_ib,
+                retriever_global_biases=ret_gb,
+                retriever_user_biases_list=ret_ub,
+                retriever_item_biases_list=ret_ib,
+                reranker_global_bias=rr_gb,
+                reranker_user_biases=rr_ub,
+                reranker_item_biases=rr_ib,
             )
-            all_uids, all_iids, all_scores_arr = np.asarray(all_uids), np.asarray(all_iids), np.asarray(all_scores)
-            if len(all_uids) == 0:
-                return [{"user_id": uid, "item_ids": [], "scores": []} for uid in user_ids]
+            arr_u, arr_i, arr_s = np.asarray(out_u), np.asarray(out_i), np.asarray(out_s)
+            if len(arr_u) == 0:
+                return [{"user_id": u, "item_ids": [], "scores": []} for u in user_ids]
 
-            requested = set(user_ids)
-            user_results: dict[int, tuple[list[int], list[float]]] = defaultdict(lambda: ([], []))
-            for i in range(len(all_uids)):
-                uid = int(all_uids[i])
-                if uid in requested:
-                    user_results[uid][0].append(int(all_iids[i]))
-                    user_results[uid][1].append(float(all_scores_arr[i]))
+            by_user: dict[int, tuple[list[int], list[float]]] = defaultdict(lambda: ([], []))
+            for u_val, i_val, s_val in zip(arr_u.tolist(), arr_i.tolist(), arr_s.tolist(), strict=True):
+                if u_val in seen_uids:
+                    by_user[u_val][0].append(int(i_val))
+                    by_user[u_val][1].append(float(s_val))
 
             records: list[dict[str, Any]] = []
             for uid in user_ids:
-                raw_items, raw_scores = user_results.get(int(uid), ([], []))
-                item_ids, scores = list(raw_items), list(raw_scores)
+                raw_i, raw_s = by_user.get(int(uid), ([], []))
+                item_ids, scores = list(raw_i), list(raw_s)
                 if self.rules and item_ids:
-                    new_i, new_s = self._inject_rules(
+                    ni_arr, ns_arr = self._apply_rules(
                         uid, np.array(item_ids, dtype=np.int64), np.array(scores, dtype=np.float64), n, exclude_seen
                     )
-                    item_ids, scores = new_i.tolist(), new_s.tolist()
+                    item_ids, scores = ni_arr.tolist(), ns_arr.tolist()
                 if self.filter_fn is not None and item_ids:
                     item_ids, scores = self.filter_fn(item_ids, scores)
                 if n <= 0:
                     item_ids, scores = [], []
                 elif self.rules or self.filter_fn is not None or len(item_ids) > n:
-                    top_i, top_s = _top_n_deterministic(
+                    ti, ts = _select_top_n(
                         np.asarray(item_ids, dtype=np.int64), np.asarray(scores, dtype=np.float64), n
                     )
-                    item_ids, scores = top_i.tolist(), top_s.tolist()
+                    item_ids, scores = ti.tolist(), ts.tolist()
                 records.append({"user_id": uid, "item_ids": list(item_ids), "scores": list(scores)})
             return records
-
         except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
             return None
 
     @staticmethod
-    def _format_batch_result(records: list[dict[str, Any]], format: str) -> Any:
-        """Format batch results into the requested output type."""
-        if format == "records":
+    def _format_batch(records: list[dict[str, Any]], fmt: str) -> Any:
+        if fmt == "records":
             return records
         from .._internal._dependencies import import_optional_dependency
 
-        mod = import_optional_dependency("polars" if format == "polars" else "pandas")
-        return mod.DataFrame(records)
+        return import_optional_dependency("polars" if fmt == "polars" else "pandas").DataFrame(records)
 
-    # ── Internal stages ────────────────────────────────────────────────────
-
-    def _retrieve(
-        self,
-        user_id: int | Any,
-        k: int,
-        exclude_seen: bool,
-    ) -> dict[int, float]:
-        """Merge candidates from all retrievers.
-
-        Returns a dict of ``{item_id: merged_score}``.
-        """
-        import math
-
-        merged: dict[int, list[float]] = {}
-        rrf_scores: dict[int, float] = {}
-        rrf_k = 60.0
+    def _retrieve_user(self, user_id: Any, k: int, exclude_seen: bool) -> dict[int, float]:
+        rrf_mode = self.merge_strategy == "rrf"
+        rrf_acc: dict[int, float] = {}
+        score_lists: dict[int, list[float]] = {}
 
         for model in self.retrievers:
             try:
                 ids, scores = model.recommend_items(user_id=user_id, n=k, exclude_seen=exclude_seen)
             except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
                 continue
-
             for rank, (item_id, score) in enumerate(zip(ids, scores, strict=False), start=1):
-                item_key = int(item_id)
-                f_score = float(score)
-                if self.merge_strategy == "rrf":
-                    rrf_scores[item_key] = rrf_scores.get(item_key, 0.0) + 1.0 / (rrf_k + rank)
-                elif math.isfinite(f_score):
-                    merged.setdefault(item_key, []).append(f_score)
+                key = int(item_id)
+                if rrf_mode:
+                    rrf_acc[key] = rrf_acc.get(key, 0.0) + 1.0 / (60.0 + rank)
+                else:
+                    val = float(score)
+                    if math.isfinite(val):
+                        score_lists.setdefault(key, []).append(val)
 
-        if self.merge_strategy == "rrf":
-            return rrf_scores
-
-        # Aggregate per merge strategy
+        if rrf_mode:
+            return rrf_acc
         if self.merge_strategy == "sum":
-            return {item_id: sum(sc) for item_id, sc in merged.items()}
+            return {i: sum(vals) for i, vals in score_lists.items()}
         if self.merge_strategy == "mean":
-            return {item_id: sum(sc) / len(sc) for item_id, sc in merged.items()}
-        return {item_id: max(sc) for item_id, sc in merged.items()}
+            return {i: sum(vals) / len(vals) for i, vals in score_lists.items()}
+        return {i: max(vals) for i, vals in score_lists.items()}
 
-    def _rerank_for_user(
-        self,
-        user_id: int | Any,
-        candidate_ids: np.ndarray,
-        candidate_scores: np.ndarray,
-    ) -> np.ndarray:
-        """Re-score candidates using the reranker (preferring ``score_candidates``)."""
+    def _rerank_user(self, user_id: Any, candidate_ids: np.ndarray, candidate_scores: np.ndarray) -> np.ndarray:
         import numpy as np
 
-        reranker = self.reranker
-        if reranker is None:
+        if self.reranker is None or len(candidate_ids) == 0:
             return candidate_scores
-        ids, base_scores = np.asarray(candidate_ids, dtype=np.int64), np.asarray(candidate_scores, dtype=np.float64)
-        if len(ids) == 0:
-            return base_scores
-        n_items = _get_model_n_items(reranker)
+        ids = np.asarray(candidate_ids, dtype=np.int64)
+        base = np.asarray(candidate_scores, dtype=np.float64)
+
+        n_items = _model_item_count(self.reranker)
         valid_mask = ids >= 0 if n_items is None else (ids >= 0) & (ids < n_items)
-        new_scores = np.full(len(ids), -np.inf, dtype=np.float64)
+        out = np.full(len(ids), -np.inf, dtype=np.float64)
         valid_ids = ids[valid_mask]
         if len(valid_ids) == 0:
-            return new_scores
-        score_fn = _safe_getattr(reranker, "score_candidates", None)
-        if callable(score_fn):
+            return out
+
+        scorer = _try_getattr(self.reranker, "score_candidates")
+        if callable(scorer):
             try:
-                sc = np.asarray(score_fn(user_id, valid_ids), dtype=np.float64)
+                sc = np.asarray(scorer(user_id, valid_ids), dtype=np.float64)
                 if sc.shape == (len(valid_ids),):
-                    new_scores[valid_mask] = sc
-                    return new_scores
+                    out[valid_mask] = sc
+                    return out
             except (AttributeError, NotImplementedError, TypeError, ValueError, IndexError, RuntimeError):
                 pass
-        scored = _score_from_factors(reranker, user_id, ids, fill_value=-np.inf)
-        return base_scores if scored is None else scored
 
-    def _inject_rules(
+        dot_sc = _dot_score_candidates(self.reranker, user_id, ids, fill_value=-np.inf)
+        return base if dot_sc is None else dot_sc
+
+    def _apply_rules(
         self,
-        user_id: int | Any,
+        user_id: Any,
         candidate_ids: np.ndarray,
         candidate_scores: np.ndarray,
         n: int,
         exclude_seen: bool,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Inject curated rules with a +1,000,000 score boost so they surface first."""
         import numpy as np
 
-        if not self.rules:
-            return candidate_ids, candidate_scores
-        rule_merged: dict[int, float] = {}
-        for r_model in self.rules:
+        boosted: dict[int, float] = {}
+        for rule_model in self.rules:
             try:
-                ids, scores = r_model.recommend_items(user_id=user_id, n=n, exclude_seen=exclude_seen)
-                for item_id, score in zip(ids, scores, strict=False):
-                    item_key, rule_score = int(item_id), float(score) + 1_000_000.0
-                    if item_key not in rule_merged or rule_score > rule_merged[item_key]:
-                        rule_merged[item_key] = rule_score
+                r_ids, r_scores = rule_model.recommend_items(user_id=user_id, n=n, exclude_seen=exclude_seen)
             except Exception:
                 continue
-        if not rule_merged:
+            for item_id, score in zip(r_ids, r_scores, strict=False):
+                key = int(item_id)
+                val = float(score) + _RULE_BOOST
+                if key not in boosted or val > boosted[key]:
+                    boosted[key] = val
+
+        if not boosted:
             return candidate_ids, candidate_scores
-        final_ids, final_scores = candidate_ids.tolist(), candidate_scores.tolist()
-        existing_map = {int(_id): idx for idx, _id in enumerate(final_ids)}
-        for rule_id, rule_score in rule_merged.items():
-            if rule_id in existing_map:
-                final_scores[existing_map[rule_id]] = rule_score
+
+        out_ids = candidate_ids.tolist()
+        out_scores = candidate_scores.tolist()
+        pos_map = {int(i): idx for idx, i in enumerate(out_ids)}
+        for rule_id, rule_score in boosted.items():
+            if rule_id in pos_map:
+                out_scores[pos_map[rule_id]] = rule_score
             else:
-                final_ids.append(rule_id)
-                final_scores.append(rule_score)
-        return np.array(final_ids, dtype=np.int64), np.array(final_scores, dtype=np.float64)
-
-    def _filter(self, candidate_ids: np.ndarray, candidate_scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Apply the user-supplied filter function."""
-        import numpy as np
-
-        if self.filter_fn is None:
-            return candidate_ids, candidate_scores
-        filtered_ids, filtered_scores = self.filter_fn(candidate_ids.tolist(), [float(s) for s in candidate_scores])
-        return np.array(filtered_ids, dtype=np.int64), np.array(filtered_scores, dtype=np.float64)
+                out_ids.append(rule_id)
+                out_scores.append(rule_score)
+        return np.array(out_ids, dtype=np.int64), np.array(out_scores, dtype=np.float64)

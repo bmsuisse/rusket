@@ -16,24 +16,31 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import numpy as np
 
+__all__ = [
+    "MeilisearchRetriever",
+    "export_meilisearch",
+    "export_meilisearch_dual_cf",
+    "export_meilisearch_multi",
+]
+
 _DEFAULT_TIMEOUT_MS = 30_000
 _DEFAULT_SEMANTIC_ID_FIELD = "semantic_ids"
 
 
-def _get_field(obj: Any, *names: str) -> Any:
+def _read_attr(obj: Any, *keys: str) -> Any:
     if isinstance(obj, Mapping):
-        for name in names:
-            if name in obj:
-                return obj[name]
+        for k in keys:
+            if k in obj:
+                return obj[k]
         return None
-    for name in names:
-        val = getattr(obj, name, None)
+    for k in keys:
+        val = getattr(obj, k, None)
         if val is not None:
             return val
     return None
 
 
-def _is_index_not_found(exc: Exception) -> bool:
+def _is_missing_index_error(exc: Exception) -> bool:
     return (
         getattr(exc, "code", None) == "index_not_found"
         or getattr(exc, "status_code", None) == 404
@@ -41,16 +48,16 @@ def _is_index_not_found(exc: Exception) -> bool:
     )
 
 
-def _is_real_array(value: Any, *, ndim: int | None = None) -> bool:
-    if value is None:
+def _is_array_like(val: Any, *, ndim: int | None = None) -> bool:
+    if val is None:
         return False
-    arr_ndim = getattr(value, "ndim", None)
+    arr_ndim = getattr(val, "ndim", None)
     if isinstance(arr_ndim, int) and not isinstance(arr_ndim, bool):
         return ndim is None or arr_ndim == ndim
-    return isinstance(value, (list, tuple)) and ndim == 1
+    return ndim == 1 and isinstance(val, (list, tuple))
 
 
-def _extract_task_uid(task: Any) -> int | str | None:
+def _task_uid(task: Any) -> int | str | None:
     if task is None:
         return None
     uid: Any = None
@@ -65,72 +72,68 @@ def _extract_task_uid(task: Any) -> int | str | None:
     return uid if isinstance(uid, (int, str)) and not isinstance(uid, bool) else None
 
 
-def _format_task_error(error: Any) -> str:
-    if error is None:
-        return ""
-    if isinstance(error, Mapping):
-        return str(error.get("message") or error.get("code") or error)
-    return str(getattr(error, "message", None) or getattr(error, "code", None) or error)
-
-
-def _wait_for_task(client: Any, task: Any, timeout_ms: int = _DEFAULT_TIMEOUT_MS) -> Any:
-    """Wait for a Meilisearch task and raise ``RuntimeError`` on failure."""
-    uid = _extract_task_uid(task)
+def _await_task(client: Any, task: Any, timeout_ms: int = _DEFAULT_TIMEOUT_MS) -> Any:
+    uid = _task_uid(task)
     if uid is None:
         return task
-    wait_fn = getattr(client, "wait_for_task", None)
-    result = wait_fn(uid, timeout_in_ms=timeout_ms) if callable(wait_fn) else task
-    status = _get_field(result, "status")
+    waiter = getattr(client, "wait_for_task", None)
+    outcome = waiter(uid, timeout_in_ms=timeout_ms) if callable(waiter) else task
+    status = _read_attr(outcome, "status")
     if isinstance(status, str):
-        norm = status.lower()
-        if norm in ("failed", "canceled", "cancelled"):
-            err = _format_task_error(_get_field(result, "error"))
-            raise RuntimeError(f"Meilisearch task {uid} {norm}{f': {err}' if err else ''}")
-        if norm != "succeeded" and callable(wait_fn):
+        low = status.lower()
+        if low in ("failed", "canceled", "cancelled"):
+            err_obj = _read_attr(outcome, "error")
+            detail = str(_read_attr(err_obj, "message", "code") or err_obj) if err_obj is not None else ""
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"Meilisearch task {uid} {low}{suffix}")
+        if low != "succeeded" and callable(waiter):
             raise RuntimeError(f"Meilisearch task {uid} did not succeed (status={status!r}).")
-    return result
+    return outcome
 
 
-def _read_setting(index: Any, getter_name: str, settings_key: str, types: type[Any] | tuple[type[Any], ...]) -> Any:
-    """Read a setting from a dedicated index getter or ``get_settings()``."""
-    for method_name, from_settings in ((getter_name, False), ("get_settings", True)):
-        fn = getattr(index, method_name, None)
+def _fetch_setting(
+    index: Any, getter: str, settings_key: str, expected_types: type[Any] | tuple[type[Any], ...]
+) -> Any:
+    for method, nested in ((getter, False), ("get_settings", True)):
+        fn = getattr(index, method, None)
         if not callable(fn):
             continue
         try:
-            raw = fn()
+            res = fn()
         except Exception as exc:
-            if _is_index_not_found(exc):
+            if _is_missing_index_error(exc):
                 return None
             raise
-        if from_settings:
-            if isinstance(raw, Mapping) and isinstance(raw.get(settings_key), types):
-                return raw[settings_key]
-        elif isinstance(raw, types):
-            return raw
+        if nested:
+            if isinstance(res, Mapping) and isinstance(res.get(settings_key), expected_types):
+                return res[settings_key]
+        elif isinstance(res, expected_types):
+            return res
     return None
 
 
-def _apply_setting(
-    index: Any, client: Any, updater_name: str, settings_key: str, value: Any, *, wait: bool, timeout_ms: int
+def _update_setting(
+    index: Any,
+    client: Any,
+    updater: str,
+    settings_key: str,
+    value: Any,
+    *,
+    wait: bool,
+    timeout_ms: int,
 ) -> None:
-    updater = getattr(index, updater_name, None)
-    settings_updater = getattr(index, "update_settings", None)
+    fn = getattr(index, updater, None)
+    fallback = getattr(index, "update_settings", None)
     task: Any = None
-    if callable(updater):
-        task = updater(value)
-    elif callable(settings_updater):
-        task = settings_updater({settings_key: value})
+    if callable(fn):
+        task = fn(value)
+    elif callable(fallback):
+        task = fallback({settings_key: value})
     if wait and task is not None:
-        _wait_for_task(client, task, timeout_ms=timeout_ms)
+        _await_task(client, task, timeout_ms=timeout_ms)
 
 
-def _validate_batch_size(batch_size: int) -> None:
-    if isinstance(batch_size, bool) or batch_size <= 0:
-        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}.")
-
-
-def _coerce_finite_matrix(matrix: Any, name: str) -> np.ndarray:
+def _as_finite_2d(matrix: Any, name: str) -> np.ndarray:
     import numpy as np
 
     arr = np.ascontiguousarray(matrix, dtype=np.float32)
@@ -143,7 +146,7 @@ def _coerce_finite_matrix(matrix: Any, name: str) -> np.ndarray:
     return arr
 
 
-def _coerce_finite_vector_1d(vector: Any, name: str, expected_len: int | None = None) -> np.ndarray:
+def _as_finite_1d(vector: Any, name: str, expected_len: int | None = None) -> np.ndarray:
     import numpy as np
 
     arr = np.ascontiguousarray(vector, dtype=np.float32)
@@ -156,43 +159,26 @@ def _coerce_finite_vector_1d(vector: Any, name: str, expected_len: int | None = 
     return arr
 
 
-def _coerce_ids(n: int, ids: Sequence[Any] | np.ndarray | None) -> list[Any]:
+def _normalize_ids(n: int, ids: Sequence[Any] | np.ndarray | None) -> list[Any]:
     if ids is None:
         return list(range(n))
     if isinstance(ids, (str, bytes)):
-        raise TypeError("ids must be a sequence of document IDs, not a string or bytes.")
-    tolist = getattr(ids, "tolist", None)
-    ids_list = list(tolist()) if callable(tolist) and not isinstance(ids, (list, tuple)) else list(ids)
-    if len(ids_list) != n:
-        raise ValueError(f"Length mismatch: expected {n} ids, got {len(ids_list)}.")
-    return ids_list
+        raise TypeError("ids must be a sequence of document IDs, not str or bytes.")
+    to_list = getattr(ids, "tolist", None)
+    out = list(to_list()) if callable(to_list) and not isinstance(ids, (list, tuple)) else list(ids)
+    if len(out) != n:
+        raise ValueError(f"Length mismatch: expected {n} ids, got {len(out)}.")
+    return out
 
 
-def _validate_payloads(n: int, payloads: Sequence[Mapping[str, Any]] | None) -> None:
-    if payloads is not None and len(payloads) != n:
-        raise ValueError(f"Length mismatch: expected {n} payloads, got {len(payloads)}.")
-
-
-def _validate_semantic_id_tokens(n: int, semantic_id_tokens: Sequence[Sequence[str]] | None) -> None:
-    if semantic_id_tokens is None:
-        return
-    if isinstance(semantic_id_tokens, (str, bytes)):
-        raise TypeError("semantic_id_tokens must be a sequence of token sequences, not a string or bytes.")
-    if len(semantic_id_tokens) != n:
-        raise ValueError(f"Length mismatch: expected {n} semantic_id_tokens rows, got {len(semantic_id_tokens)}.")
-    for idx, row in enumerate(semantic_id_tokens):
-        if isinstance(row, (str, bytes)):
-            raise TypeError(f"semantic_id_tokens[{idx}] must be a sequence of tokens, not a string or bytes.")
-
-
-def _serialize_embedder_config(cfg: Any) -> Any:
+def _dump_embedder_cfg(cfg: Any) -> Any:
     if isinstance(cfg, Mapping):
         return dict(cfg)
-    model_dump = getattr(cfg, "model_dump", None)
-    if callable(model_dump):
-        dumped = model_dump()
-        if isinstance(dumped, Mapping):
-            return dict(dumped)
+    dumper = getattr(cfg, "model_dump", None)
+    if callable(dumper):
+        res = dumper()
+        if isinstance(res, Mapping):
+            return dict(res)
     return cfg
 
 
@@ -205,109 +191,106 @@ def _ensure_user_provided_embedders(
     timeout_ms: int = _DEFAULT_TIMEOUT_MS,
 ) -> dict[str, Any]:
     """Register missing ``userProvided`` embedders while preserving siblings."""
-    raw = _read_setting(index, "get_embedders", "embedders", Mapping)
-    existing = {str(k): _serialize_embedder_config(v) for k, v in raw.items()} if isinstance(raw, Mapping) else {}
-    merged = dict(existing)
-    added = False
+    raw = _fetch_setting(index, "get_embedders", "embedders", Mapping)
+    current = {str(k): _dump_embedder_cfg(v) for k, v in raw.items()} if isinstance(raw, Mapping) else {}
+    merged = dict(current)
+    dirty = False
 
-    for name, dim in dims_by_name.items():
-        expected_dim = int(dim)
-        if expected_dim <= 0:
-            raise ValueError(f"Embedder '{name}' dimension must be positive, got {dim!r}.")
-        if name in existing:
-            cfg = existing[name]
-            src, cur_dim = _get_field(cfg, "source"), _get_field(cfg, "dimensions")
+    for name, raw_dim in dims_by_name.items():
+        dim = int(raw_dim)
+        if dim <= 0:
+            raise ValueError(f"Embedder '{name}' dimension must be positive, got {raw_dim!r}.")
+        if name in current:
+            cfg = current[name]
+            src, cur_dim = _read_attr(cfg, "source"), _read_attr(cfg, "dimensions")
             if src != "userProvided":
                 raise ValueError(
                     f"Existing embedder '{name}' has source={src!r}; expected 'userProvided'. "
                     "Refusing to overwrite incompatible embedder."
                 )
-            if isinstance(cur_dim, bool) or cur_dim != expected_dim:
+            if isinstance(cur_dim, bool) or cur_dim != dim:
                 raise ValueError(
-                    f"Existing embedder '{name}' has dimensions={cur_dim!r}; expected {expected_dim}. "
+                    f"Existing embedder '{name}' has dimensions={cur_dim!r}; expected {dim}. "
                     "Refusing to overwrite incompatible embedder."
                 )
             continue
-        entry: dict[str, Any] = {"source": "userProvided", "dimensions": expected_dim}
+        spec: dict[str, Any] = {"source": "userProvided", "dimensions": dim}
         if distributions is not None and name in distributions:
-            entry["distribution"] = dict(distributions[name])
-        merged[name] = entry
-        added = True
+            spec["distribution"] = dict(distributions[name])
+        merged[name] = spec
+        dirty = True
 
-    if added:
-        _apply_setting(index, client, "update_embedders", "embedders", merged, wait=wait, timeout_ms=timeout_ms)
+    if dirty:
+        _update_setting(index, client, "update_embedders", "embedders", merged, wait=wait, timeout_ms=timeout_ms)
     return merged
 
 
-def _ensure_filterable_attributes(
-    index: Any, client: Any, attrs: Sequence[str], *, wait: bool, timeout_ms: int
-) -> None:
-    requested = list(dict.fromkeys(str(a) for a in attrs))
-    if not requested:
+def _merge_filterable(index: Any, client: Any, attrs: Sequence[str], *, wait: bool, timeout_ms: int) -> None:
+    wanted = list(dict.fromkeys(str(a) for a in attrs))
+    if not wanted:
         return
-    raw = _read_setting(index, "get_filterable_attributes", "filterableAttributes", (list, tuple, set))
+    raw = _fetch_setting(index, "get_filterable_attributes", "filterableAttributes", (list, tuple, set))
     if raw is not None:
         existing = [str(a) for a in raw]
-        merged = list(dict.fromkeys([*existing, *requested]))
-        if len(merged) == len(existing):
+        combined = list(dict.fromkeys([*existing, *wanted]))
+        if len(combined) == len(existing):
             return
     else:
-        merged = requested
-    _apply_setting(
-        index, client, "update_filterable_attributes", "filterableAttributes", merged, wait=wait, timeout_ms=timeout_ms
+        combined = wanted
+    _update_setting(
+        index,
+        client,
+        "update_filterable_attributes",
+        "filterableAttributes",
+        combined,
+        wait=wait,
+        timeout_ms=timeout_ms,
     )
 
 
-def _strip_from_explicit_searchable_attributes(
-    index: Any, client: Any, field: str, *, wait: bool, timeout_ms: int
-) -> None:
-    """Remove *field* from explicit ``searchableAttributes`` (never alters ``['*']``)."""
-    raw = _read_setting(index, "get_searchable_attributes", "searchableAttributes", (list, tuple))
+def _remove_from_explicit_searchable(index: Any, client: Any, field: str, *, wait: bool, timeout_ms: int) -> None:
+    raw = _fetch_setting(index, "get_searchable_attributes", "searchableAttributes", (list, tuple))
     if raw is None:
         return
     attrs = [str(a) for a in raw]
     if attrs == ["*"] or field not in attrs:
         return
-    updated = [a for a in attrs if a != field]
-    _apply_setting(
-        index, client, "update_searchable_attributes", "searchableAttributes", updated, wait=wait, timeout_ms=timeout_ms
+    cleaned = [a for a in attrs if a != field]
+    _update_setting(
+        index,
+        client,
+        "update_searchable_attributes",
+        "searchableAttributes",
+        cleaned,
+        wait=wait,
+        timeout_ms=timeout_ms,
     )
 
 
-def _prepare_dual_cf_vectors(
-    item_factors: Any, *, item_biases: Any | None = None, max_norm: float | None = None, headroom: float = 1.05
+def _build_dual_cf_spaces(
+    item_factors: Any,
+    *,
+    item_biases: Any | None = None,
+    max_norm: float | None = None,
+    headroom: float = 1.05,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     import numpy as np
 
     from .alignment import l2_normalize_rows, mips_to_cosine_items
 
-    factors = _coerce_finite_matrix(item_factors, "item_factors")
-    n, d = factors.shape
-    biases = _coerce_finite_vector_1d(item_biases, "item_biases", expected_len=n) if item_biases is not None else None
+    mat = _as_finite_2d(item_factors, "item_factors")
+    n, d = mat.shape
+    biases = _as_finite_1d(item_biases, "item_biases", expected_len=n) if item_biases is not None else None
     has_bias = biases is not None
     if n == 0:
         out_dim = d + (2 if has_bias else 1)
-        m_norm = float(max_norm) if max_norm is not None else 0.0
-        return np.empty((0, out_dim), dtype=np.float32), np.empty((0, d), dtype=np.float32), m_norm, has_bias
-    cf_mips, m_norm = mips_to_cosine_items(factors, item_biases=biases, max_norm=max_norm, headroom=headroom)
-    return cf_mips, l2_normalize_rows(factors), float(m_norm), has_bias
+        bound = float(max_norm) if max_norm is not None else 0.0
+        return np.empty((0, out_dim), dtype=np.float32), np.empty((0, d), dtype=np.float32), bound, has_bias
+    cf_mips, bound = mips_to_cosine_items(mat, item_biases=biases, max_norm=max_norm, headroom=headroom)
+    return cf_mips, l2_normalize_rows(mat), float(bound), has_bias
 
 
-def _recreate_index(client: Any, collection_name: str, primary_key: str, *, wait: bool, timeout_ms: int) -> None:
-    try:
-        del_task = client.delete_index(collection_name)
-    except Exception as exc:
-        if not _is_index_not_found(exc):
-            raise
-        del_task = None
-    if wait and del_task is not None:
-        _wait_for_task(client, del_task, timeout_ms=timeout_ms)
-    create_task = client.create_index(collection_name, {"primaryKey": primary_key})
-    if wait and create_task is not None:
-        _wait_for_task(client, create_task, timeout_ms=timeout_ms)
-
-
-def _sync_docs_and_settings(
+def _write_meilisearch_sync(
     client: Any,
     collection_name: str,
     n: int,
@@ -326,27 +309,50 @@ def _sync_docs_and_settings(
     semantic_id_tokens: Sequence[Sequence[str]] | None,
     semantic_id_field: str,
 ) -> int:
-    _validate_batch_size(batch_size)
-    _validate_payloads(n, payloads)
-    _validate_semantic_id_tokens(n, semantic_id_tokens)
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}.")
+    if payloads is not None and len(payloads) != n:
+        raise ValueError(f"Length mismatch: expected {n} payloads, got {len(payloads)}.")
+    if semantic_id_tokens is not None:
+        if isinstance(semantic_id_tokens, (str, bytes)):
+            raise TypeError("semantic_id_tokens must be a sequence of token sequences, not str or bytes.")
+        if len(semantic_id_tokens) != n:
+            raise ValueError(f"Length mismatch: expected {n} semantic_id_tokens rows, got {len(semantic_id_tokens)}.")
+        for idx, row in enumerate(semantic_id_tokens):
+            if isinstance(row, (str, bytes)):
+                raise TypeError(f"semantic_id_tokens[{idx}] must be a sequence of tokens, not str or bytes.")
+
     if recreate:
-        _recreate_index(client, collection_name, primary_key, wait=wait, timeout_ms=timeout_ms)
+        try:
+            del_task = client.delete_index(collection_name)
+        except Exception as exc:
+            if not _is_missing_index_error(exc):
+                raise
+            del_task = None
+        if wait and del_task is not None:
+            _await_task(client, del_task, timeout_ms=timeout_ms)
+        mk_task = client.create_index(collection_name, {"primaryKey": primary_key})
+        if wait and mk_task is not None:
+            _await_task(client, mk_task, timeout_ms=timeout_ms)
+
     index = client.index(collection_name)
     if named_vectors:
         dims = {name: int(mat.shape[1]) for name, mat in named_vectors.items()}
         _ensure_user_provided_embedders(
             index, client, dims, distributions=distributions, wait=wait, timeout_ms=timeout_ms
         )
-    eff_filterable = list(filterable_attributes or ())
-    if semantic_id_tokens is not None and semantic_id_field not in eff_filterable:
-        eff_filterable.append(semantic_id_field)
-    if eff_filterable:
-        _ensure_filterable_attributes(index, client, eff_filterable, wait=wait, timeout_ms=timeout_ms)
+
+    filt = list(filterable_attributes or ())
+    if semantic_id_tokens is not None and semantic_id_field not in filt:
+        filt.append(semantic_id_field)
+    if filt:
+        _merge_filterable(index, client, filt, wait=wait, timeout_ms=timeout_ms)
     if semantic_id_tokens is not None:
-        _strip_from_explicit_searchable_attributes(index, client, semantic_id_field, wait=wait, timeout_ms=timeout_ms)
+        _remove_from_explicit_searchable(index, client, semantic_id_field, wait=wait, timeout_ms=timeout_ms)
+
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
-        batch: list[dict[str, Any]] = []
+        docs: list[dict[str, Any]] = []
         for i in range(start, end):
             doc: dict[str, Any] = dict(payloads[i]) if payloads is not None else {}
             doc[primary_key] = ids_list[i]
@@ -354,13 +360,13 @@ def _sync_docs_and_settings(
                 doc["_vectors"] = {name: mat[i].tolist() for name, mat in named_vectors.items()}
             if semantic_id_tokens is not None:
                 doc[semantic_id_field] = [str(tok) for tok in semantic_id_tokens[i]]
-            batch.append(doc)
+            docs.append(doc)
         if replace_documents:
-            task = index.add_documents(batch) if primary_key == "id" else index.add_documents(batch, primary_key)
+            task = index.add_documents(docs) if primary_key == "id" else index.add_documents(docs, primary_key)
         else:
-            task = index.update_documents(batch, primary_key)
+            task = index.update_documents(docs, primary_key)
         if wait and task is not None:
-            _wait_for_task(client, task, timeout_ms=timeout_ms)
+            _await_task(client, task, timeout_ms=timeout_ms)
     return n
 
 
@@ -412,22 +418,22 @@ def export_meilisearch_multi(
     """
     if not named_vectors:
         raise ValueError("named_vectors must be a non-empty mapping.")
-    coerced: dict[str, np.ndarray] = {}
-    n: int | None = None
-    for name, mat in named_vectors.items():
-        arr = _coerce_finite_matrix(mat, name)
-        if n is None:
-            n = int(arr.shape[0])
-        elif int(arr.shape[0]) != n:
-            raise ValueError(f"Row count mismatch: first matrix has {n} rows, '{name}' has {arr.shape[0]} rows.")
-        coerced[name] = arr
-    assert n is not None
-    return _sync_docs_and_settings(
+    mats: dict[str, np.ndarray] = {}
+    n_rows: int | None = None
+    for name, raw in named_vectors.items():
+        arr = _as_finite_2d(raw, name)
+        if n_rows is None:
+            n_rows = int(arr.shape[0])
+        elif int(arr.shape[0]) != n_rows:
+            raise ValueError(f"Row count mismatch: first matrix has {n_rows} rows, '{name}' has {arr.shape[0]} rows.")
+        mats[name] = arr
+    assert n_rows is not None
+    return _write_meilisearch_sync(
         client,
         collection_name,
-        n,
-        _coerce_ids(n, ids),
-        named_vectors=coerced,
+        n_rows,
+        _normalize_ids(n_rows, ids),
+        named_vectors=mats,
         payloads=payloads,
         batch_size=batch_size,
         recreate=recreate,
@@ -493,23 +499,23 @@ def export_meilisearch(
     """
     import numpy as np
 
-    arr = _coerce_finite_matrix(factors, embedder_name)
+    mat = _as_finite_2d(factors, embedder_name)
     if item_biases is not None and not mips_to_cosine:
         raise ValueError("item_biases requires mips_to_cosine=True.")
     if mips_to_cosine:
         from .alignment import mips_to_cosine_items
 
         biases = (
-            _coerce_finite_vector_1d(item_biases, "item_biases", expected_len=int(arr.shape[0]))
+            _as_finite_1d(item_biases, "item_biases", expected_len=int(mat.shape[0]))
             if item_biases is not None
             else None
         )
-        if arr.shape[0] == 0:
-            arr = np.empty((0, int(arr.shape[1]) + (2 if biases is not None else 1)), dtype=np.float32)
+        if mat.shape[0] == 0:
+            mat = np.empty((0, int(mat.shape[1]) + (2 if biases is not None else 1)), dtype=np.float32)
         else:
-            arr, _m_norm = mips_to_cosine_items(arr, item_biases=biases, max_norm=max_norm, headroom=headroom)
+            mat, _ = mips_to_cosine_items(mat, item_biases=biases, max_norm=max_norm, headroom=headroom)
     return export_meilisearch_multi(
-        {embedder_name: arr},
+        {embedder_name: mat},
         client,
         collection_name,
         ids=ids,
@@ -566,7 +572,7 @@ def export_meilisearch_dual_cf(
     """
     if mips_embedder == cos_embedder:
         raise ValueError("mips_embedder and cos_embedder must be distinct.")
-    cf_mips, cf_cos, m_norm, has_bias = _prepare_dual_cf_vectors(
+    cf_mips, cf_cos, bound, has_bias = _build_dual_cf_spaces(
         item_factors, item_biases=item_biases, max_norm=max_norm, headroom=headroom
     )
     count = export_meilisearch_multi(
@@ -585,7 +591,7 @@ def export_meilisearch_dual_cf(
     )
     return {
         "count": count,
-        "max_norm": m_norm,
+        "max_norm": bound,
         "cf_mips_dim": int(cf_mips.shape[1]),
         "cf_cos_dim": int(cf_cos.shape[1]),
         "has_bias": has_bias,

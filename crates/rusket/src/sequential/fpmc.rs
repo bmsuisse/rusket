@@ -1,10 +1,3 @@
-//! Factorized Personalized Markov Chains (FPMC) sequential recommender.
-//!
-//! Combines a matrix factorization term (`V_{U,I} · V_{I,U}`) with a first-order
-//! Markov chain term (`V_{I,L} · V_{L,I}`) and optional elapsed-time bucket
-//! embeddings (`V_{time}`). Trained with BPR loss using safe, deterministic,
-//! transition-proportional SGD.
-
 use ahash::AHashSet;
 
 use crate::data::Sequences;
@@ -15,23 +8,15 @@ use crate::math::scoring::top_k_from_scores;
 use crate::math::simd::dot;
 use crate::progress::ProgressObserver;
 
-/// Maximum negative-sampling retries before skipping a transition.
-const MAX_NEG_TRIES: usize = 16;
+const NEG_SAMPLE_LIMIT: usize = 16;
 
-/// Configuration and trainer for Factorized Personalized Markov Chains (FPMC).
 #[derive(Debug, Clone)]
 pub struct Fpmc {
-    /// Number of latent factors per embedding table.
     pub factors: usize,
-    /// Number of daily elapsed-time buckets (`0` disables time embeddings).
     pub max_time_steps: usize,
-    /// SGD learning rate.
     pub learning_rate: f32,
-    /// L2 regularization coefficient.
     pub regularization: f32,
-    /// Number of training epochs.
     pub iterations: usize,
-    /// Deterministic PRNG seed.
     pub seed: u64,
 }
 
@@ -49,7 +34,6 @@ impl Default for Fpmc {
 }
 
 impl Fpmc {
-    /// Create a new [`Fpmc`] configuration with the given latent dimensionality.
     pub fn new(factors: usize) -> Self {
         Self {
             factors,
@@ -57,42 +41,35 @@ impl Fpmc {
         }
     }
 
-    /// Set the number of daily elapsed-time buckets (`0` disables time factors).
     pub fn with_max_time_steps(mut self, max_time_steps: usize) -> Self {
         self.max_time_steps = max_time_steps;
         self
     }
 
-    /// Set the SGD learning rate.
     pub fn with_learning_rate(mut self, learning_rate: f32) -> Self {
         self.learning_rate = learning_rate;
         self
     }
 
-    /// Set the L2 regularization coefficient.
     pub fn with_regularization(mut self, regularization: f32) -> Self {
         self.regularization = regularization;
         self
     }
 
-    /// Set the number of training epochs.
     pub fn with_iterations(mut self, iterations: usize) -> Self {
         self.iterations = iterations;
         self
     }
 
-    /// Set the deterministic PRNG seed.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    /// Fit an [`FpmcModel`] on validated user interaction sequences.
     pub fn fit(&self, sequences: &Sequences) -> Result<FpmcModel> {
         self.fit_with_progress(sequences, None)
     }
 
-    /// Fit an [`FpmcModel`] with an optional [`ProgressObserver`].
     pub fn fit_with_progress(
         &self,
         sequences: &Sequences,
@@ -112,53 +89,48 @@ impl Fpmc {
         let n_items = sequences.n_items();
         let k = self.factors;
 
-        // Re-verify item bounds defensively in case invariants are ever altered.
-        for &item in sequences.items() {
-            if item < 0 || (item as usize) >= n_items {
-                return Err(Error::InvalidIndex(format!(
-                    "sequence item ID {item} out of bounds for n_items={n_items}"
-                )));
-            }
+        if let Some(&bad) = sequences.items().iter().find(|&&id| id < 0 || id as usize >= n_items) {
+            return Err(Error::InvalidIndex(format!(
+                "sequence item ID {bad} out of bounds for n_items={n_items}"
+            )));
         }
 
-        let use_time = self.max_time_steps > 0 && sequences.timestamps().is_some();
-        let max_time_steps = if use_time { self.max_time_steps } else { 0 };
+        let max_time_steps = if sequences.timestamps().is_some() {
+            self.max_time_steps
+        } else {
+            0
+        };
+        let u_cap = n_users
+            .checked_mul(k)
+            .ok_or_else(|| Error::CapacityExceeded("user factor matrix overflow".into()))?;
+        let i_cap = n_items
+            .checked_mul(k)
+            .ok_or_else(|| Error::CapacityExceeded("item factor matrix overflow".into()))?;
+        let t_cap = max_time_steps
+            .checked_mul(k)
+            .ok_or_else(|| Error::CapacityExceeded("time factor matrix overflow".into()))?;
 
-        let vu_len = n_users
-            .checked_mul(k)
-            .ok_or_else(|| Error::CapacityExceeded("vu size overflow".into()))?;
-        let vi_len = n_items
-            .checked_mul(k)
-            .ok_or_else(|| Error::CapacityExceeded("item factor size overflow".into()))?;
-        let vt_len = max_time_steps
-            .checked_mul(k)
-            .ok_or_else(|| Error::CapacityExceeded("vtime size overflow".into()))?;
-
-        let mut vu = random_factors_flat(vu_len, self.seed);
-        let mut viu = random_factors_flat(vi_len, self.seed.wrapping_add(1));
-        let mut vil = random_factors_flat(vi_len, self.seed.wrapping_add(2));
-        let mut vli = random_factors_flat(vi_len, self.seed.wrapping_add(3));
-        let mut vtime = if use_time {
-            random_factors_flat(vt_len, self.seed.wrapping_add(4))
+        let mut vu = random_factors_flat(u_cap, self.seed);
+        let mut viu = random_factors_flat(i_cap, self.seed.wrapping_add(1));
+        let mut vil = random_factors_flat(i_cap, self.seed.wrapping_add(2));
+        let mut vli = random_factors_flat(i_cap, self.seed.wrapping_add(3));
+        let mut vtime = if max_time_steps > 0 {
+            random_factors_flat(t_cap, self.seed.wrapping_add(4))
         } else {
             Vec::new()
         };
 
-        // Build cumulative transition counts so every transition (u, pos) is sampled uniformly.
-        let mut cum_transitions: Vec<usize> = Vec::with_capacity(n_users);
-        let mut user_seen: Vec<AHashSet<usize>> = Vec::with_capacity(n_users);
-        let mut total_transitions = 0_usize;
-
+        let mut prefix_counts = Vec::with_capacity(n_users);
+        let mut seen_by_user = Vec::with_capacity(n_users);
+        let mut n_transitions = 0usize;
         for u in 0..n_users {
             let seq = sequences.user_items(u);
-            let n_trans = seq.len().saturating_sub(1);
-            total_transitions += n_trans;
-            cum_transitions.push(total_transitions);
-            let seen: AHashSet<usize> = seq.iter().map(|&id| id as usize).collect();
-            user_seen.push(seen);
+            n_transitions += seq.len().saturating_sub(1);
+            prefix_counts.push(n_transitions);
+            seen_by_user.push(seq.iter().map(|&id| id as usize).collect::<AHashSet<_>>());
         }
 
-        if total_transitions == 0 || n_items < 2 || self.iterations == 0 {
+        if n_transitions == 0 || n_items < 2 || self.iterations == 0 {
             return Ok(FpmcModel {
                 n_users,
                 n_items,
@@ -175,111 +147,87 @@ impl Fpmc {
         let lr = self.learning_rate;
         let reg = self.regularization;
         let mut rng = XorShift64::new(self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        let mut snap = vec![0.0f32; 7 * k];
 
-        // Reusable scratch buffers to compute updates cleanly without aliasing `&mut` slices.
-        let mut w_u_buf = vec![0.0_f32; k];
-        let mut w_iu_buf = vec![0.0_f32; k];
-        let mut w_ju_buf = vec![0.0_f32; k];
-        let mut w_il_buf = vec![0.0_f32; k];
-        let mut w_jl_buf = vec![0.0_f32; k];
-        let mut w_li_buf = vec![0.0_f32; k];
-        let mut w_t_buf = vec![0.0_f32; k];
+        for epoch in 0..self.iterations {
+            for _ in 0..n_transitions {
+                let draw = rng.next_usize(n_transitions);
+                let u = prefix_counts.partition_point(|&c| c <= draw);
+                let base = if u == 0 { 0 } else { prefix_counts[u - 1] };
+                let pos = draw - base + 1;
 
-        for iter in 0..self.iterations {
-            for _ in 0..total_transitions {
-                let global_idx = rng.next_usize(total_transitions);
-                let u = cum_transitions.partition_point(|&c| c <= global_idx);
-                let prev_cum = if u == 0 { 0 } else { cum_transitions[u - 1] };
-                let pos = (global_idx - prev_cum) + 1;
-
-                let seq = sequences.user_items(u);
-                let l = seq[pos - 1] as usize;
-                let i = seq[pos] as usize;
-
-                // Sample negative item j not seen by user u (and guaranteed j != i).
-                let seen = &user_seen[u];
+                let seen = &seen_by_user[u];
                 if seen.len() >= n_items {
                     continue;
                 }
-                let mut j = None;
-                for _ in 0..MAX_NEG_TRIES {
-                    let cand = rng.next_usize(n_items);
-                    if cand != i && !seen.contains(&cand) {
-                        j = Some(cand);
-                        break;
-                    }
-                }
-                let Some(j) = j else {
+                let seq = sequences.user_items(u);
+                let prev = seq[pos - 1] as usize;
+                let pos_item = seq[pos] as usize;
+
+                let Some(neg_item) = sample_unseen_item(&mut rng, seen, pos_item, n_items) else {
                     continue;
                 };
 
-                let t_bucket = if use_time {
-                    if let Some(ts) = sequences.user_timestamps(u) {
-                        let time_diff = (ts[pos] - ts[pos - 1]).max(0);
-                        let days_diff = (time_diff as f64 / 86_400.0).floor() as usize;
-                        Some(days_diff.min(max_time_steps - 1))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let bucket = (max_time_steps > 0)
+                    .then(|| {
+                        sequences.user_timestamps(u).map(|ts| {
+                            let dt = (ts[pos] - ts[pos - 1]).max(0);
+                            ((dt as f64 / 86_400.0).floor() as usize).min(max_time_steps - 1)
+                        })
+                    })
+                    .flatten();
 
-                // Snapshot factor rows into scratch buffers (zero aliasing, zero unsafe).
-                w_u_buf.copy_from_slice(&vu[u * k..(u + 1) * k]);
-                w_iu_buf.copy_from_slice(&viu[i * k..(i + 1) * k]);
-                w_ju_buf.copy_from_slice(&viu[j * k..(j + 1) * k]);
-                w_il_buf.copy_from_slice(&vil[i * k..(i + 1) * k]);
-                w_jl_buf.copy_from_slice(&vil[j * k..(j + 1) * k]);
-                w_li_buf.copy_from_slice(&vli[l * k..(l + 1) * k]);
+                // Pack snapshots into one flat scratch buffer: [u, iu, ju, il, jl, li, t].
+                snap[0..k].copy_from_slice(&vu[u * k..(u + 1) * k]);
+                snap[k..2 * k].copy_from_slice(&viu[pos_item * k..(pos_item + 1) * k]);
+                snap[2 * k..3 * k].copy_from_slice(&viu[neg_item * k..(neg_item + 1) * k]);
+                snap[3 * k..4 * k].copy_from_slice(&vil[pos_item * k..(pos_item + 1) * k]);
+                snap[4 * k..5 * k].copy_from_slice(&vil[neg_item * k..(neg_item + 1) * k]);
+                snap[5 * k..6 * k].copy_from_slice(&vli[prev * k..(prev + 1) * k]);
 
-                let mut p_i = dot(&w_u_buf, &w_iu_buf) + dot(&w_il_buf, &w_li_buf);
-                let mut p_j = dot(&w_u_buf, &w_ju_buf) + dot(&w_jl_buf, &w_li_buf);
+                let mut diff = (dot(&snap[0..k], &snap[k..2 * k]) - dot(&snap[0..k], &snap[2 * k..3 * k]))
+                    + (dot(&snap[3 * k..4 * k], &snap[5 * k..6 * k]) - dot(&snap[4 * k..5 * k], &snap[5 * k..6 * k]));
 
-                if let Some(tb) = t_bucket {
-                    w_t_buf.copy_from_slice(&vtime[tb * k..(tb + 1) * k]);
-                    p_i += dot(&w_il_buf, &w_t_buf);
-                    p_j += dot(&w_jl_buf, &w_t_buf);
+                if let Some(tb) = bucket {
+                    snap[6 * k..7 * k].copy_from_slice(&vtime[tb * k..(tb + 1) * k]);
+                    diff +=
+                        dot(&snap[3 * k..4 * k], &snap[6 * k..7 * k]) - dot(&snap[4 * k..5 * k], &snap[6 * k..7 * k]);
                 }
 
-                let deriv = 1.0 - sigmoid(p_i - p_j);
-
-                let u_off = u * k;
-                let i_off = i * k;
-                let j_off = j * k;
-                let l_off = l * k;
+                let grad = 1.0 - sigmoid(diff);
+                let (uo, io, jo, lo) = (u * k, pos_item * k, neg_item * k, prev * k);
 
                 for f in 0..k {
-                    let wu = w_u_buf[f];
-                    let wiu = w_iu_buf[f];
-                    let wju = w_ju_buf[f];
-                    let wil = w_il_buf[f];
-                    let wjl = w_jl_buf[f];
-                    let wli = w_li_buf[f];
+                    let wu = snap[f];
+                    let wiu = snap[k + f];
+                    let wju = snap[2 * k + f];
+                    let wil = snap[3 * k + f];
+                    let wjl = snap[4 * k + f];
+                    let wli = snap[5 * k + f];
 
-                    vu[u_off + f] = wu + lr * (deriv * (wiu - wju) - reg * wu);
-                    viu[i_off + f] = wiu + lr * (deriv * wu - reg * wiu);
-                    viu[j_off + f] = wju + lr * (deriv * (-wu) - reg * wju);
+                    vu[uo + f] = wu + lr * (grad * (wiu - wju) - reg * wu);
+                    viu[io + f] = wiu + lr * (grad * wu - reg * wiu);
+                    viu[jo + f] = wju + lr * (-grad * wu - reg * wju);
 
-                    let wli_eff = if let Some(tb) = t_bucket {
-                        let wt = w_t_buf[f];
-                        vtime[tb * k + f] = wt + lr * (deriv * (wil - wjl) - reg * wt);
+                    let markov_ctx = if let Some(tb) = bucket {
+                        let wt = snap[6 * k + f];
+                        vtime[tb * k + f] = wt + lr * (grad * (wil - wjl) - reg * wt);
                         wli + wt
                     } else {
                         wli
                     };
 
-                    vli[l_off + f] = wli + lr * (deriv * (wil - wjl) - reg * wli);
-                    vil[i_off + f] = wil + lr * (deriv * wli_eff - reg * wil);
-                    vil[j_off + f] = wjl + lr * (deriv * (-wli_eff) - reg * wjl);
+                    vli[lo + f] = wli + lr * (grad * (wil - wjl) - reg * wli);
+                    vil[io + f] = wil + lr * (grad * markov_ctx - reg * wil);
+                    vil[jo + f] = wjl + lr * (-grad * markov_ctx - reg * wjl);
                 }
             }
 
             if let Some(obs) = progress {
                 obs.on_step(
-                    iter + 1,
+                    epoch + 1,
                     self.iterations,
-                    &format!("FPMC epoch {}/{}", iter + 1, self.iterations),
+                    &format!("FPMC epoch {}/{}", epoch + 1, self.iterations),
                 );
             }
         }
@@ -298,7 +246,17 @@ impl Fpmc {
     }
 }
 
-/// Fitted FPMC model parameters.
+#[inline]
+fn sample_unseen_item(rng: &mut XorShift64, seen: &AHashSet<usize>, pos: usize, n_items: usize) -> Option<usize> {
+    for _ in 0..NEG_SAMPLE_LIMIT {
+        let cand = rng.next_usize(n_items);
+        if cand != pos && !seen.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct FpmcModel {
     n_users: usize,
@@ -313,61 +271,75 @@ pub struct FpmcModel {
 }
 
 impl FpmcModel {
-    /// Number of users in the fitted model.
     #[inline]
     pub fn n_users(&self) -> usize {
         self.n_users
     }
 
-    /// Number of items in the fitted model.
     #[inline]
     pub fn n_items(&self) -> usize {
         self.n_items
     }
 
-    /// Latent factor dimensionality.
     #[inline]
     pub fn factors(&self) -> usize {
         self.factors
     }
 
-    /// Number of daily elapsed-time buckets (`0` when disabled).
     #[inline]
     pub fn max_time_steps(&self) -> usize {
         self.max_time_steps
     }
 
-    /// Flat user-factor matrix of shape `(n_users, factors)`.
     #[inline]
     pub fn user_factors(&self) -> &[f32] {
         &self.vu
     }
 
-    /// Flat item-for-user factor matrix of shape `(n_items, factors)`.
     #[inline]
     pub fn item_user_factors(&self) -> &[f32] {
         &self.viu
     }
 
-    /// Flat item-next factor matrix of shape `(n_items, factors)`.
     #[inline]
     pub fn item_next_factors(&self) -> &[f32] {
         &self.vil
     }
 
-    /// Flat item-previous factor matrix of shape `(n_items, factors)`.
     #[inline]
     pub fn item_prev_factors(&self) -> &[f32] {
         &self.vli
     }
 
-    /// Flat elapsed-time factor matrix of shape `(max_time_steps, factors)` if enabled.
     #[inline]
     pub fn time_factors(&self) -> Option<&[f32]> {
-        if self.vtime.is_empty() { None } else { Some(&self.vtime) }
+        (!self.vtime.is_empty()).then_some(self.vtime.as_slice())
     }
 
-    /// Predict the FPMC affinity score for `(user, last_item) -> target_item`.
+    fn time_slice(&self, elapsed_days: Option<usize>) -> Option<&[f32]> {
+        if self.max_time_steps == 0 {
+            return None;
+        }
+        let bucket = elapsed_days?.min(self.max_time_steps - 1);
+        Some(&self.vtime[bucket * self.factors..(bucket + 1) * self.factors])
+    }
+
+    fn check_user_and_last(&self, user: usize, last_item: usize) -> Result<()> {
+        if user >= self.n_users {
+            return Err(Error::InvalidIndex(format!(
+                "user {user} out of bounds for n_users={}",
+                self.n_users
+            )));
+        }
+        if last_item >= self.n_items {
+            return Err(Error::InvalidIndex(format!(
+                "last_item {last_item} out of bounds for n_items={}",
+                self.n_items
+            )));
+        }
+        Ok(())
+    }
+
     pub fn predict_score(
         &self,
         user: usize,
@@ -375,18 +347,7 @@ impl FpmcModel {
         target_item: usize,
         elapsed_days: Option<usize>,
     ) -> Result<f32> {
-        if user >= self.n_users {
-            return Err(Error::InvalidIndex(format!(
-                "user {user} out of bounds for n_users={}",
-                self.n_users
-            )));
-        }
-        if last_item >= self.n_items {
-            return Err(Error::InvalidIndex(format!(
-                "last_item {last_item} out of bounds for n_items={}",
-                self.n_items
-            )));
-        }
+        self.check_user_and_last(user, last_item)?;
         if target_item >= self.n_items {
             return Err(Error::InvalidIndex(format!(
                 "target_item {target_item} out of bounds for n_items={}",
@@ -394,65 +355,37 @@ impl FpmcModel {
             )));
         }
         let k = self.factors;
-        let u_vec = &self.vu[user * k..(user + 1) * k];
-        let iu_vec = &self.viu[target_item * k..(target_item + 1) * k];
-        let il_vec = &self.vil[target_item * k..(target_item + 1) * k];
-        let li_vec = &self.vli[last_item * k..(last_item + 1) * k];
-
-        let mut score = dot(u_vec, iu_vec) + dot(il_vec, li_vec);
-        if self.max_time_steps > 0
-            && let Some(days) = elapsed_days
-        {
-            let tb = days.min(self.max_time_steps - 1);
-            let t_vec = &self.vtime[tb * k..(tb + 1) * k];
-            score += dot(il_vec, t_vec);
+        let u_row = &self.vu[user * k..(user + 1) * k];
+        let iu_row = &self.viu[target_item * k..(target_item + 1) * k];
+        let il_row = &self.vil[target_item * k..(target_item + 1) * k];
+        let li_row = &self.vli[last_item * k..(last_item + 1) * k];
+        let mut s = dot(u_row, iu_row) + dot(il_row, li_row);
+        if let Some(t_row) = self.time_slice(elapsed_days) {
+            s += dot(il_row, t_row);
         }
-        Ok(score)
+        Ok(s)
     }
 
-    /// Score every catalog item for `(user, last_item)` with optional `elapsed_days`.
     pub fn predict_user(&self, user: usize, last_item: usize, elapsed_days: Option<usize>) -> Result<Vec<f32>> {
-        if user >= self.n_users {
-            return Err(Error::InvalidIndex(format!(
-                "user {user} out of bounds for n_users={}",
-                self.n_users
-            )));
-        }
-        if last_item >= self.n_items {
-            return Err(Error::InvalidIndex(format!(
-                "last_item {last_item} out of bounds for n_items={}",
-                self.n_items
-            )));
-        }
+        self.check_user_and_last(user, last_item)?;
         let k = self.factors;
-        let u_vec = &self.vu[user * k..(user + 1) * k];
-        let li_vec = &self.vli[last_item * k..(last_item + 1) * k];
-
-        let t_vec = if self.max_time_steps > 0 {
-            elapsed_days.map(|days| {
-                let tb = days.min(self.max_time_steps - 1);
-                &self.vtime[tb * k..(tb + 1) * k]
-            })
-        } else {
-            None
-        };
+        let u_row = &self.vu[user * k..(user + 1) * k];
+        let li_row = &self.vli[last_item * k..(last_item + 1) * k];
+        let t_row = self.time_slice(elapsed_days);
 
         let mut scores = Vec::with_capacity(self.n_items);
         for item in 0..self.n_items {
-            let iu_vec = &self.viu[item * k..(item + 1) * k];
-            let il_vec = &self.vil[item * k..(item + 1) * k];
-            let mut s = dot(u_vec, iu_vec) + dot(il_vec, li_vec);
-            if let Some(tv) = t_vec {
-                s += dot(il_vec, tv);
+            let iu_row = &self.viu[item * k..(item + 1) * k];
+            let il_row = &self.vil[item * k..(item + 1) * k];
+            let mut s = dot(u_row, iu_row) + dot(il_row, li_row);
+            if let Some(tv) = t_row {
+                s += dot(il_row, tv);
             }
             scores.push(s);
         }
         Ok(scores)
     }
 
-    /// Return the top-`k` recommended item IDs and finite scores for `(user, last_item)`.
-    ///
-    /// Pass `exclude_seen` to omit items already interacted with by the user.
     pub fn recommend_items(
         &self,
         user: usize,
@@ -462,17 +395,7 @@ impl FpmcModel {
         elapsed_days: Option<usize>,
     ) -> Result<(Vec<i32>, Vec<f32>)> {
         let scores = self.predict_user(user, last_item, elapsed_days)?;
-        let mut excl_buf;
-        let excl_sorted = match exclude_seen {
-            Some(raw) if raw.windows(2).all(|w| w[0] <= w[1]) => Some(raw),
-            Some(raw) => {
-                excl_buf = raw.to_vec();
-                excl_buf.sort_unstable();
-                Some(excl_buf.as_slice())
-            }
-            None => None,
-        };
-        Ok(top_k_from_scores(&scores, k, excl_sorted))
+        Ok(top_k_from_scores(&scores, k, exclude_seen))
     }
 }
 

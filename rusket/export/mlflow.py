@@ -5,101 +5,92 @@ from __future__ import annotations
 import functools
 import importlib.util
 import logging
+import os
+import tempfile
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from rusket._internal._dependencies import import_optional_dependency
 
+__all__ = ["autolog", "log_model", "save_model"]
+
 logger = logging.getLogger(__name__)
 
 _AUTOLOG_ENABLED = False
-_ORIG_FIT_METHODS: dict[type, Callable[..., Any]] = {}
+_SAVED_FITS: dict[type, tuple[Callable[..., Any], bool]] = {}
+_WRAPPER_CLS: type | None = None
 
-_rusket_wrapper_cls: type | None = None
+_TRACKED_PARAMS = (
+    "factors",
+    "regularization",
+    "learning_rate",
+    "iterations",
+    "alpha",
+    "use_eals",
+    "k",
+    "min_support",
+    "max_len",
+)
+_EXTERNAL_ITEM_MODELS = frozenset({"SASRec", "BERT4Rec", "GRU4Rec", "CoVisitation", "NextItemTransition"})
 
 
-def _has_mlflow() -> bool:
-    """Dynamically check whether ``mlflow`` is importable without importing it."""
+def _mlflow_available() -> bool:
     return importlib.util.find_spec("mlflow") is not None
 
 
 def __getattr__(name: str) -> Any:
     if name == "HAS_MLFLOW":
-        return _has_mlflow()
+        return _mlflow_available()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _build_user_to_idx(model: Any) -> dict[Any, int] | None:
-    """Build a mapping from external user labels to 0-based internal indices."""
-    user_labels = getattr(model, "_user_labels", None)
-    if user_labels is None:
-        return None
-    mapping: dict[Any, int] = {}
-    for idx, lbl in enumerate(user_labels):
-        mapping[lbl] = idx
-    for idx, lbl in enumerate(user_labels):
-        str_lbl = str(lbl)
-        if str_lbl not in mapping:
-            mapping[str_lbl] = idx
+def _build_key_lookup(pairs: Iterable[tuple[Any, Any]]) -> dict[Any, Any]:
+    entries = list(pairs)
+    table: dict[Any, Any] = dict(entries)
+    for k, v in entries:
+        text = str(k)
+        table.setdefault(text, v)
         try:
-            int_lbl = int(lbl)
-            if int_lbl not in mapping and str(int_lbl) == str_lbl:
-                mapping[int_lbl] = idx
+            as_int = int(k)
         except (ValueError, TypeError):
-            pass
-    return mapping
+            continue
+        if str(as_int) == text:
+            table.setdefault(as_int, v)
+    return table
 
 
-def _build_external_user_lookup(model: Any) -> dict[Any, Any] | None:
-    """Build a lookup from input user keys to the exact key stored in ``model._user_map``."""
-    user_map = getattr(model, "_user_map", None)
-    if not isinstance(user_map, dict):
-        return None
-    lookup: dict[Any, Any] = {}
-    for key in user_map:
-        lookup[key] = key
-    for key in user_map:
-        str_key = str(key)
-        if str_key not in lookup:
-            lookup[str_key] = key
-        try:
-            int_key = int(key)
-            if int_key not in lookup and str(int_key) == str_key:
-                lookup[int_key] = key
-        except (ValueError, TypeError):
-            pass
-    return lookup
+def _lookup_tables(model: Any) -> tuple[dict[Any, int] | None, dict[Any, Any] | None]:
+    labels = getattr(model, "_user_labels", None)
+    idx_map = _build_key_lookup((lbl, i) for i, lbl in enumerate(labels)) if labels is not None else None
+    ext_map = None
+    if bool(getattr(model, "_external_id_recommend", False)):
+        raw_map = getattr(model, "_user_map", None)
+        if isinstance(raw_map, dict):
+            ext_map = _build_key_lookup((k, k) for k in raw_map)
+    return idx_map, ext_map
 
 
-def _uses_external_user_id(model: Any) -> bool:
-    return bool(getattr(model, "_external_id_recommend", False))
-
-
-def _returns_external_item_ids(model: Any) -> bool:
-    return _uses_external_user_id(model) or type(model).__name__ in {
-        "SASRec",
-        "BERT4Rec",
-        "GRU4Rec",
-        "CoVisitation",
-        "NextItemTransition",
-    }
-
-
-def _is_missing_value(val: Any) -> bool:
-    if val is None:
-        return True
-    if type(val).__name__ == "NAType":
+def _is_missing(val: Any) -> bool:
+    if val is None or type(val).__name__ == "NAType":
         return True
     if isinstance(val, (Mapping, list, tuple, set, dict)):
         return False
     if hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
         return False
     try:
-        res = val != val  # NaN check without pandas overhead
-        return bool(res) if isinstance(res, bool) else False
+        neq = val != val
+        return bool(neq) if isinstance(neq, bool) else False
     except Exception:
         return False
+
+
+def _first_col(df: Any, names: tuple[str, ...]) -> list[Any]:
+    for col in names:
+        if col in df.columns:
+            return df[col].tolist()
+    return df.iloc[:, 0].tolist()
 
 
 def _get_rusket_wrapper_cls() -> type:
@@ -108,272 +99,194 @@ def _get_rusket_wrapper_cls() -> type:
     Deferred because its base class (``mlflow.pyfunc.PythonModel``) requires
     actually importing mlflow, which we avoid at module import time.
     """
-    global _rusket_wrapper_cls
-    if _rusket_wrapper_cls is not None:
-        return _rusket_wrapper_cls
+    global _WRAPPER_CLS
+    if _WRAPPER_CLS is not None:
+        return _WRAPPER_CLS
 
     mlflow = import_optional_dependency("mlflow")
     import_optional_dependency("mlflow.pyfunc", "mlflow")
 
-    class _RusketWrapper(mlflow.pyfunc.PythonModel):
-        """PyFunc wrapper for rusket models."""
-
+    class _RusketPyFunc(mlflow.pyfunc.PythonModel):
         def load_context(self, context: Any) -> None:
             from ..model import load_model
 
-            model_path = context.artifacts["model_path"]
-            self.model = load_model(model_path)
-            self._user_to_idx = _build_user_to_idx(self.model)
-            self._ext_user_lookup = (
-                _build_external_user_lookup(self.model) if _uses_external_user_id(self.model) else None
-            )
+            self.model = load_model(context.artifacts["model_path"])
+            self._user_to_idx, self._ext_user_lookup = _lookup_tables(self.model)
+
+        def _predict_sequential(self, pd: Any, model_input: Any, is_gru: bool) -> Any:
+            from .._internal._type_utils import to_python_scalar
+
+            is_df = isinstance(model_input, pd.DataFrame)
+            seqs = _first_col(model_input, ("sequence", "prefix")) if is_df else list(model_input)
+
+            def col(c: str) -> list[Any] | None:
+                return model_input[c].tolist() if (is_df and c in model_input.columns) else None
+
+            users_col, ctx_col, single_ctx, n_col = col("user"), col("contexts"), col("context"), col("n")
+
+            rows = []
+            for idx, seq in enumerate(seqs):
+                raw_u = users_col[idx] if users_col is not None else None
+                user_val = None if _is_missing(raw_u) else to_python_scalar(raw_u)
+                top_n = 10
+                if n_col is not None and not _is_missing(n_col[idx]):
+                    top_n = int(n_col[idx])
+                    if top_n < 0:
+                        raise ValueError(f"n must be >= 0, got {top_n}")
+
+                kw: dict[str, Any] = {"n": top_n, "exclude_seen": True}
+                if is_gru:
+                    if user_val is not None:
+                        kw["user"] = user_val
+                    if ctx_col is not None and not _is_missing(ctx_col[idx]):
+                        kw["contexts"] = ctx_col[idx]
+                    elif single_ctx is not None and not _is_missing(single_ctx[idx]):
+                        kw["context"] = to_python_scalar(single_ctx[idx])
+
+                try:
+                    items, scores = self.model.recommend_items(seq, **kw)
+                except (ValueError, TypeError):
+                    rows.append({"user": user_val, "items": [], "scores": []})
+                    continue
+                rows.append(
+                    {
+                        "user": user_val,
+                        "items": [to_python_scalar(x) for x in items.tolist()],
+                        "scores": scores.tolist(),
+                    }
+                )
+            return pd.DataFrame(rows)
 
         def predict(self, context: Any, model_input: Any) -> Any:
-            """Predict recommendations for a dataframe of users or sequential prefixes."""
             pd = import_optional_dependency("pandas")
             from .._internal._type_utils import to_python_scalar
 
             cls_name = type(self.model).__name__
             is_gru = cls_name == "GRU4Rec"
-            has_seq_cols = isinstance(model_input, pd.DataFrame) and (
+            has_seq = isinstance(model_input, pd.DataFrame) and (
                 "sequence" in model_input.columns or "prefix" in model_input.columns
             )
-            if is_gru or (has_seq_cols and cls_name in {"SASRec", "BERT4Rec"}):
-                if isinstance(model_input, pd.DataFrame):
-                    if "sequence" in model_input.columns:
-                        seqs = model_input["sequence"].tolist()
-                    elif "prefix" in model_input.columns:
-                        seqs = model_input["prefix"].tolist()
-                    else:
-                        seqs = model_input.iloc[:, 0].tolist()
-                    users_col = model_input["user"].tolist() if "user" in model_input.columns else None
-                    ctx_col = model_input["contexts"].tolist() if "contexts" in model_input.columns else None
-                    single_ctx_col = model_input["context"].tolist() if "context" in model_input.columns else None
-                    n_col = model_input["n"].tolist() if "n" in model_input.columns else None
-                else:
-                    seqs = list(model_input)
-                    users_col = None
-                    ctx_col = None
-                    single_ctx_col = None
-                    n_col = None
+            if is_gru or (has_seq and cls_name in {"SASRec", "BERT4Rec"}):
+                return self._predict_sequential(pd, model_input, is_gru)
 
-                results = []
-                for idx, seq in enumerate(seqs):
-                    raw_u = users_col[idx] if users_col is not None else None
-                    u_val = None if _is_missing_value(raw_u) else to_python_scalar(raw_u)
-                    row_n = 10
-                    if n_col is not None and not _is_missing_value(n_col[idx]):
-                        row_n = int(n_col[idx])
-                        if row_n < 0:
-                            raise ValueError(f"n must be >= 0, got {row_n}")
-                    kw: dict[str, Any] = {"n": row_n, "exclude_seen": True}
-                    if is_gru:
-                        if u_val is not None:
-                            kw["user"] = u_val
-                        if ctx_col is not None and not _is_missing_value(ctx_col[idx]):
-                            kw["contexts"] = ctx_col[idx]
-                        elif single_ctx_col is not None and not _is_missing_value(single_ctx_col[idx]):
-                            kw["context"] = to_python_scalar(single_ctx_col[idx])
-                    try:
-                        items, scores = self.model.recommend_items(seq, **kw)
-                    except (ValueError, TypeError):
-                        results.append({"user": u_val, "items": [], "scores": []})
-                        continue
-                    results.append(
-                        {
-                            "user": u_val,
-                            "items": [to_python_scalar(x) for x in items.tolist()],
-                            "scores": scores.tolist(),
-                        }
-                    )
-                return pd.DataFrame(results)
-
-            if isinstance(model_input, pd.DataFrame):
-                if "user" in model_input.columns:
-                    users = model_input["user"].tolist()
-                elif "user_id" in model_input.columns:
-                    users = model_input["user_id"].tolist()
-                else:
-                    users = model_input.iloc[:, 0].tolist()
-            else:
-                users = list(model_input)
-
+            users = (
+                _first_col(model_input, ("user", "user_id"))
+                if isinstance(model_input, pd.DataFrame)
+                else list(model_input)
+            )
+            use_ext_user = bool(getattr(self.model, "_external_id_recommend", False))
+            ext_items = use_ext_user or cls_name in _EXTERNAL_ITEM_MODELS
             item_labels = getattr(self.model, "_item_labels", None)
-            external_user_rec = _uses_external_user_id(self.model)
-            external_item_rec = _returns_external_item_ids(self.model)
-            ext_user_lookup = getattr(self, "_ext_user_lookup", None)
-            if ext_user_lookup is None and not hasattr(self, "_ext_user_lookup") and external_user_rec:
-                ext_user_lookup = _build_external_user_lookup(self.model)
-            user_to_idx = getattr(self, "_user_to_idx", None)
-            if user_to_idx is None and not hasattr(self, "_user_to_idx"):
-                user_to_idx = _build_user_to_idx(self.model)
+            map_items = (
+                not ext_items and item_labels is not None and len(item_labels) == getattr(self.model, "_n_items", -1)
+            )
 
-            results = []
-            for u in users:
-                u_key = to_python_scalar(u)
-                try:
-                    if external_user_rec and ext_user_lookup is not None:
-                        ext_u = ext_user_lookup.get(u_key)
-                        if ext_u is None:
-                            ext_u = ext_user_lookup.get(str(u_key))
-                        if ext_u is None:
-                            results.append({"user": u, "items": [], "scores": []})
-                            continue
-                        rec_arg = ext_u
-                    elif user_to_idx is not None:
-                        user_idx = user_to_idx.get(u_key)
-                        if user_idx is None:
-                            user_idx = user_to_idx.get(str(u_key))
-                        if user_idx is None:
-                            results.append({"user": u, "items": [], "scores": []})
-                            continue
-                        rec_arg = user_idx
-                    else:
-                        rec_arg = u_key
-                except TypeError:
-                    results.append({"user": u, "items": [], "scores": []})
-                    continue
+            if not hasattr(self, "_user_to_idx") or not hasattr(self, "_ext_user_lookup"):
+                idx_map, ext_map = _lookup_tables(self.model)
+            else:
+                idx_map, ext_map = self._user_to_idx, self._ext_user_lookup
+
+            active_lookup = ext_map if (use_ext_user and ext_map is not None) else idx_map
+            rows = []
+            for raw_u in users:
+                u_key = to_python_scalar(raw_u)
+                if active_lookup is not None:
+                    try:
+                        rec_arg = active_lookup.get(u_key)
+                        if rec_arg is None:
+                            rec_arg = active_lookup.get(str(u_key))
+                    except TypeError:
+                        rec_arg = None
+                    if rec_arg is None:
+                        rows.append({"user": raw_u, "items": [], "scores": []})
+                        continue
+                else:
+                    rec_arg = u_key
 
                 try:
                     items, scores = self.model.recommend_items(rec_arg, n=10, exclude_seen=True)
                 except (ValueError, TypeError):
-                    results.append({"user": u, "items": [], "scores": []})
+                    rows.append({"user": raw_u, "items": [], "scores": []})
                     continue
 
-                item_list: list[Any] = [to_python_scalar(x) for x in items.tolist()]
-                if (
-                    not external_item_rec
-                    and item_labels is not None
-                    and len(item_labels) == getattr(self.model, "_n_items", -1)
-                ):
-                    item_list = [to_python_scalar(item_labels[int(i)]) for i in item_list]
+                item_out = [to_python_scalar(x) for x in items.tolist()]
+                if map_items and item_labels is not None:
+                    item_out = [to_python_scalar(item_labels[int(i)]) for i in item_out]
+                rows.append({"user": raw_u, "items": item_out, "scores": scores.tolist()})
 
-                results.append({"user": u, "items": item_list, "scores": scores.tolist()})
+            return pd.DataFrame(rows)
 
-            return pd.DataFrame(results)
+    _WRAPPER_CLS = _RusketPyFunc
+    return _WRAPPER_CLS
 
-    _rusket_wrapper_cls = _RusketWrapper
-    return _RusketWrapper
+
+def _export_pyfunc(model: Any, method: str, target_key: str, target_val: str, **kwargs: Any) -> Any:
+    if not _mlflow_available():
+        raise ImportError("MLflow is not installed. Install it with: pip install mlflow")
+    mlflow = import_optional_dependency("mlflow")
+    wrapper = _get_rusket_wrapper_cls()()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        artifact = os.path.join(tmpdir, "model.rusket")
+        model.save(artifact)
+        fn = getattr(mlflow.pyfunc, method)
+        return fn(**{target_key: target_val}, python_model=wrapper, artifacts={"model_path": artifact}, **kwargs)
 
 
 def save_model(model: Any, path: str, **kwargs: Any) -> None:
     """Save a rusket model as an MLflow pyfunc model."""
-    if not _has_mlflow():
-        raise ImportError("MLflow is not installed. Install it with: pip install mlflow")
-
-    import os
-    import tempfile
-
-    mlflow = import_optional_dependency("mlflow")
-    wrapper_cls = _get_rusket_wrapper_cls()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        local_model_path = os.path.join(tmpdir, "model.rusket")
-        model.save(local_model_path)
-
-        artifacts = {"model_path": local_model_path}
-        mlflow.pyfunc.save_model(path=path, python_model=wrapper_cls(), artifacts=artifacts, **kwargs)
+    _export_pyfunc(model, "save_model", "path", path, **kwargs)
 
 
 def log_model(model: Any, artifact_path: str, **kwargs: Any) -> Any:
     """Log a rusket model as an MLflow pyfunc artifact."""
-    if not _has_mlflow():
-        raise ImportError("MLflow is not installed. Install it with: pip install mlflow")
-
-    import os
-    import tempfile
-
-    mlflow = import_optional_dependency("mlflow")
-    wrapper_cls = _get_rusket_wrapper_cls()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        local_model_path = os.path.join(tmpdir, "model.rusket")
-        model.save(local_model_path)
-
-        artifacts = {"model_path": local_model_path}
-        return mlflow.pyfunc.log_model(
-            artifact_path=artifact_path, python_model=wrapper_cls(), artifacts=artifacts, **kwargs
-        )
+    return _export_pyfunc(model, "log_model", "artifact_path", artifact_path, **kwargs)
 
 
-def _get_hyperparameters(model: Any) -> dict[str, Any]:
-    """Extract hyperparameters from a model instance."""
-    params = {}
-    for key in (
-        "factors",
-        "regularization",
-        "learning_rate",
-        "iterations",
-        "alpha",
-        "use_eals",
-        "k",
-        "min_support",
-        "max_len",
-    ):
-        if hasattr(model, key):
-            params[key] = getattr(model, key)
-    return params
-
-
-def _patch_fit(cls: type) -> None:
-    """Monkey-patch the ``fit`` method of a class to add MLflow tracking."""
-    import threading
-
-    if cls in _ORIG_FIT_METHODS:
+def _patch_class_fit(cls: type) -> None:
+    if cls in _SAVED_FITS:
         return
-
-    orig_fit = getattr(cls, "fit", None)
-    if orig_fit is None:
+    orig = getattr(cls, "fit", None)
+    if orig is None:
         return
-    # Record whether `fit` was defined directly on cls or inherited so _unpatch_fit restores cleanly.
-    _ORIG_FIT_METHODS[cls] = orig_fit
-    _had_own_fit = "fit" in cls.__dict__
-    _local = threading.local()
+    had_own = "fit" in cls.__dict__
+    _SAVED_FITS[cls] = (orig, had_own)
+    guard = threading.local()
 
-    @functools.wraps(orig_fit)
-    def patched_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if not _AUTOLOG_ENABLED or getattr(_local, "active", False):
-            return orig_fit(self, *args, **kwargs)
+    @functools.wraps(orig)
+    def tracked_fit(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if not _AUTOLOG_ENABLED or getattr(guard, "active", False):
+            return orig(self, *args, **kwargs)
 
         mlflow = import_optional_dependency("mlflow")
-        params = _get_hyperparameters(self)
-
-        active_run = mlflow.active_run()
-        end_run = False
-        _local.active = True
-        start_time = time.time()
+        params = {k: getattr(self, k) for k in _TRACKED_PARAMS if hasattr(self, k)}
+        started_here = False
+        guard.active = True
+        t0 = time.time()
         try:
-            if not active_run:
+            if mlflow.active_run() is None:
                 mlflow.start_run()
-                end_run = True
+                started_here = True
             mlflow.log_params(params)
-            result = orig_fit(self, *args, **kwargs)
+            return orig(self, *args, **kwargs)
         finally:
-            _local.active = False
+            guard.active = False
             if mlflow.active_run() is not None:
-                duration = time.time() - start_time
-                mlflow.log_metric("training_duration_seconds", duration)
-            if end_run and mlflow.active_run() is not None:
+                mlflow.log_metric("training_duration_seconds", time.time() - t0)
+            if started_here and mlflow.active_run() is not None:
                 mlflow.end_run()
 
-        return result
-
-    patched_any: Any = patched_fit
-    patched_any._rusket_had_own_fit = _had_own_fit
-    cls_any: Any = cls
-    cls_any.fit = patched_fit
+    cls.fit = tracked_fit  # ty: ignore[missing-attribute]
 
 
-def _unpatch_fit(cls: type[Any]) -> None:
-    """Restore the original ``fit`` method of a class."""
-    if cls in _ORIG_FIT_METHODS:
-        orig_fit = _ORIG_FIT_METHODS.pop(cls)
-        cur_fit = cls.__dict__.get("fit")
-        if getattr(cur_fit, "_rusket_had_own_fit", True):
-            cls_any: Any = cls
-            cls_any.fit = orig_fit
-        else:
-            delattr(cls, "fit")
+def _restore_class_fit(cls: type) -> None:
+    saved = _SAVED_FITS.pop(cls, None)
+    if saved is None:
+        return
+    orig, had_own = saved
+    if had_own:
+        cls.fit = orig  # ty: ignore[missing-attribute]
+    elif "fit" in cls.__dict__:
+        delattr(cls, "fit")
 
 
 def autolog(disable: bool = False) -> None:
@@ -384,7 +297,7 @@ def autolog(disable: bool = False) -> None:
     - Training duration
     to the currently active MLflow run.
     """
-    if not _has_mlflow():
+    if not _mlflow_available():
         if not disable:
             logger.warning("MLflow is not installed. Autologging cannot be enabled.")
         return
@@ -403,11 +316,7 @@ def autolog(disable: bool = False) -> None:
     from ..recommenders.svd import SVD
     from ..sequential.sasrec import SASRec
 
-    models = [ALS, eALS, BPR, EASE, ItemKNN, LightGCN, SVD, SASRec, FPGrowth, Eclat, PrefixSpan]
-
-    if not disable:
-        for m in models:
-            _patch_fit(m)
-    else:
-        for m in models:
-            _unpatch_fit(m)
+    targets = (ALS, eALS, BPR, EASE, ItemKNN, LightGCN, SVD, SASRec, FPGrowth, Eclat, PrefixSpan)
+    action = _restore_class_fit if disable else _patch_class_fit
+    for cls in targets:
+        action(cls)
