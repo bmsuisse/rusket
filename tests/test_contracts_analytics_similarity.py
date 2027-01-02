@@ -71,7 +71,7 @@ def test_find_substitutes_empty_and_no_matches() -> None:
     assert isinstance(res, pd.DataFrame)
     assert len(res) == 0
 
-    empty_rules = pd.DataFrame(columns=["antecedents", "consequents", "support", "confidence", "lift"])
+    empty_rules = pd.DataFrame(columns=pd.Index(["antecedents", "consequents", "support", "confidence", "lift"]))
     res_empty = rusket.find_substitutes(empty_rules)
     assert isinstance(res_empty, pd.DataFrame)
     assert len(res_empty) == 0
@@ -90,7 +90,7 @@ def test_customer_saturation_category_item_and_precedence() -> None:
     ]
     for uid in range(3, 11):
         rows.append((uid, "C1", "I1"))
-    df = pd.DataFrame(rows, columns=["user_id", "cat", "item"])
+    df = pd.DataFrame(rows, columns=pd.Index(["user_id", "cat", "item"]))
 
     sat_cat = rusket.customer_saturation(df, user_col="user_id", category_col="cat")
     assert list(sat_cat.columns) == ["user_id", "unique_count", "saturation_pct", "decile"]

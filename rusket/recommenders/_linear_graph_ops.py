@@ -31,13 +31,9 @@ def ensure_scalar_id(
 
 
 def ensure_nonneg_int(value: Any, label: str = "n", *, negative_msg: str | None = None) -> int:
-    import numpy as np
-
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{label} must be a non-negative integer, got {value!r}.")
     iv = int(value)
-    if iv < 0:
-        raise ValueError(negative_msg if negative_msg is not None else f"{label} must be non-negative, got {value}.")
+    if value < 0:
+        raise ValueError(negative_msg if negative_msg is not None else f"{label} must be >= 0.")
     return iv
 
 
@@ -46,13 +42,13 @@ def ensure_id_vec(ids: Any, limit: int, label: str, dtype: Any) -> np.ndarray:
 
     arr = np.asarray(ids)
     if arr.ndim != 1:
-        raise ValueError(f"{label} must be 1-D, got shape {arr.shape}.")
+        raise ValueError(f"{label} must be a 1-D sequence.")
     if arr.size == 0:
         return np.empty(0, dtype=dtype)
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
-        raise TypeError(f"{label} must contain integer indices, got dtype {arr.dtype}.")
+        raise TypeError(f"{label} must contain integer indices.")
     if int(arr.min()) < 0 or int(arr.max()) >= limit:
-        raise ValueError(f"{label} contains indices outside [0, {limit}).")
+        raise ValueError(f"{label} contain out-of-bounds indices for size {limit}.")
     return np.ascontiguousarray(arr, dtype=dtype)
 
 
@@ -66,13 +62,13 @@ def aggregate_basket(items: Any, weights: Any | None, n_items: int) -> tuple[np.
         if weights is not None:
             w = np.asarray(weights)
             if w.ndim != 1 or w.size != 0:
-                raise ValueError("weights must be a 1-D sequence matching items length.")
+                raise ValueError("weights must be a 1-D sequence with the same length as items.")
         return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
 
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         raise TypeError("items must contain integer item indices.")
     if int(arr.min()) < 0 or int(arr.max()) >= n_items:
-        raise ValueError(f"items contain indices outside [0, {n_items}).")
+        raise ValueError(f"items contain out-of-bounds indices for model with {n_items} items.")
 
     if weights is None:
         uniq = np.ascontiguousarray(np.unique(arr), dtype=np.int32)
@@ -80,19 +76,19 @@ def aggregate_basket(items: Any, weights: Any | None, n_items: int) -> tuple[np.
 
     w_raw = np.asarray(weights)
     if w_raw.ndim != 1 or w_raw.size != arr.size:
-        raise ValueError("weights must be a 1-D sequence matching items length.")
+        raise ValueError("weights must be a 1-D sequence with the same length as items.")
     if w_raw.dtype == np.bool_ or not np.issubdtype(w_raw.dtype, np.number):
         raise TypeError("weights must contain finite numeric values.")
     w_f64 = np.asarray(w_raw, dtype=np.float64)
     if not np.all(np.isfinite(w_f64)):
-        raise ValueError("weights must contain only finite values.")
+        raise ValueError("weights must be finite.")
 
     uniq, inv = np.unique(arr, return_inverse=True)
     summed = np.zeros(uniq.size, dtype=np.float64)
     np.add.at(summed, inv, w_f64)
     out_w = np.ascontiguousarray(summed, dtype=np.float32)
     if not np.all(np.isfinite(out_w)):
-        raise ValueError("aggregated weights overflow float32.")
+        raise ValueError("aggregated weights must be finite.")
     return np.ascontiguousarray(uniq, dtype=np.int32), out_w
 
 

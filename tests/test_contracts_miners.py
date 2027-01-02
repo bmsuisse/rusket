@@ -59,7 +59,7 @@ def test_miner_from_transactions_types_and_type_preservation() -> None:
         ["milk", "eggs"],
     ]
     rows = [(f"t{idx}", item) for idx, basket in enumerate(txns) for item in basket]
-    txn_pd = pd.DataFrame(rows, columns=["txn_id", "item"])
+    txn_pd = pd.DataFrame(rows, columns=pd.Index(["txn_id", "item"]))
     txn_pl = pl.DataFrame({"txn_id": [r[0] for r in rows], "item": [r[1] for r in rows]})
     txn_pa = pa.Table.from_pandas(txn_pd)
 

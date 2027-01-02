@@ -460,9 +460,10 @@ mod tests {
         fs::write(tmp_fb.join("manifest.json"), m.to_string()).unwrap();
         let loaded_fb = load_gru4rec_model(&tmp_fb).unwrap();
         assert!(loaded_fb.is_quantized_int8());
+        let fp32_q = fp32.with_quantized_int8();
         assert_eq!(
             loaded_fb.score_prefix_multi(&[0, 3], 1, &[1, 2]),
-            model.score_prefix_multi(&[0, 3], 1, &[1, 2])
+            fp32_q.score_prefix_multi(&[0, 3], 1, &[1, 2])
         );
 
         let _ = fs::remove_dir_all(&tmp);

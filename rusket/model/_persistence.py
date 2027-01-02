@@ -347,7 +347,9 @@ def _load_portable(path: Path) -> tuple[str, str, dict[str, Any]]:
             fname = str(meta.get("file", ""))
             fpath = _safe_artifact_path(path, fname, "rust_model")
             if not fpath.is_file():
-                raise FileNotFoundError(f"Missing declared Rust model artifact '{fname}' in {path}")
+                raise FileNotFoundError(
+                    f"Missing declared Rust model artifact '{fname}' in portable model directory: {path}"
+                )
             rust_obj = getattr(_rust, r_cls_name).from_json_str(fpath.read_text(encoding="utf-8"))
             if r_cls_name == "SparsePrior":
                 from ..recommenders.graph_prior import SparsePrior as _PySparsePrior

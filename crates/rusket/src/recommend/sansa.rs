@@ -333,18 +333,39 @@ impl SansaModel {
         if n == 0 || self.n_items == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let scores = two_stage_scores(
-            self.w1.indptr(),
-            self.w1.indices(),
-            self.w1.data(),
-            self.w2.indptr(),
-            self.w2.indices(),
-            self.w2.data(),
-            &self.diag_inv,
-            self.n_items,
-            user_indices,
-            user_data,
-        )?;
+        let w1v = self.w1.as_view();
+        let w2v = self.w2.as_view();
+        let mut hidden = vec![0.0f32; self.n_items];
+        for (&it_raw, &u_val) in user_indices.iter().zip(user_data) {
+            if it_raw < 0 || (it_raw as usize) >= self.n_items {
+                return Err(Error::InvalidIndex(format!(
+                    "item index {it_raw} out of bounds for n_items={}",
+                    self.n_items
+                )));
+            }
+            let (cols, vals) = w1v.row(it_raw as usize)?;
+            for (&c, &v) in cols.iter().zip(vals) {
+                hidden[c as usize] += u_val * v;
+            }
+        }
+
+        let mut scores = vec![0.0f32; self.n_items];
+        for (k, &hk) in hidden.iter().enumerate() {
+            if hk == 0.0 {
+                continue;
+            }
+            let (cols, vals) = w2v.row(k)?;
+            for (&c, &v) in cols.iter().zip(vals) {
+                scores[c as usize] += hk * v;
+            }
+        }
+
+        for (slot, &d_inv) in scores.iter_mut().zip(&self.diag_inv) {
+            *slot = -*slot * d_inv;
+        }
+        for (&it_raw, &u_val) in user_indices.iter().zip(user_data) {
+            scores[it_raw as usize] += u_val;
+        }
         Ok(top_k_from_scores(&scores, n, exclude_sorted))
     }
 

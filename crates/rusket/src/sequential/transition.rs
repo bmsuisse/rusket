@@ -597,7 +597,7 @@ impl NextItemTransitionModel {
         }
         for (&(pos, first), targets) in &self.first_links {
             if pos == 0 || pos > self.anchor_positions || first >= self.n_items {
-                return Err("first_links key item out of bounds".into());
+                return Err("first_links key (pos, first) out of bounds".into());
             }
             check_pairs(targets, false, "first_link target")?;
         }

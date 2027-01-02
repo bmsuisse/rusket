@@ -16,7 +16,7 @@ from ._base import BaseModel, _reject_unknown_kwargs
 
 def _check_int(value: Any, name: str, np: Any) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer, got {type(value).__name__}.")
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
     return int(value)
 
 
@@ -264,7 +264,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
                 return mask
             if active_items.dtype != object:
                 if active_items.dtype == np.bool_ or not np.issubdtype(active_items.dtype, np.integer):
-                    raise ValueError(f"active_items must contain integer indices, got dtype {active_items.dtype}.")
+                    raise ValueError(f"active_items must contain integer item indices, got dtype {active_items.dtype}.")
                 if int(active_items.min()) < 0 or int(active_items.max()) >= n_items:
                     raise ValueError(f"active_items indices must lie in [0, {n_items}).")
                 mask[active_items] = True
@@ -273,7 +273,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         for elem in active_items:
             idx = _check_int(elem, "active_items element", np)
             if idx < 0 or idx >= n_items:
-                raise ValueError(f"active_items index {idx} out of bounds for {n_items} items.")
+                raise ValueError(f"active_items index {idx} is out of bounds for model with {n_items} items.")
             mask[idx] = True
         return np.ascontiguousarray(mask, dtype=np.bool_)
 
@@ -300,7 +300,7 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         for pos, elem in enumerate(arr):
             idx = _check_int(elem, "candidate_ids element", np)
             if idx < 0 or idx >= n_items:
-                raise ValueError(f"candidate_ids index {idx} out of bounds for {n_items} items.")
+                raise ValueError(f"candidate_ids index {idx} is out of bounds for model with {n_items} items.")
             out[pos] = idx
         return out
 
@@ -700,11 +700,11 @@ class ImplicitRecommender(BaseModel, EmbeddingMixin):
         iid = _check_int(item_id, "item_id", np)
         k = _check_int(top_k, "top_k", np)
         if k < 0:
-            raise ValueError(f"top_k must be non-negative, got {top_k!r}.")
+            raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}.")
         if uid < 0 or uid >= uf.shape[0]:
-            raise ValueError(f"user_id {uid} out of bounds for {uf.shape[0]} users.")
+            raise ValueError(f"user_id {uid} is out of bounds for model with {uf.shape[0]} users.")
         if iid < 0 or iid >= itf.shape[0]:
-            raise ValueError(f"item_id {iid} out of bounds for {itf.shape[0]} items.")
+            raise ValueError(f"item_id {iid} is out of bounds for model with {itf.shape[0]} items.")
 
         g_bias, u_biases, i_biases = self._get_factor_biases()
         bias = (

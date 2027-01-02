@@ -299,7 +299,7 @@ class MeilisearchRetriever:
         if n_rows is None:
             assert semantic_id_tokens is not None
             if isinstance(semantic_id_tokens, (str, bytes)):
-                raise TypeError("semantic_id_tokens must be a sequence of token sequences, not str or bytes.")
+                raise TypeError("semantic_id_tokens must be a sequence of token sequences, not a string or bytes.")
             n_rows = len(semantic_id_tokens)
 
         if ids is None and len(self.item_idx_to_id) == n_rows and all(i in self.item_idx_to_id for i in range(n_rows)):

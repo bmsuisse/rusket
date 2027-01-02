@@ -163,7 +163,7 @@ def _normalize_ids(n: int, ids: Sequence[Any] | np.ndarray | None) -> list[Any]:
     if ids is None:
         return list(range(n))
     if isinstance(ids, (str, bytes)):
-        raise TypeError("ids must be a sequence of document IDs, not str or bytes.")
+        raise TypeError("ids must be a sequence of document IDs, not a string or bytes.")
     to_list = getattr(ids, "tolist", None)
     out = list(to_list()) if callable(to_list) and not isinstance(ids, (list, tuple)) else list(ids)
     if len(out) != n:
@@ -315,12 +315,12 @@ def _write_meilisearch_sync(
         raise ValueError(f"Length mismatch: expected {n} payloads, got {len(payloads)}.")
     if semantic_id_tokens is not None:
         if isinstance(semantic_id_tokens, (str, bytes)):
-            raise TypeError("semantic_id_tokens must be a sequence of token sequences, not str or bytes.")
+            raise TypeError("semantic_id_tokens must be a sequence of token sequences, not a string or bytes.")
         if len(semantic_id_tokens) != n:
             raise ValueError(f"Length mismatch: expected {n} semantic_id_tokens rows, got {len(semantic_id_tokens)}.")
         for idx, row in enumerate(semantic_id_tokens):
             if isinstance(row, (str, bytes)):
-                raise TypeError(f"semantic_id_tokens[{idx}] must be a sequence of tokens, not str or bytes.")
+                raise TypeError(f"semantic_id_tokens[{idx}] must be a sequence of tokens, not a string or bytes.")
 
     if recreate:
         try:

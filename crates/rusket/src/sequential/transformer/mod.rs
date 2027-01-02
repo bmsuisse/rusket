@@ -212,7 +212,11 @@ impl TransformerBlock {
         let head_dim = d / self.n_heads;
         let inv_sqrt_dk = 1.0 / (head_dim as f32).sqrt();
         let mut ctx = vec![0.0f32; seq_len * d];
-        let mut row_scratch = vec![0.0f32; seq_len];
+        let mut row_scratch = if attn_out.is_none() {
+            vec![0.0f32; seq_len]
+        } else {
+            Vec::new()
+        };
 
         for head in 0..self.n_heads {
             let h_off = head * head_dim;

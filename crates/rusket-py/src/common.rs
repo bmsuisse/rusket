@@ -173,8 +173,11 @@ pub fn write_onnx_files(path: &str, model_bytes: &[u8], ext_bytes: &[u8]) -> PyR
         std::fs::create_dir_all(dir).map_err(|e| PyIOError::new_err(e.to_string()))?;
     }
     std::fs::write(dst, model_bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    let data_path = format!("{path}.data");
     if !ext_bytes.is_empty() {
-        std::fs::write(format!("{path}.data"), ext_bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        std::fs::write(&data_path, ext_bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    } else if Path::new(&data_path).exists() {
+        let _ = std::fs::remove_file(&data_path);
     }
     Ok(())
 }

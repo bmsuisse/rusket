@@ -3,7 +3,7 @@ use std::cell::RefCell;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::math::simd;
 
 #[derive(Default)]
@@ -35,6 +35,16 @@ pub(super) fn solve_side_eals(
     item_pop_weights: Option<&[f32]>,
     is_item_side: bool,
 ) -> Result<()> {
+    if k == 0 || out.is_empty() {
+        return Ok(());
+    }
+    if gram.len() != k * k {
+        return Err(Error::InvalidShape(format!(
+            "eALS gramian length {} != k*k ({})",
+            gram.len(),
+            k * k
+        )));
+    }
     let eff_reg = lambda.max(1e-6) as f64;
     let alpha_f64 = alpha as f64;
 

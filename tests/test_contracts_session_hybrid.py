@@ -426,7 +426,7 @@ def test_popularity_score_candidates_and_recommend_from_items() -> None:
     assert len(e_ids) == 0
     assert len(e_scores) == 0
 
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match=">= 0"):
         pop.recommend_from_items([1], n=-1)
     with pytest.raises(ValueError, match="integer"):
         pop.score_candidates(True, [0])

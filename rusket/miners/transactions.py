@@ -193,7 +193,7 @@ def from_transactions(
     if isinstance(coerced, pd.DataFrame):
         return _from_dataframe(coerced, transaction_col, item_col, min_item_count=min_item_count, verbose=verbose)
 
-    raise TypeError(f"Expected a Pandas/Polars/Spark/PyArrow DataFrame or list of lists, got {type(coerced)}")
+    raise TypeError(f"Expected a Pandas/Polars/Spark/PyArrow DataFrame or list of lists, got {type(data)}")
 
 
 @overload

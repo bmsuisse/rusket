@@ -333,6 +333,14 @@ pub fn save_als_model(model: &AlsModel, dir: impl AsRef<Path>) -> Result<()> {
 pub fn load_als_model(dir: impl AsRef<Path>) -> Result<AlsModel> {
     let (manifest, tensor_bytes) = read_manifest_and_tensors::<ModelManifest>(dir.as_ref())?;
     validate_header(manifest.format_version, &manifest.model_type, "als")?;
+    if manifest.factors == 0 {
+        return Err(Error::InvalidParameter("ALS manifest factors must be >= 1".into()));
+    }
+    if !manifest.global_bias.is_finite() {
+        return Err(Error::NumericalFailure(
+            "ALS manifest global_bias must be finite".into(),
+        ));
+    }
     let st = deserialize_tensors(&tensor_bytes)?;
 
     let user_factors = read_f32_tensor(&st, "user_factors", &[manifest.n_users, manifest.factors])?;
@@ -341,6 +349,10 @@ pub fn load_als_model(dir: impl AsRef<Path>) -> Result<AlsModel> {
         .unwrap_or_else(|| vec![0.0; manifest.n_users]);
     let item_biases = read_optional_f32_tensor(&st, "item_biases", &[manifest.n_items])?
         .unwrap_or_else(|| vec![0.0; manifest.n_items]);
+    ensure_finite_f32("user_factors", &user_factors)?;
+    ensure_finite_f32("item_factors", &item_factors)?;
+    ensure_finite_f32("user_biases", &user_biases)?;
+    ensure_finite_f32("item_biases", &item_biases)?;
 
     Ok(AlsModel {
         user_factors,

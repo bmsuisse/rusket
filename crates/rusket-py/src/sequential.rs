@@ -34,7 +34,7 @@ fn nested_to_sequences(
                 let row = all_ts
                     .get(u)
                     .ok_or_else(|| PyValueError::new_err("timestamps length must match sequences length"))?;
-                if one_based && row.len() != seq.len() {
+                if row.len() != seq.len() {
                     return Err(PyValueError::new_err(format!(
                         "timestamps[{u}] length ({}) != sequences[{u}] length ({})",
                         row.len(),

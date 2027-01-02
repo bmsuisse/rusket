@@ -63,7 +63,7 @@ impl QuantizedMatrixI8 {
 }
 
 #[inline]
-pub fn quantize_vec_i8(v: &[f32], out: &mut [i8]) -> f32 {
+pub(crate) fn quantize_vec_i8(v: &[f32], out: &mut [i8]) -> f32 {
     assert_eq!(v.len(), out.len(), "quantize_vec_i8: slice lengths must match");
     let peak = v.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
     if peak == 0.0 || !peak.is_finite() {

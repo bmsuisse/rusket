@@ -275,6 +275,35 @@ impl AlsModel {
             )));
         }
         let k = self.factors;
+        let expected_uf = self
+            .n_users
+            .checked_mul(k)
+            .ok_or_else(|| Error::CapacityExceeded("n_users * factors overflow".into()))?;
+        let expected_if = self
+            .n_items
+            .checked_mul(k)
+            .ok_or_else(|| Error::CapacityExceeded("n_items * factors overflow".into()))?;
+        if self.user_factors.len() != expected_uf {
+            return Err(Error::InvalidShape(format!(
+                "user_factors length {} != n_users * factors ({expected_uf})",
+                self.user_factors.len()
+            )));
+        }
+        if self.item_factors.len() != expected_if {
+            return Err(Error::InvalidShape(format!(
+                "item_factors length {} != n_items * factors ({expected_if})",
+                self.item_factors.len()
+            )));
+        }
+        if self.use_biases && (self.user_biases.len() != self.n_users || self.item_biases.len() != self.n_items) {
+            return Err(Error::InvalidShape(format!(
+                "bias lengths ({}, {}) != ({}, {})",
+                self.user_biases.len(),
+                self.item_biases.len(),
+                self.n_users,
+                self.n_items
+            )));
+        }
         let query = &self.user_factors[user_id * k..(user_id + 1) * k];
         let (gb, ub, ib) = if self.use_biases {
             (

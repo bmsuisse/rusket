@@ -104,7 +104,7 @@ class PopularityRecommender(ImplicitRecommender):
         self._require_fitted()
         assert self._item_scores is not None
         uid = ensure_scalar_id(user_id, self._n_users, "user_id", bad_type=ValueError)
-        limit = ensure_nonneg_int(n, "n")
+        limit = ensure_nonneg_int(n, "n", negative_msg=f"n must be non-negative, got {n}.")
         mask = self._resolve_active_mask(active_items)
         if limit == 0 or (mask is not None and not np.any(mask)):
             return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float32)

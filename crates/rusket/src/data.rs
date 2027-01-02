@@ -178,7 +178,10 @@ pub mod csr {
                     vals.len()
                 )));
             }
-            let mut ptr = vec![0i64; n_rows + 1];
+            let ptr_len = n_rows
+                .checked_add(1)
+                .ok_or_else(|| Error::CapacityExceeded("n_rows + 1 overflow".into()))?;
+            let mut ptr = vec![0i64; ptr_len];
             for i in 0..nnz {
                 let (r, c, v) = (rows[i], cols[i], vals[i]);
                 if r < 0 || (r as usize) >= n_rows {
@@ -537,7 +540,8 @@ pub mod transactions {
                     indptr[0]
                 )));
             }
-            let nnz = indices.len() as i32;
+            let nnz =
+                i32::try_from(indices.len()).map_err(|_| Error::CapacityExceeded("CSR nnz exceeds i32::MAX".into()))?;
             for pair in indptr.windows(2) {
                 if pair[0] < 0 || pair[1] < pair[0] || pair[1] > nnz {
                     return Err(Error::InvalidSparseMatrix(format!(

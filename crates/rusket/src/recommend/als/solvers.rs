@@ -79,6 +79,16 @@ pub(super) fn solve_side_cg(
     cg_iters: usize,
     out: &mut [f32],
 ) -> Result<()> {
+    if k == 0 || out.is_empty() {
+        return Ok(());
+    }
+    if gram.len() != k * k {
+        return Err(Error::InvalidShape(format!(
+            "CG gramian length {} != k*k ({})",
+            gram.len(),
+            k * k
+        )));
+    }
     let eff_reg = lambda.max(1e-6);
     let mut gram_reg: Vec<f32> = gram.iter().map(|&v| v as f32).collect();
     for d in 0..k {
@@ -208,6 +218,16 @@ pub(super) fn solve_side_cholesky(
     alpha: f32,
     out: &mut [f32],
 ) -> Result<()> {
+    if k == 0 || out.is_empty() {
+        return Ok(());
+    }
+    if gram.len() != k * k {
+        return Err(Error::InvalidShape(format!(
+            "Cholesky gramian length {} != k*k ({})",
+            gram.len(),
+            k * k
+        )));
+    }
     let eff_reg = lambda.max(1e-6) as f64;
     let alpha_f64 = alpha as f64;
 
