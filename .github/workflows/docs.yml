@@ -25,7 +25,7 @@ jobs:
         with:
           fetch-depth: 0  # needed for git-cliff (full history)
 
-      - uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
 
