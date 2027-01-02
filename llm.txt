@@ -8038,9 +8038,17 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+### 🐛 Bug Fixes
+
+- address Grok CLI review and Python 3.10 ty findings
+
 ### 📖 Documentation
 
 - update root and crate READMEs for v0.7.0
+
+### 📦 Miscellaneous
+
+- bump GitHub Actions and pin Rust MSRV 1.88 in Dependabot
 
 ### 🔧 Refactoring
 
